@@ -5,6 +5,9 @@
 #include <Update.h>
 #include "esp_ota_ops.h"   // H2.2: boot self-test / rollback confirmation
 #include "omni_pins.h"
+#include "omni_hw.h"
+#include "omni_sx.h"
+#include "omni_version.h"
 #include "omni_dongle.h"
 
 // BYH Omni firmware.
@@ -22,6 +25,23 @@
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
 //
+// v37: 2026-11-26 - Omni v11 (SX1280 + RFX2401C) support in the same image.
+//   * Hardware revision is chosen before any pin is driven: NVS board
+//     version >= 11 -> v11 pins, < 6 -> pre-v6 pins, otherwise an SX1280
+//     probe on the v11 pins (omni_hw.cpp) picks v11 or v6-v10. BOARD_CT /
+//     BATT follow the revision (v11: GPIO3 / GPIO4). NVS "radio" overrides
+//     (SETRADIO 0 auto / 1 nRF24 / 2 SX1280).
+//   * SX1280 link (omni_sx.cpp): software request/reply carrying the same
+//     status / config / OTA payloads the nRF ACK carried, duplicate
+//     suppression, interrupt-driven RX task. FLRC 650k by default
+//     (SETSX <profile> <power_dbm> <cap_dbm>). TX power clamped to
+//     <= -3 dBm at the SX1280 (RFX2401C input limit), default -10 dBm.
+//   * SX1280 receivers accept SHOW_LOADN frames with up to 24 cues and
+//     windowed OTA (OTA_DATA2 frames with a byte offset, OTA_QUERY).
+//   * Config response reserved[6] = radio (0 nRF24, 1 SX1280) with
+//     capability bits 0x08 (radio kind valid) and 0x10 (big frames).
+//   * App descriptor version is "byh-omni 37 nrf24,sx1280" (omni_version.h).
+//   * WIPEID keeps the board version and radio override.
 // v36: 2026-11-13 - Communication speed / reliability pass (receiver and
 //   dongle roles):
 //   * Receiver: START_LOAD / RESET / RESET_DVC return to a fully idle state
@@ -116,7 +136,7 @@
 //   (code 1001) in the same loop that accepted it.
 // v31: 2026-11-XX - Receiver parity with os4_receiver v30 (16-bit IDs, NVS
 //   board version, v10 battery calibration) plus dongle / hub dongle modes.
-#define FW_VERSION 36
+// FW_VERSION lives in omni_version.h (shared with ver.c).
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
 // reserved[1] and as `bt` in host JSON. The host keys its firmware catalog
@@ -178,6 +198,11 @@ static const char* CONFIG_KEY_BOARD_VERSION = "board_ver";
 static const char* CONFIG_KEY_FIRE_DUR = "fire_dur";
 static const char* CONFIG_KEY_RF_CH     = "rf_ch";
 static const char* CONFIG_KEY_RF_SID    = "rf_sid";
+// v37: radio override (0 auto, 1 nRF24, 2 SX1280) and SX1280 link settings.
+static const char* CONFIG_KEY_RADIO     = "radio";
+static const char* CONFIG_KEY_SX_PROF   = "sx_prof";
+static const char* CONFIG_KEY_SX_PWR    = "sx_pwr";
+static const char* CONFIG_KEY_SX_PCAP   = "sx_pcap";
 
 // Default fire-pulse width if NVS is empty (matches the legacy
 // FIRE_MS_DURATION #define so unflashed-config receivers behave
@@ -303,7 +328,9 @@ enum MessageType {
   RECEIVER_OTA_STATUS      = 17,
   RECEIVER_CONFIG_QUERY    = 18,
   RECEIVER_CONFIG_RESPONSE = 19,
-  BCAST_CONTROL            = 20   // T27: dongle -> every receiver, pipe 1, no ACK
+  BCAST_CONTROL            = 20,  // T27: dongle -> every receiver, pipe 1, no ACK
+  OTA_DATA2                = 21,  // v37 SX1280: windowed OTA data at a byte offset, no reply
+  OTA_QUERY                = 22   // v37 SX1280: no-op request; its reply is the OTA status
 };
 
 // Bit flags for ReceiverConfigSetMessage.flags. flags == 0 is the
@@ -411,6 +438,8 @@ struct ShowLoadMessage {
 } __attribute__((packed));
 
 #define SHOW_LOADN_MAX_CUES 6
+// v37: an SX1280 frame carries up to 24 cues ((122 - 2) / 5).
+#define SHOW_LOADN_MAX_CUES_BIG 24
 struct ShowLoadNCue {
   uint32_t time;
   uint8_t position;
@@ -477,6 +506,8 @@ struct ReceiverStatusMessage {
 #define RX_CAP_STATUS_FLAGS 0x01   // stateFlags in the status frame is valid
 #define RX_CAP_TIMED_PAUSE  0x02   // honours GenericTimedMessage for PLAY / PAUSE
 #define RX_CAP_RF_CONFIG    0x04   // reserved[4] = RF channel, reserved[5] = system ID
+#define RX_CAP_RADIO_KIND   0x08   // reserved[6] = radio (0 nRF24, 1 SX1280)
+#define RX_CAP_BIG_FRAMES   0x10   // SHOW_LOADN up to 24 cues, OTA_DATA2 / OTA_QUERY
 
 static_assert(sizeof(ReceiverStatusMessage) == 32, "receiver status must fit one nRF24 payload");
 
@@ -506,6 +537,19 @@ struct ReceiverConfigResponseMessage {
   uint16_t fireDurationMs;    // currently-effective fire pulse width (ms)
   uint8_t  reserved[8];       // reserved[0] = v30 nodeID high byte
                               // reserved[1] = v35 board type (BOARD_TYPE)
+                              // reserved[3] = capability bits (RX_CAP_*)
+                              // reserved[4] / [5] = RF channel / system ID
+                              // reserved[6] = v37 radio (OmniRadioKind)
+} __attribute__((packed));
+
+// v37 OTA_DATA2 (SX1280): firmware bytes at an absolute offset. Sent in
+// windows without a reply; the receiver applies a frame only when offset
+// equals the bytes written so far, and the dongle reads progress from the
+// OTA status reply to an OTA_QUERY.
+struct OtaData2Message {
+  uint8_t  type;      // OTA_DATA2
+  uint32_t offset;
+  // Followed by the data bytes.
 } __attribute__((packed));
 
 static_assert(sizeof(ReceiverConfigResponseMessage) == 17, "config response wire layout changed");
@@ -557,6 +601,15 @@ bool lastAckPayloadValid = false;
 #define OTA_INACTIVITY_TIMEOUT_MS 30000UL
 
 RF24 radio;
+// v37: which radio this board has (from omniSelectHardware()).
+OmniRadioKind radioKind = OMNI_RADIO_NRF24;
+static inline bool isSx() { return radioKind == OMNI_RADIO_SX1280; }
+uint8_t radioOverride = 0;     // NVS "radio": 0 auto, 1 nRF24, 2 SX1280
+bool    radioProbeRan = false;
+bool    radioProbeFound = false;
+uint8_t sxProfile     = SX_PROFILE_DEFAULT;
+int8_t  sxPowerDbm    = SX_PWR_DEFAULT_DBM;
+int8_t  sxPowerCapDbm = SX_PWR_HARD_MAX_DBM;
 
 // Must match the dongle scheme. v10 fixed a long-standing bug where
 // RECEIVER_BASE was bitwise-OR'd with NODE_ID instead of arithmetically
@@ -763,8 +816,10 @@ bool bestSyncCandidate(uint32_t nowMs, int64_t* best) {
   return have;
 }
 
-void handleClockSync(ClockSyncMessage* msg, uint8_t msgSize) {
-  uint32_t nowMs = millis();
+// rxMs is when the frame arrived (the SX1280 radio task stamps it at RX
+// done, before the main loop gets to it).
+void handleClockSync(ClockSyncMessage* msg, uint8_t msgSize, uint32_t rxMs) {
+  uint32_t nowMs = rxMs;
   int64_t cand = (int64_t)msg->timestamp - (int64_t)nowMs;
   // Dongles with the epoch byte bump it on every msync, so a host clock
   // step clears the window at once instead of after up to 20s. A legacy
@@ -833,15 +888,18 @@ void handleShowLoad(ShowLoadMessage* msg) {
 
 void handleShowLoadN(ShowLoadNMessage* msg, uint8_t msgSize) {
   uint8_t count = msg->count;
-  if (count > SHOW_LOADN_MAX_CUES) count = SHOW_LOADN_MAX_CUES;
+  // v37: an SX1280 frame can carry more than the nRF24's 6 cues.
+  uint8_t maxCues = isSx() ? SHOW_LOADN_MAX_CUES_BIG : SHOW_LOADN_MAX_CUES;
+  if (count > maxCues) count = maxCues;
   // Each cue is sizeof(ShowLoadNCue); the wire size is 2 + count*sizeof(cue).
-  uint8_t expected = 2 + count * sizeof(ShowLoadNCue);
+  uint16_t expected = 2 + (uint16_t)count * sizeof(ShowLoadNCue);
   if (msgSize < expected) {
     DBG_PRINTLN("ShowLoadN: short payload");
     return;
   }
+  const ShowLoadNCue* cues = (const ShowLoadNCue*)((const uint8_t*)msg + 2);
   for (uint8_t i = 0; i < count; i++) {
-    loadOneCue(msg->cues[i].time, msg->cues[i].position);
+    loadOneCue(cues[i].time, cues[i].position);
   }
   recheckLoadComplete();
 }
@@ -1062,6 +1120,70 @@ void getBatteryColorRGB(uint8_t batteryLevel, uint8_t *r, uint8_t *g, uint8_t *b
 void updateOtaStatusLEDs();
 void serviceOtaLoopIteration();
 
+// ---------------------------------------------------------------------------
+// v37 radio glue: every place the receiver touches the radio goes through
+// these, so the protocol code is the same for the nRF24 and the SX1280.
+// ---------------------------------------------------------------------------
+// Load the payload the next request is answered with (the nRF24 ACK
+// payload; the SX1280 software reply).
+void radioLoadReply(const void* buf, uint8_t len) {
+  if (isSx()) { omni_sx::setReply(buf, len); return; }
+  radio.flush_tx();
+  radio.writeAckPayload(0, buf, len);
+}
+
+// Next inbound frame, if any. *bcast: it came to the broadcast address (no
+// reply was sent); *rxMs: millis() when it arrived.
+bool radioNextFrame(uint8_t* buf, uint8_t cap, uint8_t* len, bool* bcast, uint32_t* rxMs) {
+  if (isSx()) {
+    static omni_sx::RxFrame fr;   // 128 B, kept off the loop stack
+    if (!omni_sx::pop(fr)) return false;
+    uint8_t n = fr.len > cap ? cap : fr.len;
+    memcpy(buf, fr.data, n);
+    *len = n;
+    *bcast = fr.broadcast;
+    *rxMs = fr.rxMs;
+    return true;
+  }
+  uint8_t pipe = 0;
+  if (!radio.available(&pipe)) return false;
+  uint8_t n = radio.getDynamicPayloadSize();
+  if (n == 0 || n > 32 || n > cap) {
+    // Corrupted dynamic payload size -- flush and bail.
+    radio.flush_rx();
+    return false;
+  }
+  radio.read(buf, n);
+  *len = n;
+  *bcast = (pipe == 1);
+  *rxMs = millis();
+  return true;
+}
+
+// Re-arm reception after a disconnect.
+void radioRearm() {
+  if (isSx()) { omni_sx::rearm(); return; }
+  radio.flush_tx();
+  radio.flush_rx();
+  radio.openReadingPipe(0, receiverReadAddress());
+  radio.openReadingPipe(1, broadcastAddress());
+  radio.startListening();
+}
+
+rf24_datarate_e otaWireRate(uint8_t b);
+// OTA data-rate hop (nRF24 only; the SX1280 link keeps its profile).
+void radioSetOtaRate(uint8_t wireRate) {
+  if (isSx()) return;
+  radio.setDataRate(otaWireRate(wireRate));
+}
+void radioNormalRate() {
+  if (isSx()) return;
+  radio.setDataRate(RF24_250KBPS);
+}
+
+// Largest inbound frame either radio delivers.
+#define RX_FRAME_CAP SX_MAX_PAYLOAD
+
 // Map a wire dataRate byte to the RF24 enum. 0 / unknown -> 250kbps so a
 // malformed OTA_BEGIN can't push the radio into a state we can't recover
 // from over the air.
@@ -1117,8 +1239,7 @@ void buildOtaStatus(ReceiverOtaStatusMessage* msg) {
 void refreshOtaAckPayload() {
   ReceiverOtaStatusMessage msg;
   buildOtaStatus(&msg);
-  radio.flush_tx();
-  radio.writeAckPayload(0, &msg, sizeof(msg));
+  radioLoadReply(&msg, sizeof(msg));
   lastAckPayloadValid = false;
   lastAckPayloadRefresh = millis();
 }
@@ -1153,7 +1274,7 @@ void otaTeardown(uint8_t err) {
   otaError = err;
   // Restore the standard data rate. The dongle does the same on its
   // side after timing out / aborting, so the channel is symmetric again.
-  radio.setDataRate(RF24_250KBPS);
+  radioNormalRate();
   refreshOtaAckPayload();
 }
 
@@ -1311,6 +1432,41 @@ void handleOtaData(OtaDataMessage* hdr, uint8_t* data, uint8_t dataLen) {
   }
 }
 
+// v37 OTA_DATA2 (SX1280 windowed OTA): append `dataLen` bytes when
+// `offset` is exactly where the image ends so far. Earlier offsets are
+// duplicates from a resent window and later ones follow a lost frame; both
+// are ignored, and the dongle resends from bytesReceived (reported in the
+// OTA status reply).
+void handleOtaData2(OtaData2Message* hdr, uint8_t* data, uint8_t dataLen) {
+  if (otaState != OTA_STATE_PREP_OK && otaState != OTA_STATE_RUNNING) return;
+  otaLastActivityMs = (uint64_t)millis();
+  if (hdr->offset != otaBytesReceived) return;
+  if ((uint32_t)otaBytesReceived + dataLen > otaTotalSize) {
+    otaTeardown(OTA_ERR_OVERSIZE);
+    return;
+  }
+  size_t wrote = Update.write(data, dataLen);
+  if (wrote != dataLen) {
+    OTA_LOG(F("[OTA] WRITE_FAILED off="));
+    OTA_LOG(hdr->offset);
+    OTA_LOG(F(" UpdateErr="));
+    OTA_LOGLN(Update.getError());
+    otaTeardown(OTA_ERR_WRITE_FAILED);
+    return;
+  }
+  otaCrc32Running = otaCrc32Update(otaCrc32Running, data, dataLen);
+  otaBytesReceived += dataLen;
+  // lastChunk counts frames applied; the SX1280 dongle tracks bytes.
+  otaLastChunk = (otaLastChunk == 0xFFFF) ? 0 : (uint16_t)(otaLastChunk + 1);
+  otaState = OTA_STATE_RUNNING;
+  if ((otaBytesReceived & 0xFFFF) < dataLen) {
+    OTA_LOG(F("[OTA] progress bytes="));
+    OTA_LOG(otaBytesReceived);
+    OTA_LOG(F("/"));
+    OTA_LOGLN(otaTotalSize);
+  }
+}
+
 // OTA_END: commit the image and reboot. After ESP.restart() the bootloader
 // jumps to the freshly-written app partition (Update.end(true) flips the
 // OTA-data sector to point at it). NVS is untouched, so identity carries
@@ -1401,14 +1557,12 @@ void otaMarkAppValidIfPending() {
 // loop does.
 void serviceOtaLoopIteration() {
   bool sawAny = false;
-  while (radio.available()) {
-    uint8_t buf[32];
-    uint8_t msgSize = radio.getDynamicPayloadSize();
-    if (msgSize == 0 || msgSize > sizeof(buf)) {
-      radio.flush_rx();
-      break;
-    }
-    radio.read(&buf, msgSize);
+  uint8_t buf[RX_FRAME_CAP];
+  uint8_t msgSize = 0;
+  bool isBcast = false;
+  uint32_t rxMs = 0;
+  while (radioNextFrame(buf, sizeof(buf), &msgSize, &isBcast, &rxMs)) {
+    if (isBcast) continue;
     sawAny = true;
     uint8_t mType = buf[0];
     switch (mType) {
@@ -1418,9 +1572,19 @@ void serviceOtaLoopIteration() {
           refreshOtaAckPayload();
           if (otaState == OTA_STATE_PREP_OK) {
             delay(2);
-            radio.setDataRate(otaWireRate(otaPendingDataRate));
+            radioSetOtaRate(otaPendingDataRate);
           }
         }
+        break;
+      case OTA_DATA2:
+        if (msgSize > sizeof(OtaData2Message)) {
+          handleOtaData2((OtaData2Message*)buf, buf + sizeof(OtaData2Message),
+                         (uint8_t)(msgSize - sizeof(OtaData2Message)));
+          refreshOtaAckPayload();
+        }
+        break;
+      case OTA_QUERY:
+        // Its reply (the OTA status) already went out; nothing to apply.
         break;
       case OTA_DATA: {
         if (msgSize > sizeof(OtaDataMessage)) {
@@ -1440,7 +1604,7 @@ void serviceOtaLoopIteration() {
         if (otaState != OTA_STATE_DONE) {
           // Update.end failed -- restore radio so we can be polled
           // normally and the operator can see the failure code.
-          radio.setDataRate(RF24_250KBPS);
+          radioNormalRate();
         }
         refreshOtaAckPayload();
         break;
@@ -1553,8 +1717,7 @@ void refreshAckPayload() {
 
   ReceiverStatusMessage msg;
   buildStatus(&msg);
-  radio.flush_tx();
-  radio.writeAckPayload(0, &msg, sizeof(msg));
+  radioLoadReply(&msg, sizeof(msg));
   lastAckPayload = msg;
   lastAckPayloadValid = true;
   lastAckPayloadRefresh = millis();
@@ -1572,8 +1735,7 @@ void refreshAckPayloadIfChanged() {
     lastAckPayloadRefresh = millis();
     return;
   }
-  radio.flush_tx();
-  radio.writeAckPayload(0, &msg, sizeof(msg));
+  radioLoadReply(&msg, sizeof(msg));
   lastAckPayload = msg;
   lastAckPayloadValid = true;
   lastAckPayloadRefresh = millis();
@@ -1597,10 +1759,14 @@ void buildConfigResponse(ReceiverConfigResponseMessage* msg) {
   msg->fireDurationMs   = fireDurationMs;
   msg->reserved[0]      = (uint8_t)(NODE_ID >> 8);
   msg->reserved[1]      = BOARD_TYPE;
-  msg->reserved[3]      = RX_CAP_STATUS_FLAGS | RX_CAP_TIMED_PAUSE | RX_CAP_RF_CONFIG;
+  msg->reserved[3]      = RX_CAP_STATUS_FLAGS | RX_CAP_TIMED_PAUSE | RX_CAP_RF_CONFIG |
+                          RX_CAP_RADIO_KIND | (isSx() ? RX_CAP_BIG_FRAMES : 0);
   // reserved[1] is the board type, so channel / system ID use [4] / [5].
-  msg->reserved[4]      = rfChannel;
+  // On the SX1280 the channel is the one actually in use (out-of-band
+  // stored values map to SX_CH_DEFAULT).
+  msg->reserved[4]      = isSx() ? omni_sx::effectiveChannel(rfChannel) : rfChannel;
   msg->reserved[5]      = rfSystemId;
+  msg->reserved[6]      = (uint8_t)radioKind;
 }
 
 // FW v22: load the CONFIG_RESPONSE into the ACK TX FIFO so the dongle's
@@ -1611,8 +1777,7 @@ void buildConfigResponse(ReceiverConfigResponseMessage* msg) {
 void loadConfigResponseIntoAck() {
   ReceiverConfigResponseMessage msg;
   buildConfigResponse(&msg);
-  radio.flush_tx();
-  radio.writeAckPayload(0, &msg, sizeof(msg));
+  radioLoadReply(&msg, sizeof(msg));
   lastAckPayloadValid = false;
   configResponsePending = true;
   lastAckPayloadRefresh = millis();
@@ -1743,9 +1908,18 @@ bool saveIdentityToNVS(uint16_t newId, const char* newIdent) {
   return wroteId != 0 && wroteIdent != 0;
 }
 
+// v37: the hardware facts (board version, radio override) survive a
+// factory reset; only identity and runtime config are cleared. A wiped v11
+// board used to fall back to board version 10.
 void wipeIdentityFromNVS() {
   identityPrefs.begin(IDENTITY_NS, false);
+  bool hadBoard = identityPrefs.isKey(CONFIG_KEY_BOARD_VERSION);
+  uint8_t board = identityPrefs.getUChar(CONFIG_KEY_BOARD_VERSION, 0);
+  bool hadRadio = identityPrefs.isKey(CONFIG_KEY_RADIO);
+  uint8_t radioOv = identityPrefs.getUChar(CONFIG_KEY_RADIO, 0);
   identityPrefs.clear();
+  if (hadBoard && board != 0) identityPrefs.putUChar(CONFIG_KEY_BOARD_VERSION, board);
+  if (hadRadio) identityPrefs.putUChar(CONFIG_KEY_RADIO, radioOv);
   identityPrefs.end();
 }
 
@@ -1774,6 +1948,36 @@ void loadRfConfigFromNVS() {
   identityPrefs.end();
   rfChannel  = (ch <= 125) ? ch : DEFAULT_RF_CHANNEL;
   rfSystemId = sid;
+}
+
+// v37: radio override and SX1280 link settings.
+void loadRadioConfigFromNVS() {
+  identityPrefs.begin(IDENTITY_NS, true);  // read-only
+  radioOverride = identityPrefs.getUChar(CONFIG_KEY_RADIO, 0);
+  sxProfile     = identityPrefs.getUChar(CONFIG_KEY_SX_PROF, SX_PROFILE_DEFAULT);
+  sxPowerDbm    = identityPrefs.getChar(CONFIG_KEY_SX_PWR, SX_PWR_DEFAULT_DBM);
+  sxPowerCapDbm = identityPrefs.getChar(CONFIG_KEY_SX_PCAP, SX_PWR_HARD_MAX_DBM);
+  identityPrefs.end();
+  if (radioOverride > 2) radioOverride = 0;
+  if (sxProfile >= omni_sx::PROFILE_COUNT) sxProfile = SX_PROFILE_DEFAULT;
+  sxPowerCapDbm = omni_sx::clampPower(sxPowerCapDbm, SX_PWR_HARD_MAX_DBM);
+  sxPowerDbm = omni_sx::clampPower(sxPowerDbm, sxPowerCapDbm);
+}
+
+bool saveRadioOverrideToNVS(uint8_t v) {
+  identityPrefs.begin(IDENTITY_NS, false);
+  bool ok = identityPrefs.putUChar(CONFIG_KEY_RADIO, v) > 0;
+  identityPrefs.end();
+  return ok;
+}
+
+bool saveSxConfigToNVS(uint8_t profile, int8_t powerDbm, int8_t capDbm) {
+  identityPrefs.begin(IDENTITY_NS, false);
+  bool ok = identityPrefs.putUChar(CONFIG_KEY_SX_PROF, profile) > 0;
+  ok = (identityPrefs.putChar(CONFIG_KEY_SX_PWR, powerDbm) > 0) && ok;
+  ok = (identityPrefs.putChar(CONFIG_KEY_SX_PCAP, capDbm) > 0) && ok;
+  identityPrefs.end();
+  return ok;
 }
 
 bool saveRfConfigToNVS(uint8_t ch, uint8_t sid) {
@@ -1831,7 +2035,12 @@ bool handleProvisioningLine(const char* line) {
     Serial.print(F(" IDENT="));
     Serial.print(RECEIVER_IDENT);
     Serial.print(F(" BOARD_VERSION="));
-    Serial.println(boardVersion);
+    Serial.print(boardVersion);
+    // v37: flash_omni.py reads RADIO= to pick / guard the image.
+    Serial.print(F(" RADIO="));
+    Serial.print(isSx() ? F("sx1280") : F("nrf24"));
+    Serial.print(F(" FW="));
+    Serial.println(FW_VERSION);
     return true;
   }
 
@@ -1840,7 +2049,68 @@ bool handleProvisioningLine(const char* line) {
     Serial.print(F("RF_CHANNEL="));
     Serial.print(rfChannel);
     Serial.print(F(" RF_SYSTEM_ID="));
-    Serial.println(rfSystemId);
+    Serial.print(rfSystemId);
+    Serial.print(F(" RADIO="));
+    Serial.print(isSx() ? F("sx1280") : F("nrf24"));
+    if (isSx()) {
+      Serial.print(F(" SX_CHANNEL="));
+      Serial.print(omni_sx::effectiveChannel(rfChannel));
+      Serial.print(F(" SX_PROFILE="));
+      Serial.print(sxProfile);
+      Serial.print(F(" SX_POWER_DBM="));
+      Serial.print(sxPowerDbm);
+      Serial.print(F(" SX_POWER_CAP_DBM="));
+      Serial.print(sxPowerCapDbm);
+    }
+    Serial.println();
+    return true;
+  }
+
+  // v37: radio override. 0 = auto (NVS board version, then probe),
+  // 1 = force nRF24 pins, 2 = force SX1280 (v11) pins.
+  if (strncmp(line, "SETRADIO ", 9) == 0) {
+    int v = -1;
+    if (sscanf(line + 9, "%d", &v) != 1 || v < 0 || v > 2) {
+      Serial.println(F("ERR SETRADIO -- usage: SETRADIO <0 auto|1 nrf24|2 sx1280>"));
+      return true;
+    }
+    if (!saveRadioOverrideToNVS((uint8_t)v)) {
+      Serial.println(F("ERR SETRADIO -- save failed"));
+      return true;
+    }
+    Serial.print(F("OK SETRADIO "));
+    Serial.print(v);
+    Serial.println(F(" -- restarting"));
+    delay(100);
+    ESP.restart();
+    return true;
+  }
+
+  // v37: SX1280 link settings. Profile must match the dongle's. Power is
+  // clamped to the cap, and the cap to SX_PWR_HARD_MAX_DBM.
+  if (strncmp(line, "SETSX ", 6) == 0) {
+    int prof = -1, pwr = 0, cap = 0;
+    int n = sscanf(line + 6, "%d %d %d", &prof, &pwr, &cap);
+    if (n < 2 || prof < 0 || prof >= omni_sx::PROFILE_COUNT ||
+        pwr < -50 || pwr > 50 || (n == 3 && (cap < -50 || cap > 50))) {
+      Serial.println(F("ERR SETSX -- usage: SETSX <profile 0-3> <power_dbm> [cap_dbm]"));
+      return true;
+    }
+    int8_t newCap = omni_sx::clampPower((int8_t)(n == 3 ? cap : sxPowerCapDbm), SX_PWR_HARD_MAX_DBM);
+    int8_t newPwr = omni_sx::clampPower((int8_t)pwr, newCap);
+    if (!saveSxConfigToNVS((uint8_t)prof, newPwr, newCap)) {
+      Serial.println(F("ERR SETSX -- save failed"));
+      return true;
+    }
+    Serial.print(F("OK SETSX SX_PROFILE="));
+    Serial.print(prof);
+    Serial.print(F(" SX_POWER_DBM="));
+    Serial.print(newPwr);
+    Serial.print(F(" SX_POWER_CAP_DBM="));
+    Serial.print(newCap);
+    Serial.println(F(" -- restarting"));
+    delay(100);
+    ESP.restart();
     return true;
   }
 
@@ -2439,6 +2709,13 @@ void setup() {
   // Board version changes pin mappings and output-enable polarity, so it must
   // be loaded before any hardware is initialized.
   loadBoardVersionFromNVS();
+  loadRadioConfigFromNVS();
+  // v37: settle the hardware revision (radio, BOARD_CT and BATT pins)
+  // before any pin is driven or the board-count ADC is read. See omni_hw.h.
+  omniSelectHardware(boardVersion, radioOverride, &radioProbeRan, &radioProbeFound);
+  radioKind = omniPins->radio;
+  // A v11 board still on the default board version reports 11 (not saved).
+  if (isSx() && boardVersion < 11) boardVersion = 11;
 
   pinMode(SHIFT_OUT_OE, OUTPUT);
   if (boardVersion >= 8) digitalWrite(SHIFT_OUT_OE, LOW);
@@ -2493,6 +2770,11 @@ void setup() {
   }
 
   Serial.print(F("Board Version: ")); Serial.println(boardVersion);
+  Serial.print(F("Radio: "));
+  Serial.print(isSx() ? F("SX1280") : F("nRF24"));
+  if (radioOverride != 0) Serial.print(F(" (NVS override)"));
+  else if (radioProbeRan)  Serial.print(radioProbeFound ? F(" (probe found SX1280)") : F(" (probe: none)"));
+  Serial.println();
   Serial.print(F("FW Version: "));    Serial.println(FW_VERSION);
   Serial.print(F("Board-count ADC: ")); Serial.println(boardCountRaw);
   if (omniRole != OMNI_ROLE_RECEIVER) {
@@ -2548,6 +2830,24 @@ void setup() {
     return;
   }
 
+  if (isSx()) {
+    omni_sx::Config sc;
+    sc.channel     = rfChannel;
+    sc.systemId    = rfSystemId;
+    sc.profile     = sxProfile;
+    sc.powerDbm    = sxPowerDbm;
+    sc.powerCapDbm = sxPowerCapDbm;
+    while (!omni_sx::begin(sc, NODE_ID, true)) {
+      Serial.println(F("ERROR: SX1280 not responding!"));
+      delay(5000);
+    }
+    Serial.print(F("SX1280 up: ch="));
+    Serial.print(omni_sx::appliedChannel());
+    Serial.print(F(" profile="));
+    Serial.print(sxProfile);
+    Serial.print(F(" power_dbm="));
+    Serial.println(omni_sx::appliedPowerDbm());
+  } else {
   if (boardVersion < 6) SPI.begin(36, 37, 35);
   else                  SPI.begin(35, 33, 34);
 
@@ -2584,6 +2884,7 @@ void setup() {
 
   Serial.print(F("Receiver address: 0x"));
   Serial.println((uint32_t)receiverReadAddress(), HEX);
+  }  // nRF24
 
   zeroTargets();
   testLEDStrip_pulsingGreen();
@@ -2667,18 +2968,13 @@ void loop() {
 
   uint64_t now = getSynchronizedTime();
 
-  uint8_t rxPipe = 0;
-  while (radio.available(&rxPipe)) {
-    uint8_t buf[32];
-    uint8_t msgSize = radio.getDynamicPayloadSize();
-    if (msgSize == 0 || msgSize > sizeof(buf)) {
-      // Corrupted dynamic payload size — flush and bail.
-      radio.flush_rx();
-      break;
-    }
-    radio.read(&buf, msgSize);
+  uint8_t buf[RX_FRAME_CAP];
+  uint8_t msgSize = 0;
+  bool isBcast = false;
+  uint32_t rxMs = 0;
+  while (radioNextFrame(buf, sizeof(buf), &msgSize, &isBcast, &rxMs)) {
     uint8_t mType = buf[0];
-    if (rxPipe == 1) {
+    if (isBcast) {
       // Broadcast control (T27): no ACK went out, so the ACK payload and
       // the poll-contact bookkeeping are left alone.
       if (mType == BCAST_CONTROL) handleBroadcast(buf, msgSize);
@@ -2697,7 +2993,7 @@ void loop() {
         if (msgSize >= sizeof(ManualFireMessage)) handleManualFire((ManualFireMessage*)buf);
         break;
       case CLOCK_SYNC:
-        if (msgSize >= sizeof(ClockSyncMessage)) handleClockSync((ClockSyncMessage*)buf, msgSize);
+        if (msgSize >= sizeof(ClockSyncMessage)) handleClockSync((ClockSyncMessage*)buf, msgSize, rxMs);
         break;
       case START_LOAD:
         if (msgSize >= sizeof(StartLoadMessage)) handleStartLoad((StartLoadMessage*)buf);
@@ -2730,13 +3026,16 @@ void loop() {
           refreshOtaAckPayload();
           if (otaState == OTA_STATE_PREP_OK) {
             delay(2);  // let the radio drain the ACK before we hop
-            radio.setDataRate(otaWireRate(otaPendingDataRate));
+            radioSetOtaRate(otaPendingDataRate);
           }
           // Skip the normal status refresh / disconnect bookkeeping
           // below; we're now in OTA mode for the next iteration.
           lastCmdReceivedMs = (uint64_t)millis();
           continue;
         }
+        break;
+      case OTA_QUERY:
+        // A poll whose reply carries the current status; nothing to apply.
         break;
       case RECEIVER_CONFIG_QUERY:
         if (msgSize >= sizeof(ReceiverConfigSetMessage)) {
@@ -2826,11 +3125,7 @@ void loop() {
     pollGapNextIdx = 0;
     prevPollMs = 0;
     // Re-arm the radio in case it's stuck in a weird state.
-    radio.flush_tx();
-    radio.flush_rx();
-    radio.openReadingPipe(0, receiverReadAddress());
-    radio.openReadingPipe(1, broadcastAddress());
-    radio.startListening();
+    radioRearm();
     refreshAckPayload();
     // Bump lastCmdReceivedMs so we don't re-trigger every loop iter
     // until the next real contact arrives.

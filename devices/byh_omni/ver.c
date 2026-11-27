@@ -22,12 +22,15 @@
  *     upgraded.
  *   - `app_elf_sha256` is patched into the binary post-link by the image
  *     tool regardless of who defines the symbol, so it is left zeroed here.
- *   - `version` is cosmetic on the host side (the omni reports its
- *     integer FW_VERSION over telemetry separately); it is not compared.
+ *   - `version` carries the FW_VERSION and the radios this image drives
+ *     ("byh-omni 37 nrf24,sx1280", see omni_version.h). The host refuses to
+ *     flash an image without "sx1280" onto a board that reports an SX1280.
+ *     It is 32 bytes including the NUL.
  */
 
 #include <stdint.h>
 #include "esp_app_desc.h"
+#include "omni_version.h"
 
 #ifndef IDF_VER
 #define IDF_VER ""
@@ -42,7 +45,7 @@ const esp_app_desc_t esp_app_desc = {
     .magic_word = ESP_APP_DESC_MAGIC_WORD,
     .secure_version = 0,
     .reserv1 = {0, 0},
-    .version = "byh-omni",
+    .version = OMNI_APP_DESC_VERSION,
     .project_name = "byh_omni",
     .time = __TIME__,
     .date = __DATE__,
