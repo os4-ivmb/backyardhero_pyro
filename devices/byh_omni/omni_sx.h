@@ -46,14 +46,16 @@ namespace omni_sx {
 #define SX_PWR_DEFAULT_DBM  (-10)
 static_assert(SX_PWR_HARD_MAX_DBM <= 0, "SX1280 drive must stay below the RFX2401C input limit");
 
-// Channel numbering matches the nRF24: centre = 2400 + ch MHz. Centres are
-// kept inside 2402..2478 MHz; anything else (e.g. the legacy nRF default
-// 85 = 2485 MHz, outside the ISM band) maps to SX_CH_DEFAULT. Both ends
-// apply the same mapping, so a dongle and receiver given the same stored
-// channel always meet.
-#define SX_CH_MIN     2
-#define SX_CH_MAX     78
-#define SX_CH_DEFAULT 76
+// Channel numbering matches the nRF24: centre = 2400 + ch MHz. Any channel
+// the SX1280 can tune (0..100 = 2400..2500 MHz) is used as given, so the
+// fleet's channel 85 (2485 MHz) works unchanged. Note 85 is above the
+// 2483.5 MHz ISM band edge: it is meant for a closed setting, and the
+// harmonic filter / PA have not been checked there. Values the SX1280 can't
+// tune map to SX_CH_DEFAULT; both ends apply the same mapping, so a dongle
+// and receiver given the same stored channel always meet.
+#define SX_CH_MIN     0
+#define SX_CH_MAX     100
+#define SX_CH_DEFAULT 85
 uint8_t effectiveChannel(uint8_t requested);
 
 enum Profile : uint8_t {

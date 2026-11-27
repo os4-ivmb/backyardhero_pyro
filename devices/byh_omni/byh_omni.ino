@@ -1762,8 +1762,8 @@ void buildConfigResponse(ReceiverConfigResponseMessage* msg) {
   msg->reserved[3]      = RX_CAP_STATUS_FLAGS | RX_CAP_TIMED_PAUSE | RX_CAP_RF_CONFIG |
                           RX_CAP_RADIO_KIND | (isSx() ? RX_CAP_BIG_FRAMES : 0);
   // reserved[1] is the board type, so channel / system ID use [4] / [5].
-  // On the SX1280 the channel is the one actually in use (out-of-band
-  // stored values map to SX_CH_DEFAULT).
+  // On the SX1280 the channel is the one actually in use (values it can't
+  // tune map to SX_CH_DEFAULT).
   msg->reserved[4]      = isSx() ? omni_sx::effectiveChannel(rfChannel) : rfChannel;
   msg->reserved[5]      = rfSystemId;
   msg->reserved[6]      = (uint8_t)radioKind;

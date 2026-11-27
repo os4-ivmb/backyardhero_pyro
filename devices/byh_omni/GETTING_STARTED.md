@@ -47,7 +47,7 @@ Board v11 replaces the nRF24L01+ with an SX1280 behind the RFX2401C PA/LNA. The 
 
 - **Provisioning:** set the board version to 11 (`flash_omni.py --set-board --board-version 11`, or `SETBOARD 11` over serial). A v11 board left at the default 10 is still detected at boot by an SX1280 probe, and the boot log says `Radio: SX1280 (probe found SX1280)`. `WIPEID` keeps the board version.
 - **One radio per system:** SX1280 receivers only talk to an SX1280 base, and nRF24 receivers to an nRF24 base. The status JSON, `rxcfg` and the host UI show the radio (`rd`: 0 nRF24, 1 SX1280).
-- **Channel:** the stored `rf_ch` / host `rf_channel` uses the same numbering (2400 + ch MHz). On the SX1280, values outside 2..78 (including the legacy default 85) map to 76 (2476 MHz).
+- **Channel:** the stored `rf_ch` / host `rf_channel` uses the same numbering (2400 + ch MHz). The SX1280 uses the stored channel as given (0..100 = 2400..2500 MHz) and defaults to 85 (2485 MHz) like the nRF24 fleet. Channel 85 is above the 2483.5 MHz ISM band edge, so use it only in a closed setting.
 - **Link settings:** `SETSX <profile> <power_dbm> [cap_dbm]` over serial. Profile 0 = FLRC 1.3M, 1 = FLRC 650k (default), 2 = FLRC 325k, 3 = LoRa SF7/BW800; it must match the base's (host JSON `rf_profile`). Power at the SX1280 pin defaults to -10 dBm (about +15 dBm after the PA) and is capped at -3 dBm, or lower with `cap_dbm` (EU: -7). `GETRF` prints the values in use.
 - **Bench override:** `SETRADIO 0|1|2` (auto / nRF24 / SX1280) skips detection.
 
