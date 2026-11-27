@@ -34,11 +34,18 @@
 #   bin/latest.boot_app0.bin   -> newest byh_omni_v<N>.boot_app0.bin
 #
 # FW_VERSION is read directly from `#define FW_VERSION` in
-# devices/byh_omni/byh_omni.ino. Re-running at the same FW_VERSION
+# devices/byh_omni/omni_version.h (shared with ver.c, which stamps it and the
+# supported radios into the app descriptor). Re-running at the same FW_VERSION
 # overwrites the existing bins (with a warning) -- bump FW_VERSION in the
 # sketch to produce new artifacts alongside the old ones.
 #
-# Requires: arduino-cli + the ESP32 core. arduino-cli reuses your existing
+# Size gate: the build fails if the app image exceeds OMNI_APP_MAX_PCT
+# (default 90) percent of the 1.25 MB OTA app slot, so an image that would
+# leave no room to grow is caught before it ships.
+#
+# Requires: arduino-cli + the ESP32 core + libraries RF24, Adafruit
+# NeoPixel, ArduinoJson and RadioLib 7.8.1 (SX1280, omni v11). Sketch-level
+# build_opt.h trims RadioLib to the SX128x driver. arduino-cli reuses your existing
 # ~/Library/Arduino15 install for the core, so no extra setup is needed
 # on a machine that already builds via the Arduino IDE.
 
@@ -47,6 +54,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKETCH_DIR="$(cd "${SCRIPT_DIR}/../byh_omni" && pwd)"
 SKETCH_INO="${SKETCH_DIR}/byh_omni.ino"
+VERSION_H="${SKETCH_DIR}/omni_version.h"
+RADIOLIB_VERSION="7.8.1"
+# The default ESP32-S2 4 MB partition table gives each OTA slot 0x140000.
+APP_SLOT_BYTES=1310720
+OMNI_APP_MAX_PCT="${OMNI_APP_MAX_PCT:-90}"
 BIN_DIR="${SKETCH_DIR}/bin"
 BUILD_DIR="${SKETCH_DIR}/.build"
 
@@ -92,8 +104,8 @@ EOF
   exit 1
 fi
 
-FW_VERSION="$(awk '/^#define[[:space:]]+FW_VERSION[[:space:]]+/ { print $3; exit }' "${SKETCH_INO}")"
-[[ -n "${FW_VERSION}" ]] || err "couldn't parse FW_VERSION from ${SKETCH_INO}"
+FW_VERSION="$(awk '/^#define[[:space:]]+FW_VERSION[[:space:]]+/ { print $3; exit }' "${VERSION_H}")"
+[[ -n "${FW_VERSION}" ]] || err "couldn't parse FW_VERSION from ${VERSION_H}"
 info "FW_VERSION = ${FW_VERSION}"
 
 if ! arduino-cli core list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "esp32:esp32"; then
@@ -110,6 +122,14 @@ If you build via the Arduino IDE today, run:
 (The first three lines only need to be run once.)
 EOF
   exit 1
+fi
+
+# RadioLib drives the SX1280 on omni v11. omni_sx.cpp relies on SX128x
+# details that change between releases, so insist on the tested version.
+installed_radiolib="$(arduino-cli lib list 2>/dev/null | awk '$1 == "RadioLib" { print $2; exit }')"
+if [[ "${installed_radiolib}" != "${RADIOLIB_VERSION}" ]]; then
+  err "RadioLib ${RADIOLIB_VERSION} required (found '${installed_radiolib:-none}'). Run:
+    arduino-cli lib install \"RadioLib@${RADIOLIB_VERSION}\""
 fi
 
 # arduino-esp32 ships boot_app0.bin in its tools/partitions/ folder. We copy
@@ -150,6 +170,14 @@ PT_SRC="${BUILD_DIR}/byh_omni.ino.partitions.bin"
 [[ -f "${APP_SRC}" ]] || err "expected app binary not produced: ${APP_SRC}"
 [[ -f "${BL_SRC}" ]]  || err "expected bootloader binary not produced: ${BL_SRC}"
 [[ -f "${PT_SRC}" ]]  || err "expected partitions binary not produced: ${PT_SRC}"
+
+# Size gate, before anything is copied into bin/.
+app_bytes="$(stat -f%z "${APP_SRC}" 2>/dev/null || stat -c%s "${APP_SRC}")"
+app_pct=$(( app_bytes * 100 / APP_SLOT_BYTES ))
+info "app image ${app_bytes} B = ${app_pct}% of the ${APP_SLOT_BYTES} B OTA slot (limit ${OMNI_APP_MAX_PCT}%)"
+if (( app_bytes * 100 > APP_SLOT_BYTES * OMNI_APP_MAX_PCT )); then
+  err "app image is over ${OMNI_APP_MAX_PCT}% of the OTA slot; trim it (or raise OMNI_APP_MAX_PCT knowingly)"
+fi
 
 cp "${APP_SRC}"      "${OUT_APP}"
 cp "${BL_SRC}"       "${OUT_BL}"

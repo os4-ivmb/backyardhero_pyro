@@ -71,7 +71,8 @@ jobs:
           case "${device}" in
             receiver) sketch="devices/os4_receiver/os4_receiver.ino"; build="devices/utils/build_receiver.sh" ;;
             dongle)   sketch="devices/os4_dongle/os4_dongle.ino";     build="devices/utils/build_dongle.sh" ;;
-            omni)     sketch="devices/byh_omni/byh_omni.ino";         build="devices/utils/build_omni.sh" ;;
+            # byh_omni keeps FW_VERSION in omni_version.h (shared with ver.c).
+            omni)     sketch="devices/byh_omni/omni_version.h";       build="devices/utils/build_omni.sh" ;;
           esac
 
           version="$(awk '/^#define[[:space:]]+FW_VERSION[[:space:]]+/ { print $3; exit }' "${sketch}")"
@@ -111,6 +112,9 @@ jobs:
           # build_receiver.sh / build_omni.sh don't auto-install libs
           # (build_dongle.sh does); install the shared set here so all builds work.
           arduino-cli lib install "RF24" "Adafruit NeoPixel" "ArduinoJson"
+          # byh_omni v37+ (SX1280 on omni v11). Pinned: omni_sx.cpp uses
+          # RadioLib's SX128x internals (regulator mode, protected helpers).
+          arduino-cli lib install "RadioLib@7.8.1"
 
       - name: Build firmware
         run: ./${{ steps.meta.outputs.build }}

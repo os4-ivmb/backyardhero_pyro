@@ -35,6 +35,13 @@ Four modes:
 
 `--node N`, `--ident NAME`, and `--board-version N` skip the prompts.
 
+Radio guard (v37): omni v11 boards carry an SX1280 instead of the nRF24 and
+need byh_omni v37 or newer (the app descriptor's version lists the radios,
+e.g. "byh-omni 37 nrf24,sx1280"). Before flashing, the script asks the
+running omni for GETID; if it reports RADIO=sx1280, or the board version is
+11 or higher, an image that doesn't drive the SX1280 is refused. `--force`
+overrides.
+
 Dependencies are installed automatically into devices/utils/.venv on
 first run (pyserial + esptool). No manual pip install needed; macOS
 Homebrew Python's PEP 668 protection is sidestepped by the venv. To
@@ -318,11 +325,11 @@ def prompt_ident(default: str) -> str:
     return raw
 
 
-def prompt_board_version(default: int = 10) -> int:
+def prompt_board_version() -> int:
+    # No default: a wrong board version picks the wrong pins (v11 = SX1280).
+    # Read it off the PCB silkscreen.
     while True:
-        raw = input(f"Omni board version [default {default}]: ").strip()
-        if not raw:
-            return default
+        raw = input("Omni board version, as printed on the PCB (e.g. 10, 11): ").strip()
         if raw.isdigit() and 1 <= int(raw) <= 255:
             return int(raw)
         print("  must be an integer from 1-255")
@@ -534,7 +541,7 @@ def read_until_any(ser: serial.Serial, needles: list[str], timeout_s: float) -> 
 
 # Replies to the GETID / GETRF provisioning commands. Anchored to a line
 # start so "OK SETID NODE_ID=..." (the pre-restart ack) never matches.
-GETID_RE = re.compile(r"(?m)^NODE_ID=(\d+) IDENT=(\S*) BOARD_VERSION=(\d+)")
+GETID_RE = re.compile(r"(?m)^NODE_ID=(\d+) IDENT=(\S*) BOARD_VERSION=(\d+)(?: RADIO=(\w+))?")
 GETRF_RE = re.compile(r"(?m)^RF_CHANNEL=(\d+) RF_SYSTEM_ID=(\d+)")
 
 
@@ -755,6 +762,10 @@ def parse_args() -> argparse.Namespace:
              "(85 / 0 on a fresh omni).",
     )
     p.add_argument(
+        "--force", action="store_true",
+        help="flash even if the image doesn't drive the omni's radio (SX1280 on v11).",
+    )
+    p.add_argument(
         "--board-version", type=int,
         help="omni hardware board version (1-255). Skips the prompt for --full / --set-id / --set-board.",
     )
@@ -776,6 +787,57 @@ def collect_identity_prompts(args: argparse.Namespace) -> tuple[int, str, int]:
     if not (1 <= board_version <= 255):
         raise SystemExit(f"[flash_omni] board version out of range: {board_version}")
     return node_id, ident, board_version
+
+
+def image_radios(app_bin: Path) -> set[str]:
+    """Radios an app image drives, from its esp_app_desc `version` (0x30)."""
+    try:
+        head = app_bin.read_bytes()[:0x80]
+    except OSError:
+        return set()
+    if len(head) < 0x70 or head[0] != 0xE9 or int.from_bytes(head[0x20:0x24], "little") != 0xABCD5432:
+        return set()
+    parts = head[0x30:0x50].split(b"\0", 1)[0].decode("ascii", "replace").split()
+    if len(parts) >= 3 and parts[0] == "byh-omni":
+        return {r for r in parts[2].split(",") if r}
+    return {"nrf24"}
+
+
+def board_radio(port: str, board_version: int | None) -> str | None:
+    """The radio of the omni on `port`: asks a running omni (GETID RADIO=),
+    else infers it from a board version of 11+. None if unknown."""
+    log("checking which radio the omni on this port has (GETID)...")
+    try:
+        m = poll_command(port, "GETID", GETID_RE, timeout_s=4.0)
+    except SystemExit:
+        m = None   # port not openable right now; esptool will report it
+    if m is not None and m.group(4):
+        return m.group(4).lower()
+    seen_bv = int(m.group(3)) if m is not None else None
+    bv = board_version if board_version is not None else seen_bv
+    if bv is not None and bv >= 11:
+        return "sx1280"
+    if m is not None:
+        return "nrf24"   # pre-v37 firmware answers without RADIO=, so it's an nRF24 board
+    return None
+
+
+def check_image_radio(args: argparse.Namespace, port: str, app_bin: Path,
+                      board_version: int | None) -> None:
+    radio = board_radio(port, board_version)
+    if radio is None:
+        log("radio unknown (omni didn't answer, no board version given); not checking.")
+        return
+    have = image_radios(app_bin)
+    if radio in have:
+        log(f"radio {radio}: image drives {', '.join(sorted(have))} -- OK")
+        return
+    msg = (f"this omni has an {radio} radio but {app_bin.name} only drives "
+           f"{', '.join(sorted(have)) or 'unknown'} (v11 boards need byh_omni v37+)")
+    if args.force:
+        log(f"WARNING: {msg}; flashing anyway (--force).")
+        return
+    raise SystemExit(f"[flash_omni] refusing to flash: {msg}. Use --force to override.")
 
 
 def _format_bin_label(p: Path) -> str:
@@ -859,8 +921,11 @@ def _main(args: argparse.Namespace) -> int:
     port = args.port = args.port or prompt_port()
     log(f"using port: {port}")
 
+    app_image = dict(flash_pairs)[OFFSET_APP]
+
     if args.full:
         node_id, ident, board_version = collect_identity_prompts(args)
+        check_image_radio(args, port, app_image, board_version)
         run_esptool_flash(port, flash_pairs)
         # Send SETID with the hardware board version in one
         # transaction/restart once the omni answers GETID.
@@ -869,12 +934,14 @@ def _main(args: argparse.Namespace) -> int:
 
     if args.set_id:
         node_id, ident, board_version = collect_identity_prompts(args)
+        check_image_radio(args, port, app_image, board_version)
         run_esptool_flash(port, flash_pairs)
         post_flash_provision(port, node_id, ident, board_version)
         return 0
 
     # Default: app-only flash, no provisioning. Confirm post-flash that
     # the chip's preserved identity is intact.
+    check_image_radio(args, port, app_image, args.board_version)
     run_esptool_flash(port, flash_pairs)
     seen_id, seen_ident, seen_board_version = post_flash_confirm_identity(port)
 
