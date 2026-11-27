@@ -4,7 +4,7 @@ import { ensureHardware } from '@/util/apiGuards';
 import { COMMAND_DIR, STAGING_DIR } from '@/util/paths';
 import { writeCommandFile } from '@/util/commandFile';
 import { getRepo } from '@/data';
-import { imageMismatchError } from '@/util/firmwareVersion';
+import { imageMismatchError, radioMismatchError } from '@/util/firmwareVersion';
 // Hard cap on the upload size. The receiver image today is ~340KB; we
 // allow ~4MB to give headroom for partition-scheme growth and base64
 // expansion (~4/3 vs raw bytes).
@@ -76,6 +76,8 @@ export default async function handler(req, res) {
         const row = await repo.receivers.getById(ident);
         const mismatch = imageMismatchError(file_name, row?.board_type, 'receiver');
         if (mismatch) return res.status(409).json({ error: mismatch });
+        const radioErr = radioMismatchError(image, row?.radio, 'receiver');
+        if (radioErr) return res.status(409).json({ error: radioErr });
       } catch (e) {
         console.warn('ota_flash: board type check skipped:', e?.message);
       }

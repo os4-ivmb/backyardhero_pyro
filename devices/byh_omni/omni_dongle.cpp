@@ -2834,7 +2834,8 @@ static bool sxOtaSendChunk(uint16_t idx, uint16_t len, uint32_t budgetMs) {
       anyReply = true;
       if (st.state != /*PREP_OK*/1 && st.state != /*RUNNING*/2) {
         // Receiver left OTA mode (inactivity watchdog, write error, reboot).
-        emitOtaNackCompact(idx, true, true, st.state, st.errorCode, st.lastChunk,
+        // `last` is in host chunk units (the host resumes from it).
+        emitOtaNackCompact(idx, true, true, st.state, st.errorCode, otaLastAckedChunk,
                            st.bytesReceived, 1);
         otaFinishMode("error", "err", "rx_dropped_ota");
         return false;
@@ -2860,7 +2861,7 @@ static bool sxOtaSendChunk(uint16_t idx, uint16_t len, uint32_t budgetMs) {
     if (pos >= end) pos = base;
   }
   otaHwRetryBursts++;
-  emitOtaNackCompact(idx, anyReply, anyReply, st.state, st.errorCode, st.lastChunk,
+  emitOtaNackCompact(idx, anyReply, anyReply, st.state, st.errorCode, otaLastAckedChunk,
                      st.bytesReceived, 0);
   return false;
 }

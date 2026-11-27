@@ -9,7 +9,9 @@ from enum import Enum
 from led_control import ERR_STATE, RUN_STATE
 from config_loader import load_system_config
 
-from .OtaFlashDriver import OtaFlashDriver
+from .OtaFlashDriver import (
+    OtaFlashDriver, OTA_CHUNK_BYTES, RADIO_NRF24, RADIO_SX1280, image_radios,
+)
 from .CommandWindow import RESULT_NAMES
 from .DongleFlashDriver import DongleFlashDriver
 
@@ -485,6 +487,18 @@ class BYHProtocolHandler:
         except (FileNotFoundError, IOError) as e:
             return False, f"OTA refused: could not read image: {e}"
 
+        # v37: an SX1280 receiver must get an image that drives the SX1280;
+        # the dongle's `otamax` sets the chunk size.
+        receiver_radio = self._receiver_radio(ident)
+        dongle_radio = self.parent.dongle_radio
+        if (receiver_radio is not None and dongle_radio is not None
+                and receiver_radio != dongle_radio):
+            return False, (
+                f"OTA refused: '{ident}' has radio {receiver_radio} but the base "
+                f"has radio {dongle_radio}; they can't talk to each other."
+            )
+        chunk_bytes = self.parent.dongle_ota_max or OTA_CHUNK_BYTES
+
         board_type = self._receiver_board_type(ident)
         expected_project = OTA_PROJECT_BY_BOARD_TYPE.get(board_type)
         if expected_project is None:
@@ -505,10 +519,36 @@ class BYHProtocolHandler:
             rate=int(rate),
             file_name=os.path.basename(image_path),
             expected_project=expected_project,
+            chunk_bytes=chunk_bytes,
+            target_radio=receiver_radio if receiver_radio is not None else dongle_radio,
         )
         if ok:
             self.parent.mark_state_dirty()
         return ok, msg
+
+    def _receiver_radio(self, ident):
+        """Radio of a receiver (0 nRF24, 1 SX1280), None if unknown. Live
+        status first, then the value persisted from the last rxcfg."""
+        status = (self.receivers.get(ident) or {}).get('status') or {}
+        rd = status.get('radio')
+        if rd is None:
+            try:
+                conn = sqlite3.connect(db_filepath, timeout=5.0)
+                try:
+                    cur = conn.cursor()
+                    cur.execute("PRAGMA table_info(Receivers)")
+                    if any(col[1] == 'radio' for col in cur.fetchall()):
+                        cur.execute("SELECT radio FROM Receivers WHERE id = ?", (ident,))
+                        row = cur.fetchone()
+                        rd = row[0] if row else None
+                finally:
+                    conn.close()
+            except sqlite3.Error as e:
+                print(f"OTA: could not read radio for {ident}: {e}")
+        try:
+            return int(rd) if rd is not None else None
+        except (TypeError, ValueError):
+            return None
 
     def _receiver_board_type(self, ident):
         """Product family of a receiver: 0 = dedicated os4_receiver, 1 = omni,
@@ -564,6 +604,21 @@ class BYHProtocolHandler:
             return False, "Dongle update refused: system is armed. Disarm first."
         if self.ota_driver.is_busy():
             return False, "Dongle update refused: a receiver OTA flash is in flight."
+        # v37: an SX1280 base must get an image that drives the SX1280.
+        if self.parent.dongle_radio == RADIO_SX1280:
+            app_path = (files or {}).get('0x10000')
+            if app_path:
+                try:
+                    with open(app_path, 'rb') as f:
+                        head = f.read(512)
+                    _, version = OtaFlashDriver.parse_esp_app_desc(head + b"\0" * 256)
+                except (OSError, ValueError) as e:
+                    return False, f"Dongle update refused: can't read the app image ({e})."
+                if 'sx1280' not in image_radios(version):
+                    return False, (
+                        f"Dongle update refused: this base has an SX1280 radio and "
+                        f"'{version}' only drives {', '.join(sorted(image_radios(version)))}."
+                    )
 
         ok, msg = self.dongle_flash_driver.start_job(
             mode=mode, files=files, file_names=file_names,
@@ -901,6 +956,8 @@ class BYHProtocolHandler:
         'rc':  'rxCaps',
         # Receiver's stored RF channel / system ID (rxcfg, T26).
         'sid': 'rfSystemId',
+        # v37: receiver radio, 0 = nRF24, 1 = SX1280 (byh_omni v37+ dongles).
+        'rd':  'radio',
     }
 
     def _merge_receiver(self, abbr_dict, lmtoffset):
@@ -1025,19 +1082,23 @@ class BYHProtocolHandler:
     _board_type_column_ready = False
 
     def _ensure_board_type_column(self, cur):
+        """Also adds the v37 `radio` column (0 nRF24, 1 SX1280)."""
         if BYHProtocolHandler._board_type_column_ready:
             return
         cols = {r[1] for r in cur.execute("PRAGMA table_info(Receivers)").fetchall()}
-        if 'board_type' not in cols:
+        for col in ('board_type', 'radio'):
+            if col in cols:
+                continue
             try:
-                cur.execute("ALTER TABLE Receivers ADD COLUMN board_type INTEGER")
+                cur.execute(f"ALTER TABLE Receivers ADD COLUMN {col} INTEGER")
             except sqlite3.OperationalError as e:
                 # Lost a race with sqldb.js adding it -- fine.
                 if 'duplicate column' not in str(e).lower():
                     raise
         BYHProtocolHandler._board_type_column_ready = True
 
-    def _persist_rxcfg_to_db(self, ident, fw, bv, ca, fire_dur, bt=None, rf_ch=None, rf_sid=None):
+    def _persist_rxcfg_to_db(self, ident, fw, bv, ca, fire_dur, bt=None, rf_ch=None, rf_sid=None,
+                             radio=None):
         """Mirror the receiver-reported config into the Receivers table.
 
         Skips silently if the row doesn't exist (operator may have just
@@ -1090,6 +1151,12 @@ class BYHProtocolHandler:
                     board_type = int(bt) if bt is not None else 0
                 except (TypeError, ValueError):
                     board_type = 0
+                # v37 radio. Absent from older dongles, which only drive
+                # nRF24 receivers.
+                try:
+                    radio_val = int(radio) if radio is not None else RADIO_NRF24
+                except (TypeError, ValueError):
+                    radio_val = RADIO_NRF24
 
                 # Auto-derive cues_data from the receiver-reported
                 # cues_available count. Only touch cues_data when:
@@ -1137,6 +1204,7 @@ class BYHProtocolHandler:
                               fw_version = ?,
                               board_version = ?,
                               board_type = ?,
+                              radio = ?,
                               cues_available = ?,
                               config_data = ?,
                               cues_data = ?,
@@ -1147,6 +1215,7 @@ class BYHProtocolHandler:
                             int(fw) if fw is not None else None,
                             int(bv) if bv is not None else None,
                             board_type,
+                            radio_val,
                             int(ca) if ca is not None else None,
                             json.dumps(cfg),
                             cues_data_param,
@@ -1159,6 +1228,7 @@ class BYHProtocolHandler:
                               fw_version = ?,
                               board_version = ?,
                               board_type = ?,
+                              radio = ?,
                               cues_available = ?,
                               config_data = ?,
                               configuration_version = configuration_version + 1,
@@ -1168,6 +1238,7 @@ class BYHProtocolHandler:
                             int(fw) if fw is not None else None,
                             int(bv) if bv is not None else None,
                             board_type,
+                            radio_val,
                             int(ca) if ca is not None else None,
                             json.dumps(cfg),
                             ident,
@@ -1227,6 +1298,7 @@ class BYHProtocolHandler:
             msg_obj.get('bt'),
             msg_obj.get('ch'),
             msg_obj.get('sid'),
+            msg_obj.get('rd'),
         )
 
     def fetch_receiver_config(self, ident, fire_duration_ms=None):
@@ -1439,6 +1511,15 @@ class BYHProtocolHandler:
                     except (TypeError, ValueError):
                         self.parent.dongle_board_type = 0
                     self.parent.dongle_board_type_reported = 'bt' in msg_obj
+                    # v37: radio and OTA chunk size. No `rd` = nRF24.
+                    try:
+                        self.parent.dongle_radio = int(msg_obj.get('rd', RADIO_NRF24))
+                    except (TypeError, ValueError):
+                        self.parent.dongle_radio = RADIO_NRF24
+                    try:
+                        self.parent.dongle_ota_max = int(msg_obj['otamax']) if 'otamax' in msg_obj else None
+                    except (TypeError, ValueError):
+                        self.parent.dongle_ota_max = None
                     if 'bv' in msg_obj:
                         try:
                             self.parent.dongle_board_version = int(msg_obj['bv'])

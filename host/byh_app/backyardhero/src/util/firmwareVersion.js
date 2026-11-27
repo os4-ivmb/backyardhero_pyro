@@ -123,3 +123,82 @@ export function imageMismatchError(fileName, boardType, role, { typeCertain = fa
     `${PRODUCT_BIN_PREFIX[want]}_v<N>.bin.`
   );
 }
+
+// ---------------------------------------------------------------------------
+// Radios (v37). Omni v11 boards carry an SX1280 instead of the nRF24. The
+// board type stays 1 (one byh_omni image drives both), so the catalog is
+// unchanged; what differs is the radio:
+//   * a receiver only talks to a base with the same radio (status `rd`,
+//     Receivers.radio, fw_state.dongle_radio), and
+//   * an SX1280 board needs an image that drives the SX1280. byh_omni v37+
+//     writes "byh-omni <fw> nrf24,sx1280" into the app descriptor's
+//     `version`; older images carry just "byh-omni" and drive the nRF24 only.
+// ---------------------------------------------------------------------------
+export const RADIO_NRF24 = 0;
+export const RADIO_SX1280 = 1;
+export const RADIO_NAME = { [RADIO_NRF24]: 'nrf24', [RADIO_SX1280]: 'sx1280' };
+export const RADIO_LABEL = { [RADIO_NRF24]: 'nRF24', [RADIO_SX1280]: 'SX1280' };
+
+export function normalizeRadio(rd) {
+  if (rd == null) return null;
+  const n = parseInt(String(rd), 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+// esp_app_desc_t sits at 0x20 (after the 24-byte image header and the first
+// 8-byte segment header): magic, secure_version, reserv1[2], version[32],
+// project_name[32].
+const APP_DESC_OFFSET = 0x20;
+const APP_DESC_MAGIC = 0xabcd5432;
+
+// Works on a Node Buffer or any Uint8Array (this module is client-safe).
+function cString(bytes, start, len) {
+  let out = '';
+  for (let i = start; i < start + len && i < bytes.length; i++) {
+    if (bytes[i] === 0) break;
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+}
+
+/** { project, version } from an ESP32 app image, or null if it doesn't parse. */
+export function parseAppDesc(buf) {
+  if (!buf || buf.length < APP_DESC_OFFSET + 80 || buf[0] !== 0xe9) return null;
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const magic = (bytes[APP_DESC_OFFSET] | (bytes[APP_DESC_OFFSET + 1] << 8) |
+    (bytes[APP_DESC_OFFSET + 2] << 16) | (bytes[APP_DESC_OFFSET + 3] << 24)) >>> 0;
+  if (magic !== APP_DESC_MAGIC) return null;
+  return {
+    version: cString(bytes, APP_DESC_OFFSET + 16, 32),
+    project: cString(bytes, APP_DESC_OFFSET + 48, 32),
+  };
+}
+
+/** Radios an app image drives (array of 'nrf24' / 'sx1280'). */
+export function imageRadios(buf) {
+  const desc = parseAppDesc(buf);
+  const parts = (desc?.version || '').split(/\s+/);
+  if (parts.length >= 3 && parts[0] === 'byh-omni') {
+    const list = parts[2].split(',').filter(Boolean);
+    if (list.length) return list;
+  }
+  return ['nrf24'];
+}
+
+/**
+ * Error message when an image can't drive the board's radio, else null.
+ * Unknown radio (not reported yet) is not blocked here; the daemon checks
+ * again before streaming.
+ */
+export function radioMismatchError(buf, radio, role) {
+  const rd = normalizeRadio(radio);
+  if (rd == null) return null;
+  const want = RADIO_NAME[rd];
+  const have = imageRadios(buf);
+  if (want && have.includes(want)) return null;
+  const v = parseAppDesc(buf)?.version || 'this image';
+  return (
+    `This ${role} has an ${RADIO_LABEL[rd] || `radio ${rd}`} radio, but ` +
+    `'${v}' only drives ${have.join(', ')}. Use byh_omni v37 or newer.`
+  );
+}

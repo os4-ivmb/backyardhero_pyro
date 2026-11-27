@@ -38,6 +38,29 @@ from typing import Optional
 # `OTA_MAX_CHUNK_BYTES` on the dongle (32-byte radio payload minus the
 # 3-byte OtaDataMessage header).
 OTA_CHUNK_BYTES = 29
+# A dongle that advertises `otamax` in its status heartbeat (the byh_omni
+# v37+ SX1280 dongle) takes `flash_data` chunks up to that many bytes and
+# relays them as windowed radio frames. Anything else gets 29-byte chunks.
+OTA_CHUNK_BYTES_MAX = 4096
+
+
+def image_radios(version: Optional[str]) -> frozenset:
+    """Radios an image drives, from its app descriptor `version` string.
+
+    byh_omni v37+ writes "byh-omni <fw> <radio>,<radio>" (omni_version.h).
+    Every older image (and os4_*) carries no list and drives the nRF24 only.
+    """
+    parts = (version or "").split()
+    if len(parts) >= 3 and parts[0] == "byh-omni":
+        radios = frozenset(r for r in parts[2].split(",") if r)
+        if radios:
+            return radios
+    return frozenset({"nrf24"})
+
+# Receiver / dongle radio codes (config response reserved[6], status `rd`).
+RADIO_NRF24 = 0
+RADIO_SX1280 = 1
+RADIO_NAMES = {RADIO_NRF24: "nrf24", RADIO_SX1280: "sx1280"}
 
 # How long to wait for an ack/nack on a single chunk before we declare
 # the dongle non-responsive and treat the attempt as timed out. The
@@ -160,6 +183,8 @@ class OtaState:
     last_event_ms: Optional[int] = None
     error: Optional[str] = None
     rate: int = DEFAULT_DATA_RATE
+    # Bytes per `flash_data` chunk (29, or the dongle's `otamax`).
+    chunk_bytes: int = OTA_CHUNK_BYTES
     crc32_hex: Optional[str] = None
     file_name: Optional[str] = None
     # H2.1: parsed from the staged image's esp_app_desc, plus post-flash
@@ -184,6 +209,7 @@ class OtaState:
             "last_event_ms": self.last_event_ms,
             "error": self.error,
             "rate": self.rate,
+            "chunk_bytes": self.chunk_bytes,
             "crc32_hex": self.crc32_hex,
             "file_name": self.file_name,
             "image_project": self.image_project,
@@ -316,9 +342,17 @@ class OtaFlashDriver:
     def start_job(self, ident: str, image_bytes: bytes,
                   rate: int = DEFAULT_DATA_RATE,
                   file_name: Optional[str] = None,
-                  expected_project: str = EXPECTED_PROJECT_NAME
+                  expected_project: str = EXPECTED_PROJECT_NAME,
+                  chunk_bytes: int = OTA_CHUNK_BYTES,
+                  target_radio: Optional[int] = None,
                   ) -> tuple[bool, str]:
-        """Submit a new OTA job. Returns (ok, message)."""
+        """Submit a new OTA job. Returns (ok, message).
+
+        chunk_bytes: the dongle's advertised `otamax` (29 when absent).
+        target_radio: the receiver's radio (RADIO_*), when known. An image
+        that doesn't drive it is refused: an nRF24-only byh_omni (v36 and
+        older) would boot on an SX1280 board with no radio at all.
+        """
         if not ident:
             return False, "ident required"
         if not image_bytes:
@@ -339,6 +373,21 @@ class OtaFlashDriver:
                 f"image is for project '{image_project}', expected "
                 f"'{expected_project}' -- refusing to flash a wrong image"
             )
+        if target_radio is not None:
+            want = RADIO_NAMES.get(int(target_radio))
+            have = image_radios(image_version)
+            if want is None or want not in have:
+                return False, (
+                    f"image '{image_version}' drives {', '.join(sorted(have))} but the "
+                    f"receiver has radio {want or target_radio} -- refusing to flash "
+                    f"firmware that can't run its radio"
+                )
+        try:
+            chunk_bytes = int(chunk_bytes)
+        except (TypeError, ValueError):
+            chunk_bytes = OTA_CHUNK_BYTES
+        if chunk_bytes < OTA_CHUNK_BYTES or chunk_bytes > OTA_CHUNK_BYTES_MAX:
+            chunk_bytes = OTA_CHUNK_BYTES
 
         running_version = self._receiver_reported_fw(ident)
 
@@ -348,7 +397,7 @@ class OtaFlashDriver:
             ):
                 return False, f"OTA driver busy (phase={self.state.phase.value})"
 
-            total_chunks = (len(image_bytes) + OTA_CHUNK_BYTES - 1) // OTA_CHUNK_BYTES
+            total_chunks = (len(image_bytes) + chunk_bytes - 1) // chunk_bytes
             if total_chunks > 0xFFFF:
                 return False, "image too large (>2^16 chunks)"
 
@@ -368,6 +417,7 @@ class OtaFlashDriver:
                 last_event_ms=int(time.time() * 1000),
                 error=None,
                 rate=rate,
+                chunk_bytes=chunk_bytes,
                 crc32_hex=f"{crc32:08x}",
                 file_name=file_name,
                 image_project=image_project,
@@ -498,10 +548,12 @@ class OtaFlashDriver:
         total_size = self.state.total_bytes
         total_chunks = self.state.total_chunks
         image = self._image
+        chunk_bytes = self.state.chunk_bytes
         try:
             print(
                 f"OTA: starting job ident={ident} bytes={total_size} "
-                f"chunks={total_chunks} rate={rate} crc32={crc32_hex}"
+                f"chunks={total_chunks} chunk_bytes={chunk_bytes} rate={rate} "
+                f"crc32={crc32_hex}"
             )
             # Phase 1: send flash_begin and wait for begin_ok
             self._set_phase(OtaPhase.PREP)
@@ -528,8 +580,8 @@ class OtaFlashDriver:
                     self._send("flash_abort")
                     self._set_phase(OtaPhase.ABORTED, "host abort")
                     return
-                start = idx * OTA_CHUNK_BYTES
-                end = min(start + OTA_CHUNK_BYTES, total_size)
+                start = idx * chunk_bytes
+                end = min(start + chunk_bytes, total_size)
                 hex_payload = image[start:end].hex()
 
                 outcome = self._send_chunk_with_retry(idx, hex_payload)
@@ -795,7 +847,7 @@ class OtaFlashDriver:
             if phase == "ack" and int(evt.get("idx", -1)) == idx:
                 with self._lock:
                     self.state.chunks_acked = idx + 1
-                    self.state.bytes_acked = (idx + 1) * OTA_CHUNK_BYTES
+                    self.state.bytes_acked = (idx + 1) * self.state.chunk_bytes
                     if self.state.bytes_acked > self.state.total_bytes:
                         self.state.bytes_acked = self.state.total_bytes
                     self.state.last_event_ms = int(time.time() * 1000)
