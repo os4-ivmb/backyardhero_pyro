@@ -35,7 +35,7 @@
 #define HUB_HTTP_TIMEOUT_MS     3000
 #define HUB_WS_PING_INTERVAL_MS 5000
 #define HUB_WS_IDLE_TIMEOUT_MS  20000
-#define HUB_MAX_LINE            600
+#define HUB_MAX_LINE            1536   // v37: fits a 702-byte SX1280 flash_data line
 
 namespace omni_hub {
 namespace {

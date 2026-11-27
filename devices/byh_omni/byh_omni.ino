@@ -2797,6 +2797,10 @@ void setup() {
   if (omniRole != OMNI_ROLE_RECEIVER) {
     OmniDongleConfig cfg;
     cfg.boardVersion       = boardVersion;
+    cfg.radio              = radioKind;
+    cfg.sxProfile          = sxProfile;
+    cfg.sxPowerDbm         = sxPowerDbm;
+    cfg.sxPowerCapDbm      = sxPowerCapDbm;
     cfg.fwVersion          = FW_VERSION;
     cfg.ident              = RECEIVER_IDENT;
     cfg.hubMode            = (omniRole == OMNI_ROLE_HUB_DONGLE);

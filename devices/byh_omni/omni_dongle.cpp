@@ -18,6 +18,7 @@
 #include "omni_dongle.h"
 #include "omni_hub.h"
 #include "omni_pins.h"
+#include "omni_sx.h"
 
 #include <SPI.h>
 #include <RF24.h>
@@ -50,6 +51,8 @@ OmniDongleConfig dcfg;
 #define FW_VERSION (dcfg.fwVersion)
 // See BOARD_TYPE_* in byh_omni.ino: an omni acting as dongle is type 1.
 #define DONGLE_BOARD_TYPE 1
+// v37: the radio this board drives (OMNI_RADIO_NRF24 / OMNI_RADIO_SX1280).
+static inline bool isSx() { return dcfg.radio == OMNI_RADIO_SX1280; }
 
 // ---------------------------------------------------------------------------
 // Host link: everything the dongle prints goes through `Host`. Over USB it
@@ -290,7 +293,9 @@ enum MessageType {
   RECEIVER_OTA_STATUS      = 17,
   RECEIVER_CONFIG_QUERY    = 18,  // dongle -> receiver (paired with FW v22+)
   RECEIVER_CONFIG_RESPONSE = 19,  // receiver -> dongle (in ACK payload)
-  BCAST_CONTROL            = 20   // T27: dongle -> every receiver, no ACK
+  BCAST_CONTROL            = 20,  // T27: dongle -> every receiver, no ACK
+  OTA_DATA2                = 21,  // v37 SX1280: windowed OTA data at a byte offset, no reply
+  OTA_QUERY                = 22   // v37 SX1280: no-op request; its reply is the OTA status
 };
 
 // Bit flags for ReceiverConfigSetMessage.flags. flags == 0 is a pure
@@ -394,6 +399,10 @@ struct ReceiverStatusMessage {
 #define RX_CAP_STATUS_FLAGS 0x01
 #define RX_CAP_TIMED_PAUSE  0x02
 #define RX_CAP_RF_CONFIG    0x04   // reserved[4] channel, reserved[5] system ID
+#define RX_CAP_RADIO_KIND   0x08   // v37: reserved[6] = radio (0 nRF24, 1 SX1280)
+#define RX_CAP_BIG_FRAMES   0x10   // v37: SHOW_LOADN up to 24 cues, OTA_DATA2 / OTA_QUERY
+// v37: an SX1280 frame carries up to 24 SHOW_LOADN cues ((122 - 2) / 5).
+#define SHOW_LOADN_MAX_CUES_BIG 24
 static_assert(sizeof(ReceiverStatusMessage) == 32, "receiver status wire layout changed");
 
 // dongle -> receiver: fetch config (and optionally apply settings).
@@ -460,6 +469,17 @@ struct ReceiverOtaStatusMessage {
   uint8_t  nodeID;           // low byte; legacy offset preserved
   uint8_t  nodeIDHigh;       // v30 optional trailing byte
 } __attribute__((packed));
+
+// v37 OTA_DATA2 (SX1280 windowed OTA), see the receiver.
+struct OtaData2Message {
+  uint8_t  type;      // OTA_DATA2
+  uint32_t offset;
+} __attribute__((packed));
+// Data bytes per OTA_DATA2 frame and per host `flash_data` chunk on the
+// SX1280. The chunk size is advertised as `otamax` in the status tick; the
+// host only sends chunks this big to a dongle that advertises it.
+#define SX_OTA_FRAME_DATA (SX_MAX_PAYLOAD - (uint8_t)sizeof(OtaData2Message))   // 117
+#define SX_OTA_CHUNK_MAX  (6 * SX_OTA_FRAME_DATA)                               // 702
 
 #define LEGACY_RECEIVER_OTA_STATUS_SIZE 10
 static_assert(sizeof(ReceiverOtaStatusMessage) == 11, "OTA status wire layout changed");
@@ -534,6 +554,7 @@ struct ReceiverInfo {
   uint8_t  fwVersion;
   uint8_t  boardVersion;
   uint8_t  boardType;        // config resp reserved[1]; 0 dedicated, 1 omni
+  uint8_t  radio;            // v37: config resp reserved[6] (RX_CAP_RADIO_KIND)
   uint8_t  numBoards;
   uint8_t  noBoardsDetected;
   uint8_t  cuesAvailable;
@@ -610,6 +631,11 @@ uint8_t rfChannel = 85;
 // rfSystemId salts the RF base address so two independent firing systems on
 // the same channel don't collide. 0 = legacy behavior.
 uint8_t rfSystemId = 0;
+// v37: the SX1280 settings the host can change at run time.
+static uint8_t sxProfileNow  = SX_PROFILE_DEFAULT;
+static int8_t  sxPowerNow    = SX_PWR_DEFAULT_DBM;
+static int8_t  sxPowerCapNow = SX_PWR_HARD_MAX_DBM;
+
 
 struct QueuedCommand {
   uint16_t targetNodeID;
@@ -701,6 +727,15 @@ uint16_t otaLastFrameChunk    = 0xFFFF;
 uint32_t otaSerialDropped     = 0;
 uint64_t otaLastChunkSentMs   = 0;
 uint64_t otaRejoinDeadlineMs  = 0;
+// v37 SX1280 windowed OTA. Host chunks are up to SX_OTA_CHUNK_MAX bytes;
+// the first chunk (idx 0) sets the chunk size, so chunk N starts at byte
+// N * sxOtaChunkSize. The last chunk is kept for flash_recover.
+uint8_t* sxOtaBuf        = nullptr;
+uint16_t sxOtaChunkSize  = 0;
+uint16_t sxOtaLastIdx    = 0xFFFF;
+uint16_t sxOtaLastLen    = 0;
+uint32_t sxOtaBytesAcked = 0;
+void sxOtaReleaseBuffer();
 // Per-chunk RF retry budget on the dongle side, on top of the radio's own
 // auto-retry (5 internal retries per write call). Lets a flaky channel
 // recover without bouncing to the host every time.
@@ -788,7 +823,8 @@ uint64_t tsOffset = 0;
 uint8_t clockEpoch = 0;
 uint64_t lastPrintTime = 0;
 
-#define SERIAL_BUFFER_SIZE 512
+// v37: 1536 fits an SX1280 `flash_data` line (702 bytes as hex).
+#define SERIAL_BUFFER_SIZE 1536
 char serialLineBuffer[SERIAL_BUFFER_SIZE];
 uint16_t serialBufferIndex = 0;
 
@@ -916,6 +952,7 @@ static inline void radioEnterRx() { radio.startListening(); radioListening = tru
 #define DONGLE_CAPS_CMD_ACKS   0x01
 #define DONGLE_CAPS_TIMED_PAUSE 0x02   // forwards `play/pause IDENT <at>` (T25)
 #define DONGLE_CAPS_BCAST       0x04   // `bcast <op> <showId> <at>` (T27)
+#define DONGLE_CAPS_SX_OTA      0x08   // v37: SX1280 radio, `flash_data` chunks up to `otamax`
 uint16_t pendingSeq = 0;
 uint8_t  cmdResult = CMD_HANDLED;
 
@@ -1169,6 +1206,22 @@ void parseLedJSON(const String& json) {
     uint8_t newSid = doc["rf_system_id"].as<uint8_t>();
     if (newSid != rfSystemId) { rfSystemId = newSid; rfChanged = true; }
   }
+  // v37 SX1280 link settings (ignored on the nRF24). The profile must match
+  // the receivers' (SETSX), like the channel. Power is clamped centrally.
+  if (doc.containsKey("rf_profile")) {
+    uint8_t v = doc["rf_profile"].as<uint8_t>();
+    if (v < omni_sx::PROFILE_COUNT && v != sxProfileNow) { sxProfileNow = v; rfChanged = true; }
+  }
+  if (doc.containsKey("rf_pwr_cap")) {
+    int v = constrain(doc["rf_pwr_cap"].as<int>(), -50, 50);
+    int8_t c = omni_sx::clampPower((int8_t)v, SX_PWR_HARD_MAX_DBM);
+    if (c != sxPowerCapNow) { sxPowerCapNow = c; rfChanged = true; }
+  }
+  if (doc.containsKey("rf_pwr")) {
+    int8_t v = (int8_t)constrain(doc["rf_pwr"].as<int>(), -50, 50);
+    if (v != sxPowerNow) { sxPowerNow = v; rfChanged = true; }
+  }
+  if (isSx()) sxPowerNow = omni_sx::clampPower(sxPowerNow, sxPowerCapNow);
   if (rfChanged) {
     applyRfConfig();
     if (dcfg.hubMode) noteHubNrfChannel();
@@ -1178,14 +1231,15 @@ void parseLedJSON(const String& json) {
 // Hub mode only: remember the host's nRF channel so the next boot can place
 // the AP away from it, and warn if it now overlaps the running AP.
 void noteHubNrfChannel() {
-  omni_hub::noteNrfChannel(rfChannel);
+  uint8_t ch = isSx() ? omni_sx::appliedChannel() : rfChannel;
+  omni_hub::noteNrfChannel(ch);
   int apMhz = 2407 + 5 * omni_hub::apChannel();
-  int nrfMhz = 2400 + rfChannel;
+  int nrfMhz = 2400 + ch;
   if (abs(apMhz - nrfMhz) < 12) {
     StaticJsonDocument<192> d;
     d["type"] = "hub_warn";
     d["msg"] = "nRF channel overlaps the WiFi AP; reboot the hub to move the AP";
-    d["rf_channel"] = rfChannel;
+    d["rf_channel"] = ch;
     d["ap_channel"] = omni_hub::apChannel();
     serializeJson(d, Host);
     Host.write('\n');
@@ -1349,6 +1403,7 @@ ReceiverInfo* getReceiverByIdent(const String &ident, bool createIfNotExist) {
     r.fwVersion = 0;
     r.boardVersion = 0;
     r.boardType = 0;
+    r.radio = (uint8_t)dcfg.radio;
     r.numBoards = 0;
     r.noBoardsDetected = 0;
     r.cuesAvailable = 0;
@@ -1643,6 +1698,7 @@ void emitRxCfg(const ReceiverInfo* r) {
   d["ca"]   = r->cuesAvailable;
   d["fd"]   = r->fireDurationMs;
   d["rc"]   = r->caps;
+  d["rd"]   = r->radio;
   if (r->caps & RX_CAP_RF_CONFIG) {
     d["ch"]  = r->rxRfChannel;
     d["sid"] = r->rxRfSystemId;
@@ -1688,6 +1744,9 @@ ReceiverInfo* ingestConfigResponse(const uint8_t* buf, uint8_t len, uint64_t now
   r->caps              = cr->reserved[3];
   r->rxRfChannel       = cr->reserved[4];
   r->rxRfSystemId      = cr->reserved[5];
+  // A receiver that answers uses this dongle's radio; older firmware
+  // doesn't say so explicitly.
+  r->radio             = (r->caps & RX_CAP_RADIO_KIND) ? cr->reserved[6] : (uint8_t)dcfg.radio;
   r->numBoards         = cr->numBoards;
   r->noBoardsDetected  = cr->noBoardsDetected;
   r->cuesAvailable     = cr->cuesAvailable;
@@ -1718,8 +1777,19 @@ ReceiverInfo* ingestAckPayload(const uint8_t* buf, uint8_t len, uint64_t now) {
 
 // Soft recovery: clear the radio FIFOs and reapply config without a power-cycle.
 // Avoids the previous 20+ ms stall that blocked all other receivers.
+static omni_sx::Config sxConfigNow() {
+  omni_sx::Config c;
+  c.channel     = rfChannel;
+  c.systemId    = rfSystemId;
+  c.profile     = sxProfileNow;
+  c.powerDbm    = sxPowerNow;
+  c.powerCapDbm = sxPowerCapNow;
+  return c;
+}
+
 void softRadioRecovery() {
   if (debugMode > 0) Host.println(F("INFO: soft radio recovery"));
+  if (isSx()) { omni_sx::reconfigure(sxConfigNow()); return; }
   radio.flush_tx();
   radio.flush_rx();
   // Re-apply core settings in case a glitch corrupted a register.
@@ -1744,6 +1814,7 @@ void applyRfConfig() {
     Host.print(F("INFO: RF reconfigure ch=")); Host.print(rfChannel);
     Host.print(F(" sid=")); Host.println(rfSystemId);
   }
+  if (isSx()) { omni_sx::reconfigure(sxConfigNow()); return; }
   radioEnterTx();
   radio.setChannel(rfChannel);
   // The reading pipe is kept for legacy unsolicited frames, but the dongle
@@ -1774,6 +1845,19 @@ void runRadioScan(uint16_t passes, uint8_t chStart, uint8_t chEnd) {
 
   uint64_t startMs = millis();
 
+  if (isSx()) {
+    // v37 SX1280: instantaneous RSSI per channel instead of the nRF24 RPD
+    // latch; a "hit" is a reading above the nRF24 RPD threshold (~-64 dBm
+    // at the chip) minus the LNA gain, so the numbers stay comparable.
+    if (chEnd > 100) chEnd = 100;   // 2400..2500 MHz
+    for (uint16_t p = 0; p < passes; p++) {
+      for (uint16_t i = 0; i < nCh && (uint16_t)(chStart + i) <= chEnd; i++) {
+        if (omni_sx::sampleRssi(chStart + i, 200) > -80.0f) hits[i]++;
+      }
+      esp_task_wdt_reset();
+    }
+    omni_sx::restoreChannel();
+  } else {
   // Park the radio in a known state. Drain any pending TX/RX so leftover
   // ACK payloads don't pollute the first-channel RPD reading.
   radioEnterTx();
@@ -1792,6 +1876,7 @@ void runRadioScan(uint16_t passes, uint8_t chStart, uint8_t chEnd) {
       radioEnterTx();
     }
   }
+  }  // nRF24
 
   uint64_t durMs = millis() - startMs;
 
@@ -1845,24 +1930,42 @@ static uint32_t txStatStartMs = 0;
 // returns true once the receiver auto-ACKs. If that ACK carried a payload
 // (which it should, since the receiver pre-loads its status), we read it out
 // and ingest it as a status update.
-bool sendCommandFrame(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t now) {
-  int64_t fnStartUs = esp_timer_get_time();
-  uint32_t nowMs = millis();
-  if (!chipConnected || nowMs - lastChipCheckMs >= 1000) {
-    chipConnected = radio.isChipConnected();
-    lastChipCheckMs = nowMs;
-  }
-  if (!chipConnected) {
-    if (debugMode > 0) {
-      Host.print(F("TX ERR: radio not connected, N")); Host.println(nodeID);
-    }
-    return false;
+// v37 SX1280: stamp a queued CLOCK_SYNC (timestamp 0) right before each
+// transmit attempt, retries included.
+static bool sxStampClock = false;
+static void sxStampClockSync(uint8_t* payload, uint8_t len) {
+  if (!sxStampClock || len < 9 || payload[0] != CLOCK_SYNC) return;
+  uint64_t stamp = (uint64_t)((esp_timer_get_time() + 500) / 1000) + tsOffset;
+  memcpy(payload + 1, &stamp, sizeof(stamp));
+}
+
+// v37: software retry spacing on the SX1280, us. The reply window itself
+// is sized from the profile's time on air (omni_sx).
+#define SX_RETRY_GAP_US 300
+
+// Radio-specific half of sendCommandFrame: one exchange, reply ingested.
+static bool radioExchange(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t now,
+                          uint8_t msgType, uint8_t* arcOut, int64_t* txStartUs,
+                          int64_t* txEndUs, ReceiverInfo** updatedOut) {
+  if (isSx()) {
+    const ClockSyncMessage* cs = (const ClockSyncMessage*)msg;
+    sxStampClock = (msgType == CLOCK_SYNC && msgLen >= 9 && cs->timestamp == 0);
+    uint8_t reply[SX_MAX_PAYLOAD];
+    omni_sx::TxResult tr;
+    *txStartUs = esp_timer_get_time();
+    bool ok = omni_sx::transact(nodeID, msg, msgLen, reply, sizeof(reply),
+                                msgType == CLOCK_SYNC ? rfArcPoll : rfArcCmd,
+                                SX_RETRY_GAP_US, &tr, sxStampClockSync);
+    *txEndUs = esp_timer_get_time();
+    sxStampClock = false;
+    *arcOut = tr.tries > 0 ? (uint8_t)(tr.tries - 1) : 0;
+    if (ok && tr.replyLen > 0) *updatedOut = ingestAckPayload(reply, tr.replyLen, now);
+    return ok;
   }
 
   // Polls (CLOCK_SYNC) get the short retry policy, everything else the long
   // one. The dongle stays in TX mode between frames (radioEnterTx is a
   // no-op unless an RF scan left it listening).
-  uint8_t msgType = ((const uint8_t*)msg)[0];
   setRetryPolicy(msgType == CLOCK_SYNC ? rfArcPoll : rfArcCmd);
   radioEnterTx();
   radio.openWritingPipe(receiverAddress(nodeID));
@@ -1881,17 +1984,16 @@ bool sendCommandFrame(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t
 
   // Latency is the radio exchange only, not LED / host-input time earlier
   // in this loop pass.
-  int64_t txStartUs = esp_timer_get_time();
+  *txStartUs = esp_timer_get_time();
   bool ok = radio.write(txMsg, msgLen);
-  int64_t txEndUs = esp_timer_get_time();
+  *txEndUs = esp_timer_get_time();
   // Auto-retries the last frame needed (OBSERVE_TX ARC_CNT).
-  uint8_t arc = radio.getARC();
+  *arcOut = radio.getARC();
 
   // Drain anything in the RX FIFO. With ACK payloads enabled, a successful
   // write deposits the receiver's status here. Use radio.available() rather
   // than isAckPayloadAvailable() so we also pick up rare stale entries
   // (legacy unsolicited frames during the migration window).
-  ReceiverInfo* updatedR = NULL;
   while (radio.available()) {
     uint8_t ackBuf[32];
     uint8_t ackLen = radio.getDynamicPayloadSize();
@@ -1902,8 +2004,35 @@ bool sendCommandFrame(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t
     }
     radio.read(ackBuf, ackLen);
     ReceiverInfo* maybeR = ingestAckPayload(ackBuf, ackLen, now);
-    if (maybeR) updatedR = maybeR;
+    if (maybeR) *updatedOut = maybeR;
   }
+  return ok;
+}
+
+static inline bool radioChipConnected() {
+  return isSx() ? omni_sx::chipAlive() : radio.isChipConnected();
+}
+
+bool sendCommandFrame(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t now) {
+  int64_t fnStartUs = esp_timer_get_time();
+  uint32_t nowMs = millis();
+  if (!chipConnected || nowMs - lastChipCheckMs >= 1000) {
+    chipConnected = radioChipConnected();
+    lastChipCheckMs = nowMs;
+  }
+  if (!chipConnected) {
+    if (debugMode > 0) {
+      Host.print(F("TX ERR: radio not connected, N")); Host.println(nodeID);
+    }
+    return false;
+  }
+
+  uint8_t msgType = ((const uint8_t*)msg)[0];
+  uint8_t arc = 0;
+  int64_t txStartUs = 0, txEndUs = 0;
+  ReceiverInfo* updatedR = NULL;
+  bool ok = radioExchange(nodeID, msg, msgLen, now, msgType, &arc,
+                          &txStartUs, &txEndUs, &updatedR);
 
   if (ok) {
     globalFailStreak = 0;
@@ -1935,7 +2064,7 @@ bool sendCommandFrame(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t
     if (debugMode > 0) {
       Host.print(F("TX FAIL: N")); Host.println(nodeID);
     }
-    chipConnected = radio.isChipConnected();
+    chipConnected = radioChipConnected();
     lastChipCheckMs = millis();
     if (globalFailStreak == 0) {
       globalFailFirstNode = nodeID;
@@ -2006,14 +2135,57 @@ bool sendShowLoad(uint16_t nodeID, uint32_t t1, uint8_t p1, uint32_t t2, uint8_t
 
 bool sendShowLoadN(uint16_t nodeID, const ShowLoadNCue* cues, uint8_t count, uint64_t now) {
   if (count == 0) return false;
-  if (count > SHOW_LOADN_MAX_CUES) count = SHOW_LOADN_MAX_CUES;
-  ShowLoadNMessage msg;
-  msg.type = SHOW_LOADN;
-  msg.count = count;
-  for (uint8_t i = 0; i < count; i++) msg.cues[i] = cues[i];
+  // v37: an SX1280 frame takes up to 24 cues (only merged frames for
+  // receivers advertising RX_CAP_BIG_FRAMES get more than 6).
+  uint8_t maxCues = isSx() ? SHOW_LOADN_MAX_CUES_BIG : SHOW_LOADN_MAX_CUES;
+  if (count > maxCues) count = maxCues;
+  uint8_t msg[2 + SHOW_LOADN_MAX_CUES_BIG * sizeof(ShowLoadNCue)];
+  msg[0] = SHOW_LOADN;
+  msg[1] = count;
+  memcpy(msg + 2, cues, count * sizeof(ShowLoadNCue));
   // Send only the meaningful prefix (saves air time vs. always sending 32 bytes).
   uint8_t bytesUsed = 2 + count * sizeof(ShowLoadNCue);
-  return sendCommandFrame(nodeID, &msg, bytesUsed, now);
+  return sendCommandFrame(nodeID, msg, bytesUsed, now);
+}
+
+// v37 SX1280: move further queued SHOW_LOADN commands for `nodeID` into one
+// frame of up to SHOW_LOADN_MAX_CUES_BIG cues. Stops at the first other
+// command queued for that node, so its commands keep their order; other
+// nodes' entries are untouched. Taken commands' seqs go to seqs[] so the
+// caller reports each with the merged frame's result.
+static uint8_t takeQueuedLoadN(uint16_t nodeID, ShowLoadNCue* cues, uint8_t have,
+                               uint16_t* seqs, uint8_t* nSeqs, uint8_t seqCap) {
+  if (cmdQueueCount == 0) return have;
+  int readIdx = cmdQueueHead;
+  int writeIdx = cmdQueueHead;
+  int remaining = cmdQueueCount;
+  int taken = 0;
+  bool blocked = false;
+  while (remaining-- > 0) {
+    QueuedCommand& src = commandBuffer[readIdx];
+    bool take = false;
+    if (src.targetNodeID == nodeID && !blocked) {
+      if (src.messageType == SHOW_LOADN && src.repeat_count <= 1 &&
+          have + src.loadn_count <= SHOW_LOADN_MAX_CUES_BIG && *nSeqs < seqCap) {
+        take = true;
+      } else {
+        blocked = true;
+      }
+    }
+    if (take) {
+      memcpy(cues + have, src.loadn_cues, src.loadn_count * sizeof(ShowLoadNCue));
+      have += src.loadn_count;
+      seqs[(*nSeqs)++] = src.seq;
+      taken++;
+    } else {
+      if (writeIdx != readIdx) commandBuffer[writeIdx] = src;
+      writeIdx = (writeIdx + 1) % MAX_COMMANDS_IN_QUEUE;
+    }
+    readIdx = (readIdx + 1) % MAX_COMMANDS_IN_QUEUE;
+  }
+  cmdQueueTail = writeIdx;
+  cmdQueueCount -= taken;
+  return have;
 }
 
 bool sendShowStart(uint16_t nodeID, uint64_t startTime, uint8_t numTargets, uint16_t showId, uint64_t now) {
@@ -2311,6 +2483,22 @@ bool sendOtaFrame(const void* payload, uint8_t payloadLen,
                   ReceiverOtaStatusMessage* ackOut, bool* gotAck) {
   *gotAck = false;
   if (otaTargetNodeID == 0) return false;
+  if (isSx()) {
+    uint8_t rep[SX_MAX_PAYLOAD];
+    omni_sx::TxResult tr;
+    bool ok = omni_sx::transact(otaTargetNodeID, payload, payloadLen, rep, sizeof(rep),
+                                RF_OTA_ARC, 1000, &tr);
+    if (ok && tr.replyLen >= LEGACY_RECEIVER_OTA_STATUS_SIZE && rep[0] == RECEIVER_OTA_STATUS) {
+      ReceiverOtaStatusMessage tmp;
+      memset(&tmp, 0, sizeof(tmp));
+      memcpy(&tmp, rep, tr.replyLen < sizeof(tmp) ? tr.replyLen : sizeof(tmp));
+      if (ackOut) *ackOut = tmp;
+      *gotAck = true;
+    }
+    esp_task_wdt_reset();
+    yield();
+    return ok;
+  }
   applyRetries(RF_OTA_ARD, RF_OTA_ARC);
   radioEnterTx();
   radio.openWritingPipe(receiverAddress(otaTargetNodeID));
@@ -2479,6 +2667,8 @@ void otaFinishMode(const char* phase, const char* extraKey, const char* extraVal
   otaLastChunkSentMs = 0;
   otaRejoinDeadlineMs = 0;
 
+  sxOtaReleaseBuffer();
+  if (isSx()) return;
   // Always restore the channel + standard 250kbps so the rest of the
   // fleet can be polled normally even if we left flash mode mid-stream.
   radio.setDataRate(RF24_250KBPS);
@@ -2500,6 +2690,22 @@ void serviceOtaRejoin(uint64_t now) {
   static uint64_t lastRejoinPing = 0;
   if (now - lastRejoinPing >= 250) {
     lastRejoinPing = now;
+    if (isSx()) {
+      ClockSyncMessage msg;
+      msg.type = CLOCK_SYNC;
+      msg.timestamp = now;
+      msg.epoch = clockEpoch;
+      uint8_t rep[SX_MAX_PAYLOAD];
+      omni_sx::TxResult tr;
+      if (omni_sx::transact(otaTargetNodeID, &msg, sizeof(msg), rep, sizeof(rep),
+                            RF_OTA_ARC, 1000, &tr) &&
+          tr.replyLen > 0 && rep[0] == RECEIVER_STATUS) {
+        ReceiverInfo* r = ingestStatusFrame(rep, tr.replyLen, now);
+        if (r) emitRxUpd(r, false);
+        otaFinishMode("done", nullptr, nullptr);
+        return;
+      }
+    } else {
     applyRetries(RF_OTA_ARD, RF_OTA_ARC);
     radioEnterTx();
     radio.openWritingPipe(receiverAddress(otaTargetNodeID));
@@ -2528,11 +2734,218 @@ void serviceOtaRejoin(uint64_t now) {
         }
       }
     }
+    }  // nRF24
   }
 
   if (now > otaRejoinDeadlineMs) {
     otaFinishMode("timeout", nullptr, nullptr);
   }
+}
+
+// ---------------------------------------------------------------------------
+// v37 SX1280 OTA. The line protocol is the nRF24 one (flash_begin /
+// flash_data / flash_recover / flash_end / flash_abort, OA / ON replies);
+// only the radio side differs:
+//   * flash_begin: OTA_ABORT, then OTA_BEGIN, then OTA_QUERY to read the
+//     receiver's state after Update.begin(). No data-rate hop.
+//   * flash_data: the chunk (up to `otamax` bytes) goes out as back-to-back
+//     OTA_DATA2 frames without replies, then OTA_QUERY polls report how far
+//     the receiver has written. A window that stops advancing for
+//     SX_OTA_STALL_MS is resent from the receiver's byte count (it ignores
+//     frames that don't start exactly there). OA once it has the chunk.
+// ---------------------------------------------------------------------------
+// A receiver erasing a 4 KB flash sector (~45 ms) runs no flash code, so
+// its radio task can't receive or answer; a window is resent only after
+// progress has stalled for longer than that.
+#define SX_OTA_STALL_MS        80
+#define SX_OTA_CHUNK_BUDGET_MS 1500
+// Gap between OTA_DATA2 frames: the receiver needs ~0.3 ms after RX done to
+// read the frame and re-enter RX.
+#define SX_OTA_FRAME_GAP_US    500
+
+void sxOtaReleaseBuffer() {
+  if (sxOtaBuf) { free(sxOtaBuf); sxOtaBuf = nullptr; }
+  sxOtaChunkSize = 0;
+  sxOtaLastIdx = 0xFFFF;
+  sxOtaLastLen = 0;
+}
+
+// One OTA_QUERY; true with *st filled when the receiver answered with an
+// OTA status.
+static bool sxOtaQuery(ReceiverOtaStatusMessage* st) {
+  uint8_t q = OTA_QUERY;
+  bool gotAck = false;
+  bool ok = sendOtaFrame(&q, 1, st, &gotAck);
+  return ok && gotAck;
+}
+
+static int sxParseHex(const char* s, uint8_t* out, uint16_t cap) {
+  size_t len = strlen(s);
+  while (len > 0 && (s[len - 1] == '\r' || s[len - 1] == '\n' || s[len - 1] == ' ')) len--;
+  if (len & 1) return -1;
+  size_t bytes = len / 2;
+  if (bytes > cap) return -1;
+  for (size_t i = 0; i < bytes; i++) {
+    int hi = hexNyb(s[i * 2]);
+    int lo = hexNyb(s[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return -1;
+    out[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return (int)bytes;
+}
+
+static void sxOtaSendRange(uint32_t chunkBase, uint32_t from, uint32_t end) {
+  uint8_t f[SX_MAX_PAYLOAD];
+  OtaData2Message* h = (OtaData2Message*)f;
+  h->type = OTA_DATA2;
+  for (uint32_t off = from; off < end; off += SX_OTA_FRAME_DATA) {
+    if (off != from) delayMicroseconds(SX_OTA_FRAME_GAP_US);
+    uint32_t n = end - off;
+    if (n > SX_OTA_FRAME_DATA) n = SX_OTA_FRAME_DATA;
+    h->offset = off;
+    memcpy(f + sizeof(OtaData2Message), sxOtaBuf + (off - chunkBase), n);
+    omni_sx::sendNoReply(otaTargetNodeID, f, (uint8_t)(sizeof(OtaData2Message) + n));
+  }
+}
+
+// Deliver sxOtaBuf[0..len) as chunk `idx`. Emits OA on success, ON on
+// failure (fatal when the receiver has left OTA mode).
+static bool sxOtaSendChunk(uint16_t idx, uint16_t len, uint32_t budgetMs) {
+  uint32_t base = (uint32_t)idx * sxOtaChunkSize;
+  uint32_t end = base + len;
+  uint32_t pos = base;
+  uint32_t deadline = millis() + budgetMs;
+  uint8_t rounds = 0;
+  bool anyReply = false;
+  ReceiverOtaStatusMessage st;
+  memset(&st, 0, sizeof(st));
+
+  while ((int32_t)(millis() - deadline) < 0) {
+    rounds++;
+    sxOtaSendRange(base, pos, end);
+    uint32_t lastBytes = pos;
+    uint32_t lastAdvance = millis();
+    while ((int32_t)(millis() - deadline) < 0) {
+      esp_task_wdt_reset();
+      if (!sxOtaQuery(&st)) {
+        if (millis() - lastAdvance > SX_OTA_STALL_MS) break;
+        continue;
+      }
+      anyReply = true;
+      if (st.state != /*PREP_OK*/1 && st.state != /*RUNNING*/2) {
+        // Receiver left OTA mode (inactivity watchdog, write error, reboot).
+        emitOtaNackCompact(idx, true, true, st.state, st.errorCode, st.lastChunk,
+                           st.bytesReceived, 1);
+        otaFinishMode("error", "err", "rx_dropped_ota");
+        return false;
+      }
+      if (st.bytesReceived >= end) {
+        otaLastAckedChunk = idx;
+        otaChunksAcked++;
+        sxOtaBytesAcked = st.bytesReceived;
+        if (rounds > 1) otaHwRetryBursts++;
+        emitOtaAckCompact(idx, st.state, st.bytesReceived, rounds);
+        return true;
+      }
+      if (st.bytesReceived > lastBytes) {
+        lastBytes = st.bytesReceived;
+        lastAdvance = millis();
+      } else if (millis() - lastAdvance > SX_OTA_STALL_MS) {
+        break;
+      }
+      delay(2);
+    }
+    // Resend from what the receiver has; never before this chunk.
+    pos = lastBytes > base ? lastBytes : base;
+    if (pos >= end) pos = base;
+  }
+  otaHwRetryBursts++;
+  emitOtaNackCompact(idx, anyReply, anyReply, st.state, st.errorCode, st.lastChunk,
+                     st.bytesReceived, 0);
+  return false;
+}
+
+static void sxOtaBegin(const OtaBeginMessage& msg) {
+  ReceiverOtaStatusMessage ack;
+  bool gotAck = false;
+  // Clear a half-open session left by an earlier failed begin.
+  OtaAbortMessage ab;
+  ab.type = OTA_ABORT;
+  sendOtaFrame(&ab, sizeof(ab), &ack, &gotAck);
+  delay(15);
+
+  bool anyOk = false;
+  for (uint8_t attempt = 0; attempt < 16; attempt++) {
+    if (!sendOtaFrame(&msg, sizeof(msg), &ack, &gotAck)) { delay(40); continue; }
+    anyOk = true;
+    // The reply above was loaded before the receiver ran Update.begin().
+    bool have = false;
+    for (uint8_t q = 0; q < 10 && !have; q++) {
+      delay(10);
+      have = sxOtaQuery(&ack);
+    }
+    if (have && ack.state == /*PREP_OK*/1) {
+      sxOtaReleaseBuffer();
+      sxOtaBuf = (uint8_t*)malloc(SX_OTA_CHUNK_MAX);
+      if (!sxOtaBuf) { otaFinishMode("error", "err", "no_mem"); return; }
+      sxOtaBytesAcked = 0;
+      StaticJsonDocument<128> e;
+      e["size"] = msg.totalSize;
+      e["chunks"] = msg.totalChunks;
+      e["rate"] = 0;
+      e["otamax"] = SX_OTA_CHUNK_MAX;
+      emitOtaEvent("begin_ok", e);
+      return;
+    }
+    if (have && ack.errorCode != 0) {
+      static char errBuf[24];
+      snprintf(errBuf, sizeof(errBuf), "rx_err_%u", (unsigned)ack.errorCode);
+      otaFinishMode("error", "err", errBuf);
+      return;
+    }
+    delay(40);
+  }
+  otaFinishMode("error", "err", anyOk ? "no_prep_ok_ack" : "no_begin_ack");
+}
+
+static void sxOtaHandleData(uint16_t idx, const char* hex) {
+  if (!sxOtaBuf) { Host.println(F("CV flash_data: no OTA buffer")); return; }
+  int n = sxParseHex(hex, sxOtaBuf, SX_OTA_CHUNK_MAX);
+  if (n <= 0) {
+    sxOtaLastLen = 0;
+    Host.println(F("CV flash_data: bad hex"));
+    return;
+  }
+  if (idx == 0) sxOtaChunkSize = (uint16_t)n;
+  if (sxOtaChunkSize == 0 || n > sxOtaChunkSize) {
+    sxOtaLastLen = 0;
+    emitOtaNackCompact(idx, false, false, 0, 0, otaLastAckedChunk, 0, 0);
+    return;
+  }
+  sxOtaLastIdx = idx;
+  sxOtaLastLen = (uint16_t)n;
+  otaChunksAttempted++;
+  sxOtaSendChunk(idx, (uint16_t)n, SX_OTA_CHUNK_BUDGET_MS);
+}
+
+static void sxOtaRecover(uint16_t idx, uint8_t level) {
+  if (otaLastAckedChunk != 0xFFFF && idx <= otaLastAckedChunk) {
+    emitOtaAckCompact(idx, /*RUNNING*/2, sxOtaBytesAcked, 0);
+    return;
+  }
+  if (!sxOtaBuf || sxOtaLastLen == 0 || sxOtaLastIdx != idx) {
+    emitOtaNackCompact(idx, false, false, 0, 0, otaLastAckedChunk, 0, 0);
+    return;
+  }
+  if (level >= OTA_RECOVER_LEVEL_SOFT) {
+    omni_sx::reconfigure(sxConfigNow());
+    if (level >= OTA_RECOVER_LEVEL_FULL && !omni_sx::chipAlive()) {
+      emitOtaNackCompact(idx, false, false, 0, 0, otaLastAckedChunk, 0, 1);
+      otaFinishMode("error", "err", "radio_dead");
+      return;
+    }
+  }
+  sxOtaSendChunk(idx, sxOtaLastLen, level == OTA_RECOVER_LEVEL_REPLAY ? 800 : SX_OTA_CHUNK_BUDGET_MS);
 }
 
 // Handle the `flash_begin <ident> <size> <chunks> <crc32_hex> [<rate>]`
@@ -2597,6 +3010,15 @@ void handleFlashBegin(const String& args) {
   msg.totalChunks = totalChunks;
   msg.dataRate = rate;
   msg.crc32 = crc32;
+
+  if (isSx()) {
+    // v37 SX1280: no data-rate hop, so one request/reply phase. The reply
+    // to OTA_BEGIN carries the status loaded before the receiver handled
+    // it; an OTA_QUERY afterwards reads the post-Update.begin state.
+    msg.dataRate = 0;
+    sxOtaBegin(msg);
+    return;
+  }
 
   // Start from a known radio state and clear any half-open OTA session left
   // behind by a previous failed begin. Target-rate abort is the important
@@ -2839,6 +3261,12 @@ void handleFlashDataC(const char* args) {
   uint16_t chunkIdx = (uint16_t)idxUl;
   const char* hex = endPtr + 1;
 
+  if (isSx()) {
+    sxOtaHandleData(chunkIdx, hex);
+    otaLastChunkSentMs = (uint64_t)(millis() + tsOffset);
+    return;
+  }
+
   uint8_t buf[32];
   // First two bytes after the type byte hold chunkIdx; we'll fill them
   // with the OtaDataMessage header below.
@@ -2899,6 +3327,11 @@ void handleFlashRecoverC(const char* args) {
   if (*endPtr == ' ') {
     unsigned long lvl = strtoul(endPtr + 1, nullptr, 10);
     if (lvl <= OTA_RECOVER_LEVEL_FULL) level = (uint8_t)lvl;
+  }
+
+  if (isSx()) {
+    sxOtaRecover(chunkIdx, level);
+    return;
   }
 
   // Idempotent fast-ack: if the receiver has already applied this chunk
@@ -3035,7 +3468,7 @@ void handleFlashEnd() {
   // Hop the radio back to 250kbps for the rejoin window. The receiver
   // is mid-reboot at this point and will come back at 250kbps.
   delay(20);
-  radio.setDataRate(RF24_250KBPS);
+  if (!isSx()) radio.setDataRate(RF24_250KBPS);
 
   otaPhase = 2;
   otaRejoinDeadlineMs = (uint64_t)(millis() + tsOffset) + OTA_REJOIN_TIMEOUT_MS;
@@ -3143,6 +3576,7 @@ static BroadcastControlMessage bcastPending;
 static uint32_t bcastRepeatDueMs = 0;   // 0 = none
 
 static void sendBroadcastFrame(const BroadcastControlMessage& m) {
+  if (isSx()) { omni_sx::sendNoReply(SX_NODE_BROADCAST, &m, sizeof(m)); return; }
   radioEnterTx();
   radio.openWritingPipe(broadcastAddress());
   radio.write(&m, sizeof(m), true);   // multicast: NO_ACK bit set
@@ -3610,6 +4044,20 @@ void dispatchOneCommand(uint64_t now) {
     return;
   }
 
+  // v37 SX1280: merge this receiver's queued loads into one big frame.
+  ShowLoadNCue bigCues[SHOW_LOADN_MAX_CUES_BIG];
+  uint8_t bigCount = 0;
+  uint16_t mergedSeqs[SHOW_LOADN_MAX_CUES_BIG];
+  uint8_t mergedN = 0;
+  if (isSx() && cmd.messageType == SHOW_LOADN && cmd.repeat_count <= 1) {
+    ReceiverInfo* lr = getReceiverByNodeID(cmd.targetNodeID);
+    if (lr && (lr->caps & RX_CAP_BIG_FRAMES)) {
+      memcpy(bigCues, cmd.loadn_cues, cmd.loadn_count * sizeof(ShowLoadNCue));
+      bigCount = takeQueuedLoadN(cmd.targetNodeID, bigCues, cmd.loadn_count,
+                                 mergedSeqs, &mergedN, SHOW_LOADN_MAX_CUES_BIG);
+    }
+  }
+
   bool gotAck = false;
   for (uint8_t r = 0; r < cmd.repeat_count && !gotAck; r++) {
     bool ok = false;
@@ -3624,7 +4072,9 @@ void dispatchOneCommand(uint64_t now) {
         ok = sendShowLoad(cmd.targetNodeID, cmd.showload_time_1, cmd.showload_position_1,
                           cmd.showload_time_2, cmd.showload_position_2, now); break;
       case SHOW_LOADN:
-        ok = sendShowLoadN(cmd.targetNodeID, cmd.loadn_cues, cmd.loadn_count, now); break;
+        if (bigCount > 0) ok = sendShowLoadN(cmd.targetNodeID, bigCues, bigCount, now);
+        else              ok = sendShowLoadN(cmd.targetNodeID, cmd.loadn_cues, cmd.loadn_count, now);
+        break;
       case SHOW_START:
         ok = sendShowStart(cmd.targetNodeID, cmd.showstart_targetStartTime,
                            cmd.showstart_numTargetsToFire, cmd.showstart_showId, now); break;
@@ -3646,6 +4096,9 @@ void dispatchOneCommand(uint64_t now) {
     if (ok) gotAck = true;
   }
   emitCmdResult(cmd.seq, gotAck ? CMD_HANDLED : CMD_NOT_DELIVERED);
+  for (uint8_t k = 0; k < mergedN; k++) {
+    emitCmdResult(mergedSeqs[k], gotAck ? CMD_HANDLED : CMD_NOT_DELIVERED);
+  }
 
   ReceiverInfo* ri = getReceiverByNodeID(cmd.targetNodeID);
   if (ri) {
@@ -3828,6 +4281,29 @@ void setup(const OmniDongleConfig& cfg) {
   serialBufferIndex = 0;
   serialLineBuffer[0] = '\0';
 
+  setupLEDs();
+
+  if (isSx()) {
+    sxProfileNow  = dcfg.sxProfile;
+    sxPowerCapNow = omni_sx::clampPower(dcfg.sxPowerCapDbm, SX_PWR_HARD_MAX_DBM);
+    sxPowerNow    = omni_sx::clampPower(dcfg.sxPowerDbm, sxPowerCapNow);
+    Host.println(F("Initializing SX1280..."));
+    while (!omni_sx::begin(sxConfigNow(), SX_NODE_DONGLE, false)) {
+      Host.println(F("ERROR: SX1280 not responding!"));
+      pixels.setPixelColor(5 % numPixels, COLOR_RED); pixels.show();
+      for (int i = 0; i < 50; i++) {
+        esp_task_wdt_reset();
+        if (dcfg.hubMode) omni_hub::loop();
+        updateConnectionLEDs();
+        delay(100);
+      }
+    }
+    Host.print(F("INFO: SX1280 ch=")); Host.print(omni_sx::appliedChannel());
+    Host.print(F(" profile=")); Host.print(sxProfileNow);
+    Host.print(F(" power_dbm=")); Host.println(omni_sx::appliedPowerDbm());
+    Host.println(dcfg.hubMode ? F("M+ (SX1280 Master Hub Online v5: request/reply, WiFi hub)")
+                              : F("M+ (SX1280 Master Hub Online v5: request/reply)"));
+  } else {
   // Radio wiring and PA level follow the omni board version, same as the
   // receiver role.
   if (dcfg.boardVersion < 6) {
@@ -3841,8 +4317,6 @@ void setup(const OmniDongleConfig& cfg) {
     rfCsnPin = RF24_CSN_PIN_V6_PLUS;
     rfPaLevel = RF24_PA_MAX;
   }
-
-  setupLEDs();
 
   Host.println(F("Initializing Radio..."));
   while (!radio.begin(&SPI, rfCePin, rfCsnPin)) {
@@ -3878,6 +4352,7 @@ void setup(const OmniDongleConfig& cfg) {
 
   Host.println(dcfg.hubMode ? F("M+ (RF24 Master Hub Online v4: ACK-payloads, WiFi hub)")
                             : F("M+ (RF24 Master Hub Online v4: ACK-payloads)"));
+  }  // nRF24
 
   // Static memory check for the receiver table and command queue (T11).
   Host.print(F("INFO: rx_entry=")); Host.print((unsigned)sizeof(ReceiverInfo));
@@ -3937,7 +4412,17 @@ void emitStatusTick(uint64_t now) {
   // Receivers currently in poll backoff (T08).
   doc["off"] = countBackedOffReceivers();
   // Capability bits: bit 0 = `#<seq>` command acks (T14).
-  doc["caps"] = DONGLE_CAPS_CMD_ACKS | DONGLE_CAPS_TIMED_PAUSE | DONGLE_CAPS_BCAST;
+  doc["caps"] = DONGLE_CAPS_CMD_ACKS | DONGLE_CAPS_TIMED_PAUSE | DONGLE_CAPS_BCAST |
+                (isSx() ? DONGLE_CAPS_SX_OTA : 0);
+  // v37: radio (0 nRF24, 1 SX1280). The host must only pair receivers of
+  // the same radio, and picks the OTA chunk size from `otamax`.
+  doc["rd"] = (uint8_t)dcfg.radio;
+  if (isSx()) {
+    doc["otamax"] = SX_OTA_CHUNK_MAX;
+    doc["sxp"]    = omni_sx::config().profile;
+    doc["pwr"]    = omni_sx::appliedPowerDbm();
+    doc["ch"]     = omni_sx::appliedChannel();
+  }
 
   uint32_t totalLat = 0; int avgLat = 0;
   if (latencySampleCount > 0) {
@@ -3978,6 +4463,7 @@ void emitStatusTick(uint64_t now) {
       ro["ca"]  = r.cuesAvailable;
       ro["fd"]  = r.fireDurationMs;
       ro["rc"]  = r.caps;
+      ro["rd"]  = r.radio;
     }
 
     JsonArray ca = ro.createNestedArray("c");
@@ -4018,8 +4504,9 @@ void loop() {
   }
 
   // Drain any unsolicited inbound frames (e.g. from legacy receivers that
-  // haven't been upgraded yet, or ACK payloads we missed).
-  while (radio.available()) {
+  // haven't been upgraded yet, or ACK payloads we missed). The SX1280 link
+  // only listens inside an exchange.
+  while (!isSx() && radio.available()) {
     uint8_t buf[32];
     uint8_t msgSize = radio.getDynamicPayloadSize();
     if (msgSize == 0 || msgSize > sizeof(buf)) {
@@ -4054,8 +4541,9 @@ void loop() {
                        (unsigned)otaChunksAcked,
                        (unsigned)otaHwRetryBursts,
                        (unsigned)otaLastAckedChunk,
-                       (unsigned long)((uint32_t)otaChunksAcked *
-                                       (uint32_t)OTA_MAX_CHUNK_BYTES),
+                       (unsigned long)(isSx() ? sxOtaBytesAcked
+                                              : (uint32_t)otaChunksAcked *
+                                                (uint32_t)OTA_MAX_CHUNK_BYTES),
                        (unsigned)otaPhase,
                        (unsigned long)otaSerialDropped);
       if (n > 0 && n < (int)sizeof(buf)) {
