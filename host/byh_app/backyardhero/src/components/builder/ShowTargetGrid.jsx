@@ -7,10 +7,11 @@ import {
   DragOverlay,
 } from "@dnd-kit/core";
 import { MdEdit, MdSwapHoriz, MdAdd, MdDeleteOutline } from "react-icons/md";
-import { FaX, FaTriangleExclamation, FaCircleQuestion } from "react-icons/fa6";
+import { FaTriangleExclamation, FaCircleQuestion } from "react-icons/fa6";
 import { itemColorOf } from "@/constants";
 import { SHOW_RECEIVER_STATUS, isBilusocnEntry } from "@/util/showReceivers";
 import { asyncAlert } from "@/components/common/AsyncPrompt";
+import MigrateCuesModal from "./MigrateCuesModal";
 
 // Target Grid surface.
 //
@@ -34,6 +35,8 @@ export default function ShowTargetGrid({
   showReceivers = [],
   receiverLabels = {},
   verification, // { results: [...], hasError } or undefined
+  dbReceivers = {},
+  onMigrateCues, // ({ sourceId, mode, dest, addToShow }) -> parent applies
   onAddReceiver,
   onEditReceiver,
   onRemoveReceiver,
@@ -55,43 +58,20 @@ export default function ShowTargetGrid({
     return out;
   }, [verification]);
 
-  // Receivers that can accept migration: zones in the show that have no
-  // items today, excluding the source. We deliberately don't migrate to
-  // an empty *DB* receiver that isn't in the show — under per-show
-  // receivers a target must already be wired into the show.
-  const getAvailableTargetReceivers = (sourceZone) => {
-    return showReceivers
-      .map((e) => e?.id)
-      .filter((id) => {
-        if (!id || id === sourceZone) return false;
-        return !items.some((item) => item.zone === id);
-      });
-  };
-
   const handleMigrateClick = (sourceZone) => {
     setMigrateSourceZone(sourceZone);
     setShowMigrateModal(true);
   };
 
-  const handleMigrateConfirm = (targetZone) => {
-    if (!migrateSourceZone || !targetZone) return;
-
-    // Update items: change zone from source to target, keep same target numbers
-    const updatedItems = items.map((item) => {
-      if (item.zone === migrateSourceZone) {
-        return { ...item, zone: targetZone };
-      }
-      return item;
-    });
-
-    setItems(updatedItems);
+  const handleMigrateCancel = () => {
     setShowMigrateModal(false);
     setMigrateSourceZone(null);
   };
 
-  const handleMigrateCancel = () => {
-    setShowMigrateModal(false);
-    setMigrateSourceZone(null);
+  const handleMigrateConfirm = ({ mode, dest, addToShow }) => {
+    if (!migrateSourceZone || !dest?.id) return;
+    onMigrateCues?.({ sourceId: migrateSourceZone, mode, dest, addToShow });
+    handleMigrateCancel();
   };
 
   const handleDragStart = (event) => {
@@ -181,7 +161,7 @@ export default function ShowTargetGrid({
             const isBilusocn = isBilusocnEntry(entry);
             const displayLabel = isBilusocn
               ? entry.label || `Bilusocn zone ${zoneName}`
-              : receiverLabels[zoneName] || entry.label;
+              : receiverLabels[zoneName] || entry.label || zoneName;
             // Bilusocn zones display as "Zone <n>" instead of just the
             // raw id so they read as zones rather than receiver idents.
             // The bracketed locator under the name shows the zone
@@ -222,7 +202,7 @@ export default function ShowTargetGrid({
                     <button
                       onClick={() => handleMigrateClick(zoneName)}
                       className="text-blue-400 hover:text-blue-300 transition-colors"
-                      title="Migrate all cues to another receiver"
+                      title="Migrate or swap all cues to another receiver"
                     >
                       <MdSwapHoriz size={18} />
                     </button>
@@ -350,65 +330,16 @@ export default function ShowTargetGrid({
         </DragOverlay>
       </DndContext>
 
-      {/* Migrate Modal */}
-      {showMigrateModal && migrateSourceZone && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-gray-800 rounded-lg p-6 max-w-md w-full mx-4 border border-gray-700">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-xl font-semibold text-white">
-                Migrate Cues from{" "}
-                {receiverLabels[migrateSourceZone] || migrateSourceZone}
-              </h3>
-              <button
-                onClick={handleMigrateCancel}
-                className="text-gray-400 hover:text-white transition-colors"
-              >
-                <FaX size={20} />
-              </button>
-            </div>
-
-            <p className="text-gray-300 mb-4 text-sm">
-              Select a target receiver to move all cues to. Only receivers in
-              this show without assigned cues are shown.
-            </p>
-
-            <div className="space-y-2 max-h-64 overflow-y-auto">
-              {getAvailableTargetReceivers(migrateSourceZone).length === 0 ? (
-                <p className="text-gray-400 text-sm text-center py-4">
-                  No available receivers. Add an empty receiver to the show
-                  first.
-                </p>
-              ) : (
-                getAvailableTargetReceivers(migrateSourceZone).map(
-                  (targetZone) => (
-                    <button
-                      key={targetZone}
-                      onClick={() => handleMigrateConfirm(targetZone)}
-                      className="w-full text-left px-4 py-3 bg-gray-700 hover:bg-gray-600 rounded border border-gray-600 hover:border-blue-500 transition-colors"
-                    >
-                      <div className="font-medium text-white">
-                        {receiverLabels[targetZone] || targetZone}
-                      </div>
-                      {receiverLabels[targetZone] && (
-                        <div className="text-sm text-gray-400">{targetZone}</div>
-                      )}
-                    </button>
-                  )
-                )
-              )}
-            </div>
-
-            <div className="mt-6 flex justify-end gap-2">
-              <button
-                onClick={handleMigrateCancel}
-                className="px-4 py-2 bg-gray-700 hover:bg-gray-600 text-white rounded transition-colors"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <MigrateCuesModal
+        isOpen={showMigrateModal && !!migrateSourceZone}
+        onClose={handleMigrateCancel}
+        onConfirm={handleMigrateConfirm}
+        sourceEntry={showReceivers.find((e) => e?.id === migrateSourceZone) || null}
+        items={items}
+        showReceivers={showReceivers}
+        receiverLabels={receiverLabels}
+        dbReceivers={dbReceivers}
+      />
     </>
   );
 }

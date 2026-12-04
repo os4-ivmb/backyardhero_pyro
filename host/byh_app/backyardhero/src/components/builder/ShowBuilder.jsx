@@ -5514,6 +5514,28 @@ const ShowBuilder = (props) => {
     setShowReceivers((prev) => prev.filter((e) => !e || e.id !== receiverId));
   };
 
+  // Migrate / swap every cue on one receiver to another (from the Target
+  // Grid's migrate dialog). Items keep their cue numbers; only the zone
+  // changes. `addToShow` puts `dest` into the show's receiver list -- in the
+  // source's slot for a swap, right after it for a migrate. A swap removes
+  // the source from the show.
+  const handleMigrateCues = ({ sourceId, mode, dest, addToShow }) => {
+    if (!sourceId || !dest?.id || sourceId === dest.id) return;
+    const swap = mode === 'swap';
+    setItems((prev) => prev.map((it) => (it.zone === sourceId ? { ...it, zone: dest.id } : it)));
+    setShowReceivers((prev) => {
+      const srcIdx = prev.findIndex((e) => e && e.id === sourceId);
+      let next = prev.slice();
+      if (addToShow && !next.some((e) => e && e.id === dest.id)) {
+        if (srcIdx === -1) next.push(dest);
+        else next.splice(swap ? srcIdx : srcIdx + 1, swap ? 1 : 0, dest);
+      } else if (swap) {
+        next = next.filter((e) => !e || e.id !== sourceId);
+      }
+      return next;
+    });
+  };
+
   // ---- Copy Item flow ----------------------------------------------------
   const startCopyItem = () => {
     setCopySourceItem(null);
@@ -6069,6 +6091,8 @@ const ShowBuilder = (props) => {
                   showReceivers={showReceivers}
                   receiverLabels={receiverLabels}
                   verification={verification}
+                  dbReceivers={activeReceivers}
+                  onMigrateCues={handleMigrateCues}
                   onAddReceiver={openAddReceiverModal}
                   onEditReceiver={openEditReceiverModal}
                   onRemoveReceiver={handleRemoveReceiver}

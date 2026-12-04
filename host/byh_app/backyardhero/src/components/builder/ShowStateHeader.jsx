@@ -327,7 +327,14 @@ export default function ShowStateHeader({
 
     // Used zones and targets
     const usedZones = new Set(items.map((item) => item.zone)).size;
-    const usedTargets = new Set(items.map((item) => item.target)).size;
+    // A cue is a (receiver/zone, target) pair -- target numbers repeat
+    // across receivers, so counting bare targets collapses e.g. RX1:3 and
+    // RX2:3 into one and reports roughly "highest cue number" instead.
+    const usedTargets = new Set(
+      items
+        .filter((item) => item.zone != null && item.target != null)
+        .map((item) => `${item.zone}:${item.target}`)
+    ).size;
     // Calculate total duration of the show
     const latestEndTime = Math.max(
       ...items.map((item) => num(item.startTime) + num(item.duration))

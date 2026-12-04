@@ -316,6 +316,17 @@ export default function ConsolePanel() {
     if (!canScrub) setIsPlaying(false);
   }, [canScrub]);
 
+  // Bumped on every play (local preview Play, or the show going live) so
+  // ShowDetails expands onto its "Currently Firing" tab. A counter rather
+  // than a boolean so each new play re-opens it even if the operator
+  // collapsed the drawer in between.
+  const [playSignal, setPlaySignal] = useState(0);
+  const wasLiveRef = useRef(false);
+  useEffect(() => {
+    if (isLive && !wasLiveRef.current) setPlaySignal((n) => n + 1);
+    wasLiveRef.current = isLive;
+  }, [isLive]);
+
   // -------------------------------------------------------------------------
   // Render
   // -------------------------------------------------------------------------
@@ -331,6 +342,7 @@ export default function ConsolePanel() {
         setIsPlaying={(v) => {
           setIsPlaying(v);
           if (v) {
+            setPlaySignal((n) => n + 1);
             // On play, let the wall-clock ticker start fresh from the current
             // cursor (audio takes over within its window via onAudioTime).
             lastUpdateTimeRef.current = null;
@@ -382,6 +394,8 @@ export default function ConsolePanel() {
         errors={errors}
         protoHandlerStatus={stateData.fw_state?.proto_handler_status}
         show={stagedShow}
+        timeCursor={timeCursor}
+        playSignal={playSignal}
       />
 
       {playVideos && vidItems.length ? (

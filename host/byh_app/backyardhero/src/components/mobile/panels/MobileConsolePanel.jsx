@@ -1,5 +1,5 @@
 import useStateFields from "@/store/useStateFields";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import {
   FaCheck, FaClock, FaRocket, FaTriangleExclamation, FaCircleCheck,
@@ -20,6 +20,7 @@ import { asyncPrompt, asyncAlert } from "@/components/common/AsyncPrompt";
 
 import ShowHealthStrip from "../../console/ShowHealthStrip";
 import ManualSequenceConsole from "../../console/ManualSequenceConsole";
+import CurrentlyFiring, { useLiveCursor } from "../../console/CurrentlyFiring";
 import { isManualSequenceShow } from "@/util/showConfig";
 import { applySegmentToCue } from "@/util/segments";
 
@@ -438,12 +439,21 @@ function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFir
 }
 
 // -----------------------------------------------------------------
-// MobileShowDetailsCard: collapsible status + errors. Auto-opens
-// when there are errors so they're not missed mid-show.
-function MobileShowDetailsCard({ errors = [], protoHandlerStatus }) {
+// MobileShowDetailsCard: collapsible "Currently firing" + status/errors.
+// Auto-opens when there are errors so they're not missed mid-show, and
+// auto-opens onto "Currently firing" each time the show goes live
+// (`playSignal` bumps).
+function MobileShowDetailsCard({ errors = [], protoHandlerStatus, show, timeCursor = 0, playSignal = 0 }) {
   const hasErrors = errors.length > 0;
   const [open, setOpen] = useState(hasErrors);
+  const [tab, setTab] = useState("status");
   const explainer = protoStatusLabel(protoHandlerStatus);
+
+  useEffect(() => {
+    if (!playSignal) return;
+    setOpen(true);
+    setTab("firing");
+  }, [playSignal]);
 
   return (
     <Card padding="none" tone="neutral" className="overflow-hidden">
@@ -466,27 +476,55 @@ function MobileShowDetailsCard({ errors = [], protoHandlerStatus }) {
         <FiChevronDown className={cn("text-lg transition-transform", open && "rotate-180")} />
       </button>
       {open ? (
-        <div className="border-t border-border-subtle p-4 text-sm space-y-3">
-          {explainer ? (
-            <p className="text-fg-secondary leading-relaxed">{explainer}</p>
-          ) : null}
-          {hasErrors ? (
-            <ul className="space-y-1.5">
-              {errors.map((e, i) => (
-                <li
-                  key={i}
-                  className="flex items-start gap-2 text-fg-secondary border-l-2 border-danger/60 pl-3 py-0.5"
-                >
-                  <span className="font-mono text-xs text-fg-muted mt-0.5">#{i + 1}</span>
-                  <span className="break-words">
-                    {typeof e === "string" ? e : JSON.stringify(e)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="text-fg-muted">No errors.</p>
-          )}
+        <div className="border-t border-border-subtle">
+          <div className="flex border-b border-border-subtle px-2">
+            {[
+              { id: "firing", label: "Currently Firing" },
+              { id: "status", label: hasErrors ? `Status (${errors.length})` : "Status" },
+            ].map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setTab(t.id)}
+                className={cn(
+                  "h-11 px-3 text-sm border-b-2 transition-colors",
+                  tab === t.id
+                    ? "text-fg-primary border-accent"
+                    : "text-fg-muted border-transparent"
+                )}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+          <div className="p-4 text-sm space-y-3">
+            {tab === "firing" ? (
+              <CurrentlyFiring show={show} timeCursor={timeCursor} />
+            ) : (
+              <>
+                {explainer ? (
+                  <p className="text-fg-secondary leading-relaxed">{explainer}</p>
+                ) : null}
+                {hasErrors ? (
+                  <ul className="space-y-1.5">
+                    {errors.map((e, i) => (
+                      <li
+                        key={i}
+                        className="flex items-start gap-2 text-fg-secondary border-l-2 border-danger/60 pl-3 py-0.5"
+                      >
+                        <span className="font-mono text-xs text-fg-muted mt-0.5">#{i + 1}</span>
+                        <span className="break-words">
+                          {typeof e === "string" ? e : JSON.stringify(e)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-fg-muted">No errors.</p>
+                )}
+              </>
+            )}
+          </div>
         </div>
       ) : null}
     </Card>
@@ -497,7 +535,7 @@ function MobileShowDetailsCard({ errors = [], protoHandlerStatus }) {
 
 export default function MobileConsolePanel() {
   const { stagedShow, shows, setStagedShow, setLoadedShow, inventoryById, systemConfig } = useAppStore();
-  const stateData = useStateFields(["fw_state.show_running", "fw_state.waiting_for_client_start", "fw_state.dstc", "fw_state.loaded_show_id", "fw_state.proto_handler_status", "fw_state.sst", "fw_state.receivers", "fw_state.fire_check_failures", "fw_state.proto_handler_errors"]);
+  const stateData = useStateFields(["fw_state.show_running", "fw_state.waiting_for_client_start", "fw_state.dstc", "fw_state.loaded_show_id", "fw_state.proto_handler_status", "fw_state.sst", "fw_state.receivers", "fw_state.fire_check_failures", "fw_state.proto_handler_errors", "fw_cursor"]);
   const { isShowLoaded } = useAppMode();
   const [countdownSeconds, setCountdownSeconds] = useState(null);
 
@@ -576,6 +614,20 @@ export default function MobileConsolePanel() {
   const hasErrors = errors.length > 0;
   const isReadyToFire = isShowLoaded && !hasErrors;
 
+  // Mobile has no local preview, so "play" is the show going live (the
+  // operator hit Fire and the handler entered its START* phase). Bump a
+  // counter on that edge so the details card opens onto "Currently Firing".
+  const protoStatus = stateData.fw_state?.proto_handler_status || "";
+  const showRunning = !!stateData.fw_state?.show_running;
+  const isLive = showRunning || protoStatus.startsWith("START");
+  const [playSignal, setPlaySignal] = useState(0);
+  const wasLiveRef = useRef(false);
+  useEffect(() => {
+    if (isLive && !wasLiveRef.current) setPlaySignal((n) => n + 1);
+    wasLiveRef.current = isLive;
+  }, [isLive]);
+  const liveCursor = useLiveCursor(showRunning ? stateData.fw_cursor : -1, showRunning);
+
   if (!stagedShow?.items) return <MobileShowPicker />;
   if (isManualSequenceShow(stagedShow)) return <ManualSequenceConsole key={stagedShow.id} />;
 
@@ -594,6 +646,9 @@ export default function MobileConsolePanel() {
       <MobileShowDetailsCard
         errors={errors}
         protoHandlerStatus={stateData.fw_state?.proto_handler_status}
+        show={stagedShow}
+        timeCursor={liveCursor}
+        playSignal={playSignal}
       />
     </div>
   );
