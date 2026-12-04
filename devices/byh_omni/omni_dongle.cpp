@@ -295,7 +295,9 @@ enum MessageType {
   RECEIVER_CONFIG_RESPONSE = 19,  // receiver -> dongle (in ACK payload)
   BCAST_CONTROL            = 20,  // T27: dongle -> every receiver, no ACK
   OTA_DATA2                = 21,  // v37 SX1280: windowed OTA data at a byte offset, no reply
-  OTA_QUERY                = 22   // v37 SX1280: no-op request; its reply is the OTA status
+  OTA_QUERY                = 22,  // v37 SX1280: no-op request; its reply is the OTA status
+  BEAT_FLASH               = 23   // v38: beat sync flash schedule (see the receiver;
+                                  // 21 on main's nRF24 omni v37 / os4 v33, taken here)
 };
 
 // Bit flags for ReceiverConfigSetMessage.flags. flags == 0 is a pure
@@ -373,6 +375,19 @@ struct ShowStartMessage {
   uint8_t numTargetsToFire;
   uint16_t showId;
 } __attribute__((packed));
+
+// v38 beat sync flashes: the receiver flashes its first 8 cue LEDs white
+// `count` times, `firstBeatMs` after show start and then every `intervalMs`.
+// Receivers that predate it drop the unknown type.
+struct BeatFlashMessage {
+  uint8_t  type;         // BEAT_FLASH
+  uint16_t showId;
+  uint32_t firstBeatMs;
+  uint16_t intervalMs;
+  uint8_t  count;
+} __attribute__((packed));
+
+static_assert(sizeof(BeatFlashMessage) == 10, "beat flash wire layout changed");
 
 // Status piggybacks in the auto-ACK from receiver -> master.
 // Must stay <= 32 bytes (nRF24 max payload). Currently 31 bytes packed.
@@ -664,6 +679,12 @@ struct QueuedCommand {
   uint8_t  cfg_flags;
   uint16_t cfg_fire_duration_ms;
 
+  // For BEAT_FLASH.
+  uint16_t beat_showId;
+  uint32_t beat_firstMs;
+  uint16_t beat_intervalMs;
+  uint8_t  beat_count;
+
   // QF_* bits: where the command came from. Background polls are counted
   // toward a receiver's poll backoff (T08); follow-up polls are not (T09).
   uint8_t  qflags;
@@ -953,6 +974,8 @@ static inline void radioEnterRx() { radio.startListening(); radioListening = tru
 #define DONGLE_CAPS_TIMED_PAUSE 0x02   // forwards `play/pause IDENT <at>` (T25)
 #define DONGLE_CAPS_BCAST       0x04   // `bcast <op> <showId> <at>` (T27)
 #define DONGLE_CAPS_SX_OTA      0x08   // v37: SX1280 radio, `flash_data` chunks up to `otamax`
+#define DONGLE_CAPS_BEAT_FLASH  0x10   // v38: `beatflash IDENT <showId> <firstMs> <intervalMs> <count> <rep>`
+                                       // (0x08 on main's nRF24 omni v37, taken here)
 uint16_t pendingSeq = 0;
 uint8_t  cmdResult = CMD_HANDLED;
 
@@ -2190,6 +2213,12 @@ static uint8_t takeQueuedLoadN(uint16_t nodeID, ShowLoadNCue* cues, uint8_t have
 
 bool sendShowStart(uint16_t nodeID, uint64_t startTime, uint8_t numTargets, uint16_t showId, uint64_t now) {
   ShowStartMessage msg = { (uint8_t)SHOW_START, startTime, numTargets, showId };
+  return sendCommandFrame(nodeID, &msg, sizeof(msg), now);
+}
+
+bool sendBeatFlash(uint16_t nodeID, uint16_t showId, uint32_t firstMs, uint16_t intervalMs,
+                   uint8_t count, uint64_t now) {
+  BeatFlashMessage msg = { (uint8_t)BEAT_FLASH, showId, firstMs, intervalMs, count };
   return sendCommandFrame(nodeID, &msg, sizeof(msg), now);
 }
 
@@ -3830,6 +3859,21 @@ void processSerialCommandBody(String inStr) {
     qc.showstart_targetStartTime = ts_param;
     qc.showstart_numTargetsToFire = int_tokens[0];
     qc.showstart_showId = int_tokens[1];
+  } else if (cmdStr == "beatflash") {
+    // beatflash IDENT <showId> <firstMs> <intervalMs> <count> <repeat>
+    unsigned showId = 0, intervalMs = 0, count = 0, rep = 0;
+    unsigned long firstMs = 0;
+    if (sscanf(paramsStr.c_str(), "%u %lu %u %u %u", &showId, &firstMs, &intervalMs, &count, &rep) < 4 ||
+        showId > 0xFFFF || intervalMs > 0xFFFF || count > 0xFF) {
+      cmdResult = CMD_REJECTED; Host.println(F("CV beatflash"));
+      return;
+    }
+    qc.messageType = BEAT_FLASH;
+    qc.beat_showId = (uint16_t)showId;
+    qc.beat_firstMs = (uint32_t)firstMs;
+    qc.beat_intervalMs = (uint16_t)intervalMs;
+    qc.beat_count = (uint8_t)count;
+    qc.repeat_count = rep > 0 ? (uint8_t)(rep > 10 ? 10 : rep) : 1;
   } else if (cmdStr == "rxcfg") {
     // FW v16: receiver config query/set. Grammar:
     //   rxcfg IDENT                  (pure fetch)
@@ -3899,7 +3943,7 @@ void processSerialCommandBody(String inStr) {
       // the stop goes: PLAY, SHOW_START and load frames.
       scrubQueueForNodeTypes(targetNodeID,
           TYPE_BIT(GENERIC_PLAY) | TYPE_BIT(SHOW_START) | TYPE_BIT(START_LOAD) |
-          TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN));
+          TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH));
     } else if (qc.messageType == GENERIC_PAUSE) {
       // PAUSE jumps the queue, so an older queued PLAY would otherwise run
       // after it and undo the pause.
@@ -4089,6 +4133,9 @@ void dispatchOneCommand(uint64_t now) {
       case RECEIVER_CONFIG_QUERY:
         ok = sendConfigQuery(cmd.targetNodeID, cmd.cfg_flags,
                              cmd.cfg_fire_duration_ms, now); break;
+      case BEAT_FLASH:
+        ok = sendBeatFlash(cmd.targetNodeID, cmd.beat_showId, cmd.beat_firstMs,
+                           cmd.beat_intervalMs, cmd.beat_count, now); break;
       default:
         Host.print(F("ERR: unknown cmd type=")); Host.println(cmd.messageType);
         emitCmdResult(cmd.seq, CMD_NOT_DELIVERED);
@@ -4414,7 +4461,7 @@ void emitStatusTick(uint64_t now) {
   doc["off"] = countBackedOffReceivers();
   // Capability bits: bit 0 = `#<seq>` command acks (T14).
   doc["caps"] = DONGLE_CAPS_CMD_ACKS | DONGLE_CAPS_TIMED_PAUSE | DONGLE_CAPS_BCAST |
-                (isSx() ? DONGLE_CAPS_SX_OTA : 0);
+                DONGLE_CAPS_BEAT_FLASH | (isSx() ? DONGLE_CAPS_SX_OTA : 0);
   // v37: radio (0 nRF24, 1 SX1280). The host must only pair receivers of
   // the same radio, and picks the OTA chunk size from `otamax`.
   doc["rd"] = (uint8_t)dcfg.radio;
