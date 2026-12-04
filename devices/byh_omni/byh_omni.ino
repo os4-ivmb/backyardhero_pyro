@@ -22,6 +22,14 @@
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
 //
+// v37: 2026-12-04 - Beat sync flashes (receiver and dongle roles), same as
+//   os4_receiver v33 / os4_dongle v33:
+//   * Receiver: BEAT_FLASH frame (type 23) flashes the first 8 cue LEDs white
+//     on the scheduled beats once the loaded show is playing; config
+//     response reserved[3] bit 5.
+//   * Dongle: `beatflash IDENT <showId> <firstMs> <intervalMs> <count>
+//     <rep>` forwards it; status `caps` bit 4. Type / bit numbers match the SX1280
+//     branch, where 21 / 22 and caps 0x08 are its OTA.
 // v36: 2026-11-13 - Communication speed / reliability pass (receiver and
 //   dongle roles):
 //   * Receiver: START_LOAD / RESET / RESET_DVC return to a fully idle state
@@ -116,7 +124,7 @@
 //   (code 1001) in the same loop that accepted it.
 // v31: 2026-11-XX - Receiver parity with os4_receiver v30 (16-bit IDs, NVS
 //   board version, v10 battery calibration) plus dongle / hub dongle modes.
-#define FW_VERSION 36
+#define FW_VERSION 37
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
 // reserved[1] and as `bt` in host JSON. The host keys its firmware catalog
@@ -303,7 +311,9 @@ enum MessageType {
   RECEIVER_OTA_STATUS      = 17,
   RECEIVER_CONFIG_QUERY    = 18,
   RECEIVER_CONFIG_RESPONSE = 19,
-  BCAST_CONTROL            = 20   // T27: dongle -> every receiver, pipe 1, no ACK
+  BCAST_CONTROL            = 20,  // T27: dongle -> every receiver, pipe 1, no ACK
+  // 21 / 22 are taken by SX1280 OTA (OTA_DATA2 / OTA_QUERY) on byh_omni.
+  BEAT_FLASH               = 23   // beat sync flash schedule for the loaded show
 };
 
 // Bit flags for ReceiverConfigSetMessage.flags. flags == 0 is the
@@ -456,6 +466,20 @@ struct ShowStartMessage {
   uint16_t showId;
 } __attribute__((packed));
 
+// Beat sync flashes: once the show is running, flash the first 8 cue LEDs
+// white `count` times, the first `firstBeatMs` after show start and then
+// every `intervalMs` (show time, so pauses hold the schedule). Sent once per
+// start alongside SHOW_START; firmware without it drops the unknown type.
+struct BeatFlashMessage {
+  uint8_t  type;         // BEAT_FLASH
+  uint16_t showId;       // must match the loaded show
+  uint32_t firstBeatMs;  // first flash, ms after show start
+  uint16_t intervalMs;   // ms between flashes
+  uint8_t  count;        // number of flashes; 0 clears
+} __attribute__((packed));
+
+static_assert(sizeof(BeatFlashMessage) == 10, "beat flash wire layout changed");
+
 struct ReceiverStatusMessage {
   uint8_t type;
   uint8_t nodeID;            // low byte; legacy offset preserved
@@ -477,6 +501,7 @@ struct ReceiverStatusMessage {
 #define RX_CAP_STATUS_FLAGS 0x01   // stateFlags in the status frame is valid
 #define RX_CAP_TIMED_PAUSE  0x02   // honours GenericTimedMessage for PLAY / PAUSE
 #define RX_CAP_RF_CONFIG    0x04   // reserved[4] = RF channel, reserved[5] = system ID
+#define RX_CAP_BEAT_FLASH   0x20   // handles BEAT_FLASH (0x08 / 0x10 are SX1280 bits)
 
 static_assert(sizeof(ReceiverStatusMessage) == 32, "receiver status must fit one nRF24 payload");
 
@@ -626,6 +651,16 @@ uint64_t timePaused = 0;
 
 uint64_t syncFlashStartTime = 0;
 bool fireChanged = false;
+
+// Beat sync flash schedule (BEAT_FLASH). beatFlashCount == 0 = none.
+#define BEAT_FLASH_LEDS  8
+#define BEAT_FLASH_ON_MS 100
+#define BEAT_FLASH_MIN_INTERVAL_MS 50
+uint32_t COLOR_BEAT_FLASH = strip.Color(200, 200, 200);
+uint8_t  beatFlashCount = 0;
+uint32_t beatFlashFirstMs = 0;
+uint16_t beatFlashIntervalMs = 0;
+bool     beatFlashLit = false;
 
 // (AnimType enum + state declared near the top of the file so Arduino's
 // auto-prototype generator sees it. The boot-time animations testLEDStrip*
@@ -879,6 +914,70 @@ void handleBroadcast(const uint8_t* buf, uint8_t msgSize) {
   }
 }
 
+void handleBeatFlash(BeatFlashMessage* msg) {
+  // Only for the show this receiver holds; the schedule is relative to its
+  // SHOW_START, which may arrive before or after this frame.
+  if (msg->showId != currentShowId || currentShowId == 0) {
+    DBG_PRINTLN("Beat flash rejected: show mismatch.");
+    return;
+  }
+  if (msg->count > 0 && msg->intervalMs < BEAT_FLASH_MIN_INTERVAL_MS) {
+    DBG_PRINTLN("Beat flash rejected: interval too short.");
+    return;
+  }
+  beatFlashCount = msg->count;
+  beatFlashFirstMs = msg->firstBeatMs;
+  beatFlashIntervalMs = msg->intervalMs;
+  DBG_PRINT("Beat flash: ");
+  DBG_PRINT(beatFlashCount);
+  DBG_PRINT(" x ");
+  DBG_PRINT(beatFlashIntervalMs);
+  DBG_PRINT("ms from +");
+  DBG_PRINTLN(beatFlashFirstMs);
+}
+
+// Whether a beat flash should be showing right now. Uses the same show
+// clock as runPlayLoop (synchronized time minus pauses), so the flashes
+// land where a cue placed on that beat would fire. Clears the schedule once
+// the last flash is over.
+bool beatFlashDue() {
+  if (beatFlashCount == 0 || beatFlashIntervalMs == 0) return false;
+  if (!isPlaying || isPaused || showStartTime == 0) return false;
+  uint64_t now = getSynchronizedTime() - showPauseTimeAcc;
+  uint64_t firstAt = showStartTime + beatFlashFirstMs;
+  if (now < firstAt) return false;
+  uint64_t since = now - firstAt;
+  uint64_t beat = since / beatFlashIntervalMs;
+  uint32_t onMs = BEAT_FLASH_ON_MS;
+  if (onMs > beatFlashIntervalMs / 2U) onMs = beatFlashIntervalMs / 2U;
+  if (beat >= beatFlashCount) {
+    beatFlashCount = 0;   // done
+    return false;
+  }
+  return (since % beatFlashIntervalMs) < onMs;
+}
+
+// Paint / clear the flash on the first 8 cue LEDs. Only touches the strip on
+// an on/off edge; a cue that is firing keeps its own colour. While lit,
+// handleInputMode leaves the strip alone; on the falling edge the normal
+// continuity view is repainted at once.
+void serviceBeatFlash() {
+  bool due = beatFlashDue();
+  if (due == beatFlashLit) return;
+  beatFlashLit = due;
+  if (due) {
+    currentAnim = ANIM_NONE;   // the flash wins over a decorative animation
+    int n = NUM_LEDS < BEAT_FLASH_LEDS ? NUM_LEDS : BEAT_FLASH_LEDS;
+    for (int i = 0; i < n; i++) {
+      if (!targetFiring[i]) strip.setPixelColor(i, COLOR_BEAT_FLASH);
+    }
+    strip.show();
+  } else {
+    handleInputMode();
+    lastInputModeRunTime = millis();
+  }
+}
+
 void handleShowStart(ShowStartMessage* msg) {
   if (msg->showId == currentShowId && loadComplete) {
     startReady = true;
@@ -903,6 +1002,7 @@ void resetSystem() {
   loadComplete = false;
   startReady = false;
   showStartTime = 0;
+  beatFlashCount = 0;
   zeroTargets();
   refreshFiring();   // targetFiring[] is now all false: de-energise every output
 }
@@ -939,6 +1039,7 @@ void handleGeneric(GenericMessage* msg, uint8_t msgSize) {
       isPaused = false;
       timePaused = 0;
       startReady = false;
+      beatFlashCount = 0;
       break;
     case GENERIC_RESET:
       resetSystem();
@@ -1597,7 +1698,8 @@ void buildConfigResponse(ReceiverConfigResponseMessage* msg) {
   msg->fireDurationMs   = fireDurationMs;
   msg->reserved[0]      = (uint8_t)(NODE_ID >> 8);
   msg->reserved[1]      = BOARD_TYPE;
-  msg->reserved[3]      = RX_CAP_STATUS_FLAGS | RX_CAP_TIMED_PAUSE | RX_CAP_RF_CONFIG;
+  msg->reserved[3]      = RX_CAP_STATUS_FLAGS | RX_CAP_TIMED_PAUSE | RX_CAP_RF_CONFIG |
+                          RX_CAP_BEAT_FLASH;
   // reserved[1] is the board type, so channel / system ID use [4] / [5].
   msg->reserved[4]      = rfChannel;
   msg->reserved[5]      = rfSystemId;
@@ -2428,8 +2530,10 @@ void refreshFiring() {
 
 void handleInputMode() {
   // While a non-blocking animation is playing, leave the strip alone — the
-  // animation owns it. Status is still serviced separately.
+  // animation owns it. Status is still serviced separately. Same for a beat
+  // flash that is lit (serviceBeatFlash repaints when it ends).
   if (currentAnim != ANIM_NONE) return;
+  if (beatFlashLit) return;
   uint8_t shiftInput[NUM_BOARDS];
   readInputShiftRegister(shiftInput, NUM_BOARDS);
   displayInputStates(shiftInput);
@@ -2711,6 +2815,9 @@ void loop() {
       case SHOW_START:
         if (msgSize >= sizeof(ShowStartMessage)) handleShowStart((ShowStartMessage*)buf);
         break;
+      case BEAT_FLASH:
+        if (msgSize >= sizeof(BeatFlashMessage)) handleBeatFlash((BeatFlashMessage*)buf);
+        break;
       case GENERIC_PLAY:
       case GENERIC_STOP:
       case GENERIC_RESET:
@@ -2783,6 +2890,7 @@ void loop() {
   }
 
   updateNonBlockingAnim();
+  serviceBeatFlash();
   updateStatusLEDs();
 
   // Disconnect detection. Threshold scales with the observed inter-poll

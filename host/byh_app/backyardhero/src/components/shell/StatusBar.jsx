@@ -8,7 +8,7 @@ import { MdRefresh, MdCloseFullscreen, MdOpenInFull, MdSignalWifi4Bar, MdSignalW
 import Toast from "../common/Toast";
 import GpioOverrideBar from "./GpioOverrideBar";
 import DongleLinkIcon from "../common/DongleLinkIcon";
-import { isPollableReceiver } from "@/util/receivers";
+import { summarizeReceivers } from "@/util/receivers";
 import { HARDWARE } from "@/util/clientEnv";
 import { fwOutOfDate, latestForBoard } from "@/util/firmwareVersion";
 import { DONGLE_DEFAULTS, DONGLE_LINK_WIRELESS, selectSerialPayload } from "@/util/dongleLink";
@@ -341,24 +341,16 @@ export default function StatusBar() {
   // status: enabled rows that aren't a transmit-only type. A bilusocn
   // unit is intentionally invisible here -- it has no return channel
   // and would otherwise sit permanently in the "offline" column.
-  const receiverSummary = useMemo(() => {
-    const liveR = stateData.fw_state?.receivers || {};
-    const cfgR = systemConfig?.receivers || {};
-    const ids = new Set([...Object.keys(liveR), ...Object.keys(cfgR)]);
-    let total = 0;
-    let online = 0;
-    for (const id of ids) {
-      // Prefer the live daemon view of the receiver (it has fresh `lmt`
-      // and only includes enabled rows); fall back to systemConfig so we
-      // don't drop offline-but-enabled receivers from the denominator.
-      const r = liveR[id] || cfgR[id];
-      if (!isPollableReceiver(r)) continue;
-      total += 1;
-      const lmt = liveR[id]?.status?.lmt;
-      if (serverElapsedMs(lmt, stateData) < 10_000) online++;
-    }
-    return { total, online };
-  }, [stateData, systemConfig?.receivers]);
+  const receiverSummary = useMemo(
+    () =>
+      summarizeReceivers({
+        liveReceivers: stateData.fw_state?.receivers || {},
+        configReceivers: systemConfig?.receivers || {},
+        scope: stateData.fw_state?.settings?.receiver_scope,
+        isOnline: (_id, live) => serverElapsedMs(live?.status?.lmt, stateData) < 10_000,
+      }),
+    [stateData, systemConfig?.receivers]
+  );
 
   // Small corner version label, sitting just above the status bar's top
   // edge. Prefer the running host version (injected by the desktop

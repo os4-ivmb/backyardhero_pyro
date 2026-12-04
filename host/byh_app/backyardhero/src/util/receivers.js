@@ -36,3 +36,24 @@ export function isPollableReceiver(receiver) {
   if (isTxOnlyReceiverType(receiver.type)) return false;
   return true;
 }
+
+// Online / total counts for the status bars. `scope` is the daemon's
+// published receiver scope (fw_state.settings.receiver_scope): with a show
+// staged only its receivers count, since the dongle isn't polling the
+// rest. `isOnline(id, liveReceiver)` decides freshness (the caller owns the
+// server-clock math). Prefers the live daemon view of each receiver and
+// falls back to the config so offline-but-enabled receivers still count.
+export function summarizeReceivers({ liveReceivers = {}, configReceivers = {}, scope = null, isOnline }) {
+  const inScope = Array.isArray(scope) ? new Set(scope) : null;
+  const ids = new Set([...Object.keys(liveReceivers), ...Object.keys(configReceivers)]);
+  let total = 0;
+  let online = 0;
+  for (const id of ids) {
+    if (inScope && !inScope.has(id)) continue;
+    const r = liveReceivers[id] || configReceivers[id];
+    if (!isPollableReceiver(r)) continue;
+    total += 1;
+    if (isOnline(id, liveReceivers[id])) online++;
+  }
+  return { total, online };
+}

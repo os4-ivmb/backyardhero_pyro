@@ -12,7 +12,7 @@ import { cn, Stat, Dot, Badge } from "@/design";
 import Toast from "../common/Toast";
 import GpioOverrideBar from "../shell/GpioOverrideBar";
 import DongleLinkIcon from "../common/DongleLinkIcon";
-import { isPollableReceiver } from "@/util/receivers";
+import { summarizeReceivers } from "@/util/receivers";
 import { HARDWARE } from "@/util/clientEnv";
 import { fwOutOfDate, latestForBoard } from "@/util/firmwareVersion";
 import { DONGLE_DEFAULTS, DONGLE_LINK_WIRELESS, selectSerialPayload } from "@/util/dongleLink";
@@ -232,21 +232,16 @@ export default function MobileStatusBar() {
     return `${m}:${String(s).padStart(2, "0")}`;
   }, [fwCursor]);
 
-  const receiverSummary = useMemo(() => {
-    const liveR = stateData.fw_state?.receivers || {};
-    const cfgR = systemConfig?.receivers || {};
-    const ids = new Set([...Object.keys(liveR), ...Object.keys(cfgR)]);
-    let total = 0;
-    let online = 0;
-    for (const id of ids) {
-      const r = liveR[id] || cfgR[id];
-      if (!isPollableReceiver(r)) continue;
-      total += 1;
-      const lmt = liveR[id]?.status?.lmt;
-      if (serverElapsedMs(lmt, stateData) < 10_000) online++;
-    }
-    return { total, online };
-  }, [stateData, systemConfig?.receivers]);
+  const receiverSummary = useMemo(
+    () =>
+      summarizeReceivers({
+        liveReceivers: stateData.fw_state?.receivers || {},
+        configReceivers: systemConfig?.receivers || {},
+        scope: stateData.fw_state?.settings?.receiver_scope,
+        isOnline: (_id, live) => serverElapsedMs(live?.status?.lmt, stateData) < 10_000,
+      }),
+    [stateData, systemConfig?.receivers]
+  );
 
   const receiverTone =
     receiverSummary.total === 0

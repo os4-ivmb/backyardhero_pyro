@@ -4,11 +4,58 @@ import { LuBlocks } from "react-icons/lu";
 import useAppStore from '@/store/useAppStore';
 import { Button, IconButton, Card, CardHeader, Stat, cn, inputClass, selectClass, fieldLabelClass } from "@/design";
 import {
+  MAX_BEAT_SYNC_FLASHES,
   RESERVED_FIRE_KEYS,
   SHOW_TYPE_MANUAL_SEQUENCE,
   SHOW_TYPE_OPTIONS,
+  beatSyncPlan,
   fireKeyFromEvent,
 } from "@/util/showConfig";
+
+// Beat sync flashes (timeline shows): at the start of the show every loaded
+// receiver flashes its first 8 cue LEDs white on this many beats of the first
+// track, so the audio sync offset can be set by ear before the first shot.
+function BeatSyncFlashesField({ value, onChange, audioTracks }) {
+  const plan = beatSyncPlan(audioTracks);
+  const hasAudio = Array.isArray(audioTracks) && audioTracks.some((t) => t?.url);
+  const [draft, setDraft] = useState(String(value || 0));
+  useEffect(() => { setDraft(String(value || 0)); }, [value]);
+  const commit = () => {
+    const n = Math.round(Number(draft));
+    onChange?.(Number.isFinite(n) ? n : 0);
+  };
+  let hint;
+  if (!hasAudio) hint = "Add a track to use beat flashes.";
+  else if (!plan) hint = "The first track needs a BPM (detect or tap it).";
+  else if (value > 0) {
+    hint = `${Math.round(plan.bpm * 10) / 10} BPM: first flash at ${(plan.firstBeatMs / 1000).toFixed(2)}s, every ${plan.intervalMs}ms.`;
+  } else hint = "0 = off.";
+  return (
+    <div className="min-w-0">
+      <label htmlFor="beat-sync-flashes" className={fieldLabelClass}>
+        Beat sync flashes
+      </label>
+      <input
+        id="beat-sync-flashes"
+        type="number"
+        inputMode="numeric"
+        min={0}
+        max={MAX_BEAT_SYNC_FLASHES}
+        step={1}
+        value={draft}
+        disabled={!plan && !(value > 0)}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+        className={cn(inputClass, "mt-1 w-28")}
+        title="Every loaded receiver flashes its first 8 cue lights white on this many beats at the start of the show, so you can set the audio sync offset before the first shot. Receivers and dongles on older firmware ignore it."
+      />
+      <div className={cn("mt-1 text-2xs", !plan && value > 0 ? "text-warn-fg" : "text-fg-muted")}>
+        {!plan && value > 0 ? "No BPM on the first track: no flashes will be sent." : hint}
+      </div>
+    </div>
+  );
+}
 
 // Fire key binding for manual-sequence shows. Clicking "Set" listens for the
 // next key press and stores it; Escape cancels. Reserved keys (the console's
@@ -303,6 +350,8 @@ export default function ShowStateHeader({
   showConfig,
   onShowTypeChange,
   onFireKeyChange,
+  onBeatSyncFlashesChange,
+  audioTracks = [],
 }) {
   const { inventoryById } = useAppStore();
 
@@ -456,6 +505,13 @@ export default function ShowStateHeader({
             ) : null}
             {showConfig?.showType === SHOW_TYPE_MANUAL_SEQUENCE ? (
               <FireKeyField value={showConfig.fireKey} onChange={onFireKeyChange} />
+            ) : null}
+            {showConfig && showConfig.showType !== SHOW_TYPE_MANUAL_SEQUENCE ? (
+              <BeatSyncFlashesField
+                value={showConfig.beatSyncFlashes}
+                onChange={onBeatSyncFlashesChange}
+                audioTracks={audioTracks}
+              />
             ) : null}
           </div>
           <div className="flex items-center gap-2">

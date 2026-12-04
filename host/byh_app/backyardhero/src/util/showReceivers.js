@@ -403,3 +403,20 @@ export function summarizeVerificationErrors(verification) {
   if (counts.insufficient) parts.push(`${counts.insufficient} under-cued`);
   return parts.join(', ');
 }
+
+// Native (nRF24) receiver idents a show uses -- what the daemon should
+// limit the dongle's polling to while the show is staged. Prefers the
+// show's own receiver list; legacy shows without one fall back to the
+// zones their items target. Bilusocn zones are one-way 433 MHz and never
+// polled. Returns null when nothing can be derived (= no scope).
+export function showReceiverScopeIdents(show) {
+  const entries = Array.isArray(show?.showReceivers) ? show.showReceivers : [];
+  const fromEntries = entries
+    .filter((e) => e && e.id && !isBilusocnEntry(e))
+    .map((e) => String(e.id));
+  if (fromEntries.length) return [...new Set(fromEntries)];
+  const fromItems = (Array.isArray(show?.items) ? show.items : [])
+    .map((it) => it?.zone)
+    .filter((z) => typeof z === 'string' && z);
+  return fromItems.length ? [...new Set(fromItems)] : null;
+}

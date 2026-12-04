@@ -12,6 +12,7 @@ from config_loader import load_system_config
 from .OtaFlashDriver import OtaFlashDriver
 from .CommandWindow import RESULT_NAMES
 from .DongleFlashDriver import DongleFlashDriver
+from .beat_flash import beat_flash_plan
 
 # Base dirs are env-overridable (defaults reproduce the original container
 # paths so Docker/Pi are unchanged; the desktop supervisor sets them to
@@ -87,6 +88,12 @@ RESUME_LEAD_S = 1.5
 RESUME_LEAD_PER_RECEIVER_S = 0.005
 DONGLE_CAP_TIMED_PAUSE = 0x02
 DONGLE_CAP_BCAST = 0x04
+# Dongle forwards `beatflash IDENT <showId> <firstMs> <intervalMs> <count>
+# <rep>` as a BEAT_FLASH frame. Older dongles reject the line (C?UK), so it
+# is only sent when the dongle advertises this bit. Receivers that predate
+# BEAT_FLASH drop the unknown frame type.
+DONGLE_CAP_BEAT_FLASH = 0x10   # 0x08 is SX1280 OTA on byh_omni
+BEAT_FLASH_REPEAT = 2
 # Broadcast control ops (T27, dongle `bcast <op> <showId> <at>`).
 BCAST_STOP, BCAST_PAUSE, BCAST_PLAY, BCAST_SHOW_START = 1, 2, 3, 4
 RX_CAP_TIMED_PAUSE = 0x02
@@ -168,6 +175,9 @@ class BYHProtocolHandler:
         self.types = {}
         self.async_load_targets = {}
         self.show_start_time = 0
+        # Beat sync flash schedule for the loaded show (beat_flash_plan), or
+        # None. Sent alongside every SHOW_START.
+        self.beat_flash = None
         # stop_all() bookkeeping. _stop_generation is bumped by every
         # stop_all() and by anything that must cancel pending repeat passes
         # (a new load or show start), so a stale repeat thread exits instead
@@ -229,14 +239,60 @@ class BYHProtocolHandler:
             return False
 
     def _register_all_receivers_with_dongle(self):
-        """Pre-register every (enabled) receiver from config so the dongle's
-        TDMA poller starts pinging them immediately, even before any show
-        traffic. Paced by the command window (or lightly spaced on a dongle
-        without command acks). Never waits for results: this runs on the
-        bridge read thread when the handler is built."""
-        cmds = [f"sync {ident} 0 1" for ident, cfg in list(self.receivers.items())
-                if cfg.get("type") != "BILUSOCN_433_TX_ONLY"]
+        """Pre-register every in-scope receiver so the dongle's TDMA poller
+        starts pinging them immediately, even before any show traffic (see
+        _scoped_receiver_idents: the staged show's receivers when one is
+        staged, else every enabled receiver). Paced by the command window
+        (or lightly spaced on a dongle without command acks). Never waits
+        for results: this runs on the bridge read thread when the handler
+        is built."""
+        cmds = [f"sync {ident} 0 1" for ident in self._scoped_receiver_idents()]
         self._send_batch(cmds, retry=0, wait=False)
+
+    # ------------------------------------------------------------------
+    # Receiver scope. The daemon's `receiver_scope` (set from the staged
+    # or loaded show, persisted across restarts) limits which receivers
+    # the dongle polls, re-registers on reconnect and repeats stops to.
+    # Every poll or command to a receiver that isn't powered costs the
+    # dongle a full auto-retry cycle, so tracking all 30+ known receivers
+    # for a 9-receiver show saturates its queue. None = no show staged =
+    # every enabled receiver (Receivers page / manual fire behaviour).
+    # ------------------------------------------------------------------
+    def _receiver_scope(self):
+        scope = getattr(self.parent, 'receiver_scope', None)
+        return None if scope is None else set(scope)
+
+    def _scoped_receiver_idents(self):
+        """nRF24 receivers (not 433MHz TX-only, not ephemeral) the dongle
+        should be polling: those in the scope plus any the loaded show
+        targets, or all of them when no scope is set. DB order."""
+        scope = self._receiver_scope()
+        if scope is not None:
+            scope |= set(self.async_load_targets or ())
+        out = []
+        for ident, cfg in list(self.receivers.items()):
+            if cfg.get("type") == "BILUSOCN_433_TX_ONLY" or cfg.get("__ephemeral"):
+                continue
+            if scope is None or ident in scope:
+                out.append(ident)
+        return out
+
+    def apply_receiver_scope(self, previous_idents):
+        """Reconcile the dongle's poll table after the scope changed:
+        `forget` receivers that dropped out of scope, `sync` ones that came
+        in. `previous_idents` is _scoped_receiver_idents() from before the
+        change. Returns (added, removed)."""
+        before = list(previous_idents or ())
+        after = self._scoped_receiver_idents()
+        removed = [i for i in before if i not in set(after)]
+        added = [i for i in after if i not in set(before)]
+        if removed:
+            self._send_batch([f"forget {i}" for i in removed], retry=0, wait=False)
+        if added:
+            self._send_batch([f"sync {i} 0 1" for i in added], retry=0, wait=False)
+        print(f"Receiver scope: polling {len(after)} receiver(s) "
+              f"(+{len(added)} / -{len(removed)})")
+        return added, removed
 
     # ------------------------------------------------------------------
     # Paced sending (T14). With a dongle that acks `#<seq>` lines, batches
@@ -303,8 +359,8 @@ class BYHProtocolHandler:
 
         Re-establish both halves the dongle lost on reboot: re-msync the host
         wall clock so receiver clock-sync goes back to the epoch domain, and
-        re-register every receiver so the dongle's TDMA poller starts pinging
-        them again. The loaded-show state on this handler is intentionally
+        re-register every in-scope receiver so the dongle's TDMA poller starts
+        pinging them again. The loaded-show state on this handler is intentionally
         preserved -- the receivers still hold the cues, so once the dongle is
         re-synced and re-polling, firing works without a reload."""
         print("Dongle reconnect detected: re-syncing clock + re-registering receivers")
@@ -424,6 +480,12 @@ class BYHProtocolHandler:
         # absorb the no-op.
         registered = [ident for ident, def_ in new_map.items()
                       if ident not in old_map and def_.get("type") != "BILUSOCN_433_TX_ONLY"]
+        scope = self._receiver_scope()
+        if scope is not None:
+            # Out-of-scope receivers stay off the dongle's poll table until a
+            # show that uses them is staged.
+            scope |= set(self.async_load_targets or ())
+            registered = [ident for ident in registered if ident in scope]
         self._send_batch([f"sync {ident} 0 1" for ident in registered], retry=0, wait=False)
 
         # Drop dropped latency sample buffers so memory doesn't grow forever
@@ -1898,13 +1960,21 @@ class BYHProtocolHandler:
         self._load_abort.set()
 
     def _nrf_receiver_idents(self, preferred=None):
-        """Every nRF24 receiver ident (not 433MHz TX-only rows), with the
+        """nRF24 receiver idents (not 433MHz TX-only rows) to stop, with the
         idents in `preferred` first. No connectivity filter: a receiver that
         has gone quiet keeps running its loaded program through a dropout,
-        so it is exactly the one that most needs a stop."""
+        so it is exactly the one that most needs a stop.
+
+        With a receiver scope set (a show is staged), receivers outside it
+        are skipped unless they report they're playing: they hold no cues
+        for this show, and each stop to an unpowered one costs the dongle a
+        full retry cycle."""
         order = []
         seen = set()
         receivers = dict(self.receivers)
+        scope = self._receiver_scope()
+        if scope is not None:
+            scope |= set(preferred or ())
         for ident in list(preferred or ()):
             rcv = receivers.get(ident)
             if rcv is None or rcv.get('type') == 'BILUSOCN_433_TX_ONLY':
@@ -1916,6 +1986,8 @@ class BYHProtocolHandler:
             if ident in seen or rcv.get('type') == 'BILUSOCN_433_TX_ONLY':
                 continue
             if rcv.get('__ephemeral'):
+                continue
+            if scope is not None and ident not in scope and not self._receiver_playing(ident):
                 continue
             order.append(ident)
             seen.add(ident)
@@ -2063,6 +2135,7 @@ class BYHProtocolHandler:
         self.errors = []
         self.async_load_targets = {}
         self.show_id=0
+        self.beat_flash = None
         self.load_waiting = False
         self.show_loaded = False
 
@@ -2293,6 +2366,48 @@ class BYHProtocolHandler:
         self.parent.led_handler.update("show_run_state", RUN_STATE.RUNNING.value)
         return paused_for
 
+    # -----------------------------------------------------------------
+    # Beat sync flashes
+    # -----------------------------------------------------------------
+
+    def set_beat_flash(self, show_config_raw, audio_file_raw):
+        """Work out the loaded show's beat flash schedule (None = off)."""
+        try:
+            self.beat_flash = beat_flash_plan(show_config_raw, audio_file_raw)
+        except Exception as e:
+            # Never let a decorative feature block a show load.
+            print(f"Beat flash: could not read show config / audio: {e}")
+            self.beat_flash = None
+        if self.beat_flash:
+            print(f"Beat flash: {self.beat_flash['count']} flashes, first at "
+                  f"{self.beat_flash['first_ms']}ms, every {self.beat_flash['interval_ms']}ms")
+        return self.beat_flash
+
+    def beat_flash_supported(self):
+        caps = int(getattr(self.parent, 'dongle_caps', 0) or 0)
+        return bool(caps & DONGLE_CAP_BEAT_FLASH)
+
+    def beat_flash_state(self):
+        """Snapshot for the UI: the plan plus whether the dongle can send it."""
+        if not self.beat_flash:
+            return None
+        return {**self.beat_flash, 'supported': self.beat_flash_supported()}
+
+    def _send_beat_flash(self, targets):
+        """Queue the beat flash schedule for `targets` (dict of idents).
+        Fire-and-forget: a receiver that misses it just doesn't flash, so it
+        never holds up or fails the start."""
+        plan = self.beat_flash
+        if not plan or not targets or not self.beat_flash_supported():
+            return
+        try:
+            self.send_to_active_nodes(
+                "beatflash",
+                f" {self.show_id} {plan['first_ms']} {plan['interval_ms']} {plan['count']}",
+                BEAT_FLASH_REPEAT, targets, wait=False)
+        except Exception as e:
+            print(f"Beat flash: send failed: {e}")
+
     def run_show(self):
         self.schedule_stop_event.clear()  # Reset the stop event
         self.schedule_pause_event.clear()  # Reset the stop event
@@ -2383,6 +2498,9 @@ class BYHProtocolHandler:
         self.invalidate_cached_start_ready()
         self._broadcast(BCAST_SHOW_START, self.show_id, self.show_start_time)
         self.send_to_active_nodes("showstart",f" {self.show_start_time} 0 {self.show_id}", 6, self.async_load_targets)
+        # After SHOW_START so it can't delay it; the receivers time the
+        # flashes off showStartTime, so the order doesn't matter to them.
+        self._send_beat_flash(self.async_load_targets)
 
         print("Waiting on start accept")
         not_ready_nodes = self.get_async_load_targets_not_with_status('startReady', True)
@@ -2412,6 +2530,7 @@ class BYHProtocolHandler:
                 #not_ready_nodes is a list - convert to a dict
                 not_ready_targets = {dev: self.async_load_targets[dev] for dev in not_ready_nodes}
                 self.send_to_active_nodes("showstart",f" {self.show_start_time} 0 {self.show_id}", 5, not_ready_targets)
+                self._send_beat_flash(not_ready_targets)
             not_ready_nodes = self.get_async_load_targets_not_with_status('startReady', True)
             nrnct=nrnct+1
 

@@ -5,7 +5,15 @@
 //     showType: 'timeline' | 'manual_sequence',
 //     fireKey:  { code, key, label } | null,   // manual_sequence only
 //     steps:    [{ id, fireMode, intervalMs }], // manual_sequence only, in order
+//     beatSyncFlashes: 0..MAX_BEAT_SYNC_FLASHES, // timeline only, see below
 //   }
+//
+// `beatSyncFlashes` > 0 makes every loaded receiver flash its first 8 cue
+// LEDs white on that many beats of the first audio track (from its BPM and
+// first-beat offset), starting at show time 0. The flashes are on the cue
+// clock, so the operator can dial in the console's audio sync offset by ear
+// before the first shot goes up. The daemon works out the beat times and
+// sends them once per start; receivers / dongles that predate it ignore it.
 //
 // Shows saved before this column existed have it NULL and are timeline shows.
 // In a manual-sequence show every cue carries a `stepId` pointing at one of
@@ -33,6 +41,16 @@ export function clampStepInterval(value) {
   return Math.min(n, MAX_STEP_INTERVAL_MS);
 }
 
+// Mirrored in the daemon (BYHProtocolHandler.MAX_BEAT_SYNC_FLASHES); the RF
+// frame carries the count in one byte.
+export const MAX_BEAT_SYNC_FLASHES = 64;
+
+export function clampBeatSyncFlashes(value) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(n, MAX_BEAT_SYNC_FLASHES);
+}
+
 export function normalizeStep(s) {
   return {
     id: String(s.id),
@@ -56,7 +74,32 @@ export function normalizeShowConfig(raw) {
   const steps = Array.isArray(cfg.steps)
     ? cfg.steps.filter((s) => s && s.id != null).map(normalizeStep)
     : [];
-  return { showType, fireKey, steps };
+  const beatSyncFlashes = clampBeatSyncFlashes(cfg.beatSyncFlashes ?? 0);
+  return { showType, fireKey, steps, beatSyncFlashes };
+}
+
+// True when the show config would be lost if the column were left NULL.
+export function showConfigNeedsSave(cfg) {
+  const c = normalizeShowConfig(cfg);
+  return c.showType !== SHOW_TYPE_TIMELINE || c.beatSyncFlashes > 0;
+}
+
+// The first audio track's beat grid as the daemon will use it for beat sync
+// flashes: { bpm, intervalMs, firstBeatMs } or null when the first track has
+// no BPM. Beats before show time 0 (a negative first-beat offset) are skipped,
+// like the timeline's beat grid.
+export function beatSyncPlan(audioTracks) {
+  const t = Array.isArray(audioTracks) ? audioTracks[0] : null;
+  const bpm = Number(t?.bpm);
+  if (!Number.isFinite(bpm) || bpm <= 0) return null;
+  const period = 60 / bpm;
+  let first = Number(t.firstBeatOffsetSec) || 0;
+  if (first < 0) first += Math.ceil(-first / period) * period;
+  return {
+    bpm,
+    intervalMs: Math.round(period * 1000),
+    firstBeatMs: Math.round(first * 1000),
+  };
 }
 
 export function parseShowConfig(json) {

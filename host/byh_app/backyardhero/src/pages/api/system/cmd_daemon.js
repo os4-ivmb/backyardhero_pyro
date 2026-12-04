@@ -96,6 +96,16 @@ const VALIDATORS = {
 
   retry_receiver: (b) => (isStr(b.ident) ? null : 'retry_receiver requires string "ident"'),
 
+  set_receiver_scope: (b) => {
+    if (b.idents !== null && !(Array.isArray(b.idents) && b.idents.every(isStr))) {
+      return 'set_receiver_scope requires "idents": array of strings, or null';
+    }
+    if (b.show_id !== undefined && b.show_id !== null && !isInt(b.show_id)) {
+      return 'set_receiver_scope "show_id" must be an integer when present';
+    }
+    return null;
+  },
+
   fetch_receiver_config: (b) => {
     if (b.ident !== undefined && b.ident !== null && b.ident !== '' && !isStr(b.ident)) {
       return 'fetch_receiver_config "ident" must be a string when present';

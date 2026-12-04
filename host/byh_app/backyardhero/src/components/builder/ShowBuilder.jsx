@@ -51,6 +51,8 @@ import {
   reconcileSequence,
   newStepId,
   normalizeShowConfig,
+  showConfigNeedsSave,
+  clampBeatSyncFlashes,
   stepsFromTimelineItems,
 } from "@/util/showConfig";
 import { normalizeYouTubeUrl } from "@/util/youtube";
@@ -4073,6 +4075,9 @@ const ShowBuilder = (props) => {
   const handleFireKeyChange = (fireKey) =>
     updateShowConfig((cfg) => ({ ...cfg, fireKey }));
 
+  const handleBeatSyncFlashesChange = (count) =>
+    updateShowConfig((cfg) => ({ ...cfg, beatSyncFlashes: clampBeatSyncFlashes(count) }));
+
   const handleRemoveStep = async (stepId) => {
     const step = sequenceSteps.find((s) => s.id === stepId);
     if (!step) return;
@@ -5179,7 +5184,7 @@ const ShowBuilder = (props) => {
         : null,
       // Timeline shows that never had a config stay NULL; once a show has
       // been a sequence we keep writing it so switching back is persisted.
-      show_config: isSequence || showMetadata.show_config
+      show_config: showConfigNeedsSave(showConfig) || showMetadata.show_config
         ? JSON.stringify(showConfig)
         : null,
     };
@@ -6080,6 +6085,8 @@ const ShowBuilder = (props) => {
                   showConfig={showConfig}
                   onShowTypeChange={handleShowTypeChange}
                   onFireKeyChange={handleFireKeyChange}
+                  onBeatSyncFlashesChange={handleBeatSyncFlashesChange}
+                  audioTracks={audioTracks}
                 />
               )}
 
