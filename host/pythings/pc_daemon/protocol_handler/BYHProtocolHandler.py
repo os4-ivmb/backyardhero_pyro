@@ -203,6 +203,11 @@ class BYHProtocolHandler:
         # O(n) list.pop(0).
         self.latency_samples = {}  # Key: receiver ident, Value: deque of values
 
+        # Last raw dongle-clock `t` (lastMessageTime) seen per receiver, from
+        # any of status / rxupd / rxcfg. rxupd uses it to tell a fresh
+        # status-bearing ACK (t moved) from a bare ACK (t unchanged).
+        self._last_dongle_t = {}  # Key: receiver ident, Value: int
+
         # OTA flash driver (firmware push from host -> dongle -> receiver).
         # Single in-flight job at a time; the driver thread enforces this
         # internally. Lives on the protocol handler so it can share the
@@ -493,6 +498,9 @@ class BYHProtocolHandler:
         for ident in list(self.latency_samples.keys()):
             if ident not in new_map:
                 self.latency_samples.pop(ident, None)
+        for ident in list(self._last_dongle_t.keys()):
+            if ident not in new_map:
+                self._last_dongle_t.pop(ident, None)
 
         # Carry forward any ephemeral rows the currently-loaded show
         # synthesized for its Bilusocn zones. They live solely on the
@@ -1021,28 +1029,50 @@ class BYHProtocolHandler:
         self.last_status_ts = msg_obj.get('timestamp', 0)
         lmtoffset = int(time.time() * 1000) - msg_obj.get('timestamp', 0)
         for receiver in msg_obj.get('receivers', []):
-            if not self._merge_receiver(receiver, lmtoffset):
+            if self._merge_receiver(receiver, lmtoffset):
+                self._note_dongle_t(receiver)
+            else:
                 print(f"Receiver {receiver.get('i')} is not known. Ignoring.")
         self.updateRelevantStates()
+
+    def _note_dongle_t(self, msg_obj):
+        """Record a message's raw dongle-clock `t`; return True if it moved.
+
+        The dongle bumps a receiver's lastMessageTime only when it ingests
+        a real status / config frame from it, so a changed `t` is the
+        reliable "actually heard from the receiver" signal.
+        """
+        ident = msg_obj.get('i')
+        t = msg_obj.get('t')
+        if ident is None or t is None:
+            return False
+        prev = self._last_dongle_t.get(ident)
+        self._last_dongle_t[ident] = t
+        return prev is not None and t != prev
 
     def process_rxupd_msg(self, msg_obj):
         # Fast-path push from the dongle (FW v7+): exactly one receiver
         # update emitted the moment the radio ACK landed.
         #
-        # IMPORTANT: the dongle emits rxupd from TWO paths:
-        #   1. Successful TX/ACK -- carries `x` (fresh single-sample RTT)
-        #      AND a freshly-bumped `t` (lastMessageTime).
-        #   2. Failed TX (auto-retries exhausted) -- carries `sp` (success%
-        #      now lower) but NO `x` and the OLD `t` from the last
-        #      successful contact.
+        # IMPORTANT: the dongle emits rxupd from several paths:
+        #   1. TX ACKed with a status / config frame in the ACK payload --
+        #      carries `x` (fresh single-sample RTT) AND a bumped `t`
+        #      (lastMessageTime).
+        #   2. TX ACKed at the radio layer but with an EMPTY (or rejected)
+        #      ACK payload -- still carries `x`, but the OLD `t`. A
+        #      receiver that ACKs polls without loading its status lands
+        #      here every poll.
+        #   3. Failed TX (auto-retries exhausted) -- carries `sp` but NO
+        #      `x` and the OLD `t`.
         #
-        # We only want to overwrite `t` with host-now on path #1, otherwise
-        # silent receivers will appear fresh because every dropped poll
-        # still produces a TX-fail rxupd. Use the presence of `x` as the
-        # "actually heard from radio" signal -- it's emitted iff the
-        # ACK-payload bookkeeping just landed a real sample.
+        # Only path #1 is real contact. Keying on `x` alone stamped path #2
+        # with host-now, and the next 1Hz status tick put the dongle's stale
+        # lmt back, so a receiver the dongle hadn't heard from in >10s
+        # flapped online/offline every second. Require `t` to have moved
+        # since the last value we saw from the dongle.
         msg_obj = dict(msg_obj)
-        had_radio_contact = ('x' in msg_obj)
+        t_moved = self._note_dongle_t(msg_obj)
+        had_radio_contact = ('x' in msg_obj) and t_moved
         if had_radio_contact:
             # USB-CDC delivery is sub-ms after the radio ACK, so host wall
             # clock at arrival is a more accurate "last seen" than the
@@ -1266,6 +1296,7 @@ class BYHProtocolHandler:
         # ABBR -> full-name mapping applies (incl. the new fw/bv/etc.
         # keys added above).
         if ident in self.receivers:
+            self._note_dongle_t(msg_obj)
             self._merge_receiver(msg_obj, lmtoffset=0)
             if 'ch' in msg_obj:
                 self.receivers[ident].setdefault('status', {})['rfChannel'] = msg_obj.get('ch')

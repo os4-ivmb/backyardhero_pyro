@@ -1,6 +1,6 @@
 import React, { useMemo } from "react";
 import useAppStore from "@/store/useAppStore";
-import useStateAppStore, { serverElapsedMs } from "@/store/useStateAppStore";
+import useStateAppStore, { isLmtOnline } from "@/store/useStateAppStore";
 import { Button, cn } from "@/design";
 import { isPollableReceiver } from "@/util/receivers";
 import { downloadAppShow } from "@/util/exportAppShow";
@@ -79,7 +79,7 @@ export default function ShowHealthStrip({ connectivityOnly = false } = {}) {
       const r = receivers[k];
       if (!r) return;
       const lmt = r.status?.lmt;
-      const ok = lmt ? serverElapsedMs(lmt, stateData) <= 10_000 : r.connectionStatus === "good";
+      const ok = lmt ? isLmtOnline(lmt) : r.connectionStatus === "good";
       if (ok) connected++;
     });
 

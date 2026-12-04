@@ -8,7 +8,7 @@ import {
 import { FiUpload, FiX, FiAlertCircle, FiChevronDown } from "react-icons/fi";
 
 import useAppStore from "@/store/useAppStore";
-import { serverElapsedMs } from "@/store/useStateAppStore";
+import { isLmtOnline } from "@/store/useStateAppStore";
 import useAppMode from "@/design/useAppMode";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
 import { Card, Button, Badge, Section, cn } from "@/design";
@@ -600,7 +600,7 @@ export default function MobileConsolePanel() {
       const r = receivers[k];
       if (!r) { allOnline = false; return; }
       const lmt = r.status?.lmt;
-      if (lmt) { if (serverElapsedMs(lmt, stateData) > 10_000) allOnline = false; }
+      if (lmt) { if (!isLmtOnline(lmt)) allOnline = false; }
       else if (r.connectionStatus !== "good") allOnline = false;
     });
     return allOnline;

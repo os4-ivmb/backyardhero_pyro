@@ -6,7 +6,7 @@ import {
 import { MdOutlineSwapHoriz } from "react-icons/md";
 
 import useAppStore from "@/store/useAppStore";
-import useStateAppStore, { serverElapsedMs } from "@/store/useStateAppStore";
+import useStateAppStore, { serverElapsedMs, normalizeReceiverTimeoutMs } from "@/store/useStateAppStore";
 import useAppMode from "@/design/useAppMode";
 import { Card, Button, Badge, Dot, cn } from "@/design";
 import { itemColorOf, getTypeLabel } from "@/constants";
@@ -170,7 +170,7 @@ export default function ManualSequenceConsole() {
   }, [stagedShow?.showReceivers]);
 
   const receivers = stateData.fw_state?.receivers || systemConfig?.receivers || {};
-  const receiverTimeoutMs = stateData.fw_state?.settings?.receiver_timeout_ms || 10_000;
+  const receiverTimeoutMs = normalizeReceiverTimeoutMs(stateData.fw_state?.settings?.receiver_timeout_ms);
   const itemStatus = (item) => {
     if (kindByZone[String(item.zone)] === RECEIVER_KIND_BILUSOCN) {
       return { tone: "neutral", title: "433 MHz one-way TX (no status)" };

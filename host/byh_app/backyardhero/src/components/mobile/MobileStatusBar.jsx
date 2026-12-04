@@ -5,7 +5,7 @@ import {
   MdExpandLess, MdExpandMore,
 } from "react-icons/md";
 
-import useStateAppStore, { serverElapsedMs } from "@/store/useStateAppStore";
+import useStateAppStore, { isLmtOnline } from "@/store/useStateAppStore";
 import useAppStore from "@/store/useAppStore";
 import useAppMode from "@/design/useAppMode";
 import { cn, Stat, Dot, Badge } from "@/design";
@@ -238,7 +238,7 @@ export default function MobileStatusBar() {
         liveReceivers: stateData.fw_state?.receivers || {},
         configReceivers: systemConfig?.receivers || {},
         scope: stateData.fw_state?.settings?.receiver_scope,
-        isOnline: (_id, live) => serverElapsedMs(live?.status?.lmt, stateData) < 10_000,
+        isOnline: (_id, live) => isLmtOnline(live?.status?.lmt),
       }),
     [stateData, systemConfig?.receivers]
   );

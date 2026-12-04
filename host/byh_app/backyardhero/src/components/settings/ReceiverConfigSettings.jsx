@@ -1,7 +1,7 @@
 import useStateFields from "@/store/useStateFields";
 import React, { useEffect, useMemo, useState } from "react";
 import useAppStore from "@/store/useAppStore";
-import { serverElapsedMs } from "@/store/useStateAppStore";
+import { isLmtOnline } from "@/store/useStateAppStore";
 import { Button, Field, inputClass } from "@/design";
 import { MdSettingsBackupRestore } from "react-icons/md";
 
@@ -85,7 +85,7 @@ export default function ReceiverConfigSettings() {
       if (!r?.enabled) continue;
       if (r?.type === "BILUSOCN_433_TX_ONLY") continue;
       const lmt = live[id]?.status?.lmt;
-      if (serverElapsedMs(lmt, stateData) < 10000) n++;
+      if (isLmtOnline(lmt)) n++;
     }
     return n;
   }, [receivers, stateData]);

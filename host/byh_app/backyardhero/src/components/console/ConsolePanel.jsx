@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 
 import useAppStore from "@/store/useAppStore";
-import useStateAppStore, { serverElapsedMs } from "@/store/useStateAppStore";
+import useStateAppStore, { isLmtOnline } from "@/store/useStateAppStore";
 import useAppMode from "@/design/useAppMode";
 
 import ShowPicker from "./ShowPicker";
@@ -108,7 +108,7 @@ export default function ConsolePanel() {
       const r = receivers[k];
       if (!r) { allOnline = false; return; }
       const lmt = r.status?.lmt;
-      if (lmt) { if (serverElapsedMs(lmt, stateData) > 10_000) allOnline = false; }
+      if (lmt) { if (!isLmtOnline(lmt)) allOnline = false; }
       else if (r.connectionStatus !== "good") allOnline = false;
     });
     return allOnline;

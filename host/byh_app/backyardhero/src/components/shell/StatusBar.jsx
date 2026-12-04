@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
-import useStateAppStore, { serverElapsedMs } from "@/store/useStateAppStore";
+import useStateAppStore, { isLmtOnline } from "@/store/useStateAppStore";
 import useAppStore from "@/store/useAppStore";
 import useAppMode from "@/design/useAppMode";
 import { cn, Stat, Dot, IconButton, Badge } from "@/design";
@@ -347,7 +347,7 @@ export default function StatusBar() {
         liveReceivers: stateData.fw_state?.receivers || {},
         configReceivers: systemConfig?.receivers || {},
         scope: stateData.fw_state?.settings?.receiver_scope,
-        isOnline: (_id, live) => serverElapsedMs(live?.status?.lmt, stateData) < 10_000,
+        isOnline: (_id, live) => isLmtOnline(live?.status?.lmt),
       }),
     [stateData, systemConfig?.receivers]
   );

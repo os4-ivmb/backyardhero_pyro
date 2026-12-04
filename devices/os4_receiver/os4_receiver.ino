@@ -241,7 +241,11 @@
 //   BEAT_FLASH as type 21 and advertised it as reserved[3] bit 3 (0x08). v34
 //   takes type 23 and reports bit 5 (0x20), matching dongle v34 and the
 //   SX1280 omni (21 / 22 and 0x08 / 0x10 are its OTA). No other change.
-#define FW_VERSION 34
+// v35: 2026-12-04 - Faster boot LEDs. One green cue sweep (the blue second
+//   sweep is gone); status-LED breaths ~0.8s (were ~1.5s) and the battery
+//   bars hold 0.6s (was 1.5s), so the 3-light sequence is ~2.5s (was
+//   ~4.8s); the radio-up green pulse is ~0.95s (was ~2s). No protocol change.
+#define FW_VERSION 35
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
 // reserved[1] and as `bt` in host JSON. The host keys its firmware catalog
@@ -2221,26 +2225,20 @@ void testLEDStrip() {
     strip.show();
     delay(30);
   }
-  for (int i = 0; i < NUM_LEDS; i++) {
-    strip.clear();
-    if (i > 3) {
-      strip.setPixelColor(i - 3, strip.Color(0, 0, 20));
-      strip.setPixelColor(i - 2, strip.Color(0, 0, 60));
-      strip.setPixelColor(i - 1, strip.Color(0, 0, 130));
-    }
-    strip.setPixelColor(i, strip.Color(0, 0, 210));
-    strip.show();
-    delay(30);
-  }
   strip.clear();
   strip.show();
 }
 
+// Boot "radio up" green pulse: 3 pulses, each 2 * (steps + 1) * delay
+// = ~0.3s, so ~0.95s total (was ~2s).
+#define GREEN_PULSE_COUNT    3
+#define GREEN_PULSE_STEPS    25
+#define GREEN_PULSE_DELAY_MS 6
+
 void testLEDStrip_pulsingGreen() {
-  int pulseDuration = 2000 / 3;
-  int steps = 40;
-  int delayTime = (pulseDuration / 2) / steps;
-  for (int p = 0; p < 3; p++) {
+  const int steps = GREEN_PULSE_STEPS;
+  const int delayTime = GREEN_PULSE_DELAY_MS;
+  for (int p = 0; p < GREEN_PULSE_COUNT; p++) {
     for (int j = 0; j <= steps; j++) {
       uint8_t b = (j * 255) / steps;
       for (int i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, strip.Color(0, b, 0));
@@ -2283,6 +2281,13 @@ static const uint8_t FW_DIGIT_COLORS[10][3] = {
 // and out. Each digit is colored from FW_DIGIT_COLORS so consecutive
 // values are easy to tell apart at a glance. Used by the boot sequence
 // to flash both FW_VERSION and NODE_ID; see v16 history note.
+// Boot status-LED timing: one breath (in + out) is
+// 2 * (STATUS_BREATH_STEPS + 1) * STATUS_BREATH_DELAY_MS, ~0.8s.
+#define STATUS_BREATH_STEPS    50
+#define STATUS_BREATH_DELAY_MS 8
+// How long the battery bars stay lit before the NODE_ID flash.
+#define STATUS_BATTERY_HOLD_MS 600
+
 void breatheStatusDigits(uint16_t value) {
   uint16_t v = value % 1000;
   uint8_t digits[STATUS_LED_COUNT];
@@ -2290,8 +2295,8 @@ void breatheStatusDigits(uint16_t value) {
   digits[1] = (uint8_t)((v /  10) % 10);   // LED 1: tens
   digits[2] = (uint8_t)( v        % 10);   // LED 2: ones
 
-  const int breathSteps = 50;
-  const int breathDelay = 15;
+  const int breathSteps = STATUS_BREATH_STEPS;
+  const int breathDelay = STATUS_BREATH_DELAY_MS;
   for (int j = 0; j <= breathSteps; j++) {
     uint16_t bb = (j * 255) / breathSteps;
     for (int i = 0; i < STATUS_LED_COUNT; i++) {
@@ -2349,7 +2354,7 @@ void statusLEDStartupSequence() {
     delay(batDelay);
   }
 
-  delay(1500);
+  delay(STATUS_BATTERY_HOLD_MS);
 
   // 3rd flash: the lowest 3 decimal digits of NODE_ID in the same digit-color
   // palette. Unprovisioned units (NODE_ID==0) display all-red(0). The full
