@@ -22,14 +22,18 @@
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
 //
-// v37: 2026-12-04 - Beat sync flashes (receiver and dongle roles), same as
-//   os4_receiver v33 / os4_dongle v33:
+// v39: 2026-12-04 - Beat sync flashes (receiver and dongle roles), same as
+//   os4_receiver v34 / os4_dongle v34. Early v37 bench builds used type 21 and
+//   cap bit 0x08 and don't interoperate with this; v38 is the SX1280 branch's
+//   build of the same feature, so main skips to v39.
 //   * Receiver: BEAT_FLASH frame (type 23) flashes the first 8 cue LEDs white
 //     on the scheduled beats once the loaded show is playing; config
 //     response reserved[3] bit 5.
 //   * Dongle: `beatflash IDENT <showId> <firstMs> <intervalMs> <count>
 //     <rep>` forwards it; status `caps` bit 4. Type / bit numbers match the SX1280
 //     branch, where 21 / 22 and caps 0x08 are its OTA.
+//   * Dongle: OTA lockup fixes from os4_dongle v34 (task WDT now resets,
+//     USB-mode TX stall restart during OTA, boot prints reset_reason).
 // v36: 2026-11-13 - Communication speed / reliability pass (receiver and
 //   dongle roles):
 //   * Receiver: START_LOAD / RESET / RESET_DVC return to a fully idle state
@@ -124,7 +128,7 @@
 //   (code 1001) in the same loop that accepted it.
 // v31: 2026-11-XX - Receiver parity with os4_receiver v30 (16-bit IDs, NVS
 //   board version, v10 battery calibration) plus dongle / hub dongle modes.
-#define FW_VERSION 37
+#define FW_VERSION 39
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
 // reserved[1] and as `bt` in host JSON. The host keys its firmware catalog

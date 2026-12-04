@@ -31,4 +31,6 @@ test('beat plan comes from the first track (matches the daemon)', () => {
   // Negative offsets skip to the first beat at or after show time 0.
   assert.deepEqual(beatSyncPlan([{ bpm: 100, firstBeatOffsetSec: -0.7 }]),
     { bpm: 100, intervalMs: 600, firstBeatMs: 500 });
+  // A beat a few ms before 0 is the first beat, flashed at 0.
+  assert.equal(beatSyncPlan([{ bpm: 86.56, firstBeatOffsetSec: -0.01 }]).firstBeatMs, 0);
 });

@@ -94,7 +94,10 @@ export function beatSyncPlan(audioTracks) {
   if (!Number.isFinite(bpm) || bpm <= 0) return null;
   const period = 60 / bpm;
   let first = Number(t.firstBeatOffsetSec) || 0;
-  if (first < 0) first += Math.ceil(-first / period) * period;
+  // A beat a few ms before 0 (detector / manual rounding) is the song's first
+  // beat: flash it at 0 instead of skipping to the next one (daemon matches).
+  if (first < 0 && first >= -0.05) first = 0;
+  else if (first < 0) first += Math.ceil(-first / period) * period;
   return {
     bpm,
     intervalMs: Math.round(period * 1000),

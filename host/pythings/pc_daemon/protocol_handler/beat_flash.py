@@ -22,6 +22,8 @@ MAX_BEAT_SYNC_FLASHES = 64
 _MAX_FIRST_BEAT_MS = 0xFFFFFFFF
 _MAX_INTERVAL_MS = 0xFFFF
 _MIN_INTERVAL_MS = 50
+# Negative first-beat offsets this close to 0 count as a beat at 0.
+BEAT_AT_ZERO_TOLERANCE_S = 0.05
 
 
 def _as_obj(raw):
@@ -84,7 +86,11 @@ def beat_flash_plan(show_config_raw, audio_file_raw):
         return None
 
     first_s = _num(track.get('firstBeatOffsetSec')) or 0.0
-    if first_s < 0:
+    if -BEAT_AT_ZERO_TOLERANCE_S <= first_s < 0:
+        # A beat a few ms before 0 (detector / manual rounding) is the song's
+        # first beat; flash it at 0 rather than skipping to the next one.
+        first_s = 0.0
+    elif first_s < 0:
         # Same as the timeline's beat grid: skip beats before show time 0.
         first_s += math.ceil(-first_s / period_s) * period_s
     first_ms = int(round(first_s * 1000))

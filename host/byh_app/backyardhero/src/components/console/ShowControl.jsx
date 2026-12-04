@@ -440,7 +440,7 @@ function SyncOffsetCluster({
               ? `Receivers flash their first 8 cue lights white on the first ${beatFlash.count} beats ` +
                 `(every ${beatFlash.interval_ms}ms from ${(beatFlash.first_ms / 1000).toFixed(2)}s). ` +
                 "Nudge the sync until the music lands on the flashes."
-              : "The dongle firmware is too old to send beat sync flashes; update it to use them."
+              : "The dongle's firmware doesn't advertise beat sync flashes (caps bit 0x10). Flash the current dongle build to use them."
           }
         >
           {beatFlash.supported ? `${beatFlash.count} beat flashes` : "Beat flashes: update dongle"}

@@ -237,7 +237,11 @@
 //   show clock (pauses hold the schedule). Cleared by START_LOAD / RESET /
 //   STOP. Advertised as config response reserved[3] bit 5. Dongles and
 //   receivers without it ignore the command / frame.
-#define FW_VERSION 33
+// v34: 2026-12-04 - Distinct from early v33 bench builds, which took
+//   BEAT_FLASH as type 21 and advertised it as reserved[3] bit 3 (0x08). v34
+//   takes type 23 and reports bit 5 (0x20), matching dongle v34 and the
+//   SX1280 omni (21 / 22 and 0x08 / 0x10 are its OTA). No other change.
+#define FW_VERSION 34
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
 // reserved[1] and as `bt` in host JSON. The host keys its firmware catalog

@@ -45,6 +45,13 @@ def test_plan_clamps_count_and_skips_negative_offset(modules):
     assert plan['first_ms'] == 500
 
 
+def test_plan_treats_tiny_negative_offset_as_first_beat(modules):
+    # Seen in the field: 86.56 BPM, firstBeatOffsetSec -0.01. The song's first
+    # beat must flash at 0, not be skipped for the one 693ms later.
+    plan = _plan_fn(modules)(_cfg(beatSyncFlashes=14), _audio(bpm=86.56, firstBeatOffsetSec=-0.01))
+    assert plan['first_ms'] == 0 and plan['interval_ms'] == 693
+
+
 def test_plan_reads_legacy_single_track_blob(modules):
     plan = _plan_fn(modules)(_cfg(beatSyncFlashes=4), json.dumps({'url': '/a.mp3', 'bpm': 128}))
     assert plan['interval_ms'] == 469 and plan['first_ms'] == 0
