@@ -214,7 +214,25 @@ static int16_t setupModem() {
   return RADIOLIB_ERR_NONE;
 }
 
+// In FLRC / GFSK variable-length mode the SX1280 treats the PayloadLength
+// of the last SetPacketParams as the longest frame it will receive, and
+// RadioLib's transmit sets it to the exact TX length without restoring it
+// for receive. So after a 14-byte request the dongle discarded every
+// 37-byte status reply, and after a reply the receiver dropped requests
+// longer than that reply (v43 fix). setSyncWord() is the public RadioLib
+// call that re-sends the packet parameters with the 255-byte default; it
+// must run in standby. LoRa (explicit header) reads the length from the
+// header and needs nothing.
+static void armRxLength() {
+  if (cfg.profile == PROFILE_LORA_SF7) return;
+  uint8_t sw[4];
+  syncWordFor(cfg.systemId, sw);
+  radio->setSyncWord(sw, 4);
+}
+
 static void startRx() {
+  radio->standby();
+  armRxLength();
   radio->startReceive();
 }
 
@@ -444,6 +462,7 @@ bool transact(uint16_t node, const void* req, uint8_t len,
     if (stamp) stamp(f + SX_HDR_LEN, len);
     r.tries++;
     if (radio->transmit(f, SX_HDR_LEN + len) != RADIOLIB_ERR_NONE) continue;
+    armRxLength();   // transmit() left standby; restore the max RX length
     radio->startReceive();
     uint32_t w0 = micros();
     while ((uint32_t)(micros() - w0) < replyTimeoutUs) {

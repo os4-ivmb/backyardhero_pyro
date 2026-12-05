@@ -25,6 +25,13 @@
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
 //
+// v43: 2026-12-05 - SX1280 replies still never reached the dongle: in FLRC
+//   variable-length mode the chip rejects frames longer than the last
+//   SetPacketParams length, which RadioLib leaves at the last TX length.
+//   The dongle (after a short request) discarded every status reply, and a
+//   receiver (after a reply) dropped longer requests such as show loads.
+//   omni_sx now restores the 255-byte RX limit before every receive.
+//   Both roles; no protocol change.
 // v42: 2026-12-04 - SX1280 replies never reached the dongle (TX FAIL on
 //   every exchange while the receiver's message LED still flashed). The
 //   reply window came from RadioLib's getTimeOnAir(), which returns an
