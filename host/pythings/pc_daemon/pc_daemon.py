@@ -459,6 +459,11 @@ class FireworkDaemon:
         self.dongle_board_type = None
         self.dongle_board_type_reported = False
         self.dongle_board_version = None
+        # v37: the dongle's radio (`rd`: 0 nRF24, 1 SX1280; None until a
+        # heartbeat reports it, which older firmware never does -> nRF24)
+        # and its OTA chunk size (`otamax`, SX1280 dongles only).
+        self.dongle_radio = None
+        self.dongle_ota_max = None
         # When set, /data/last_scan.json holds the full per-channel result
         # from the most recent scan_result we've received from the dongle.
         self.rf_scan_pending_since_ms = None
@@ -2221,6 +2226,8 @@ class FireworkDaemon:
             "dongle_board_type": self.dongle_board_type,
             "dongle_board_type_reported": self.dongle_board_type_reported,
             "dongle_board_version": self.dongle_board_version,
+            "dongle_radio": self.dongle_radio,
+            "dongle_ota_max": self.dongle_ota_max,
             "settings": {
                 "led_brightness": self.led_brightness,
                 "rf433_repeat_ct": self.rf433_repetition,

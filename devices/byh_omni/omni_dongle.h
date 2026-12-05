@@ -3,8 +3,16 @@
 #include <Arduino.h>
 #include <Adafruit_NeoPixel.h>
 
+#include "omni_pins.h"
+
 struct OmniDongleConfig {
   uint8_t  boardVersion;
+  // v37: radio fitted to this board (omniSelectHardware()) and the stored
+  // SX1280 link settings (NVS sx_prof / sx_pwr / sx_pcap, SETSX).
+  OmniRadioKind radio;
+  uint8_t  sxProfile;
+  int8_t   sxPowerDbm;
+  int8_t   sxPowerCapDbm;
   uint16_t fwVersion;
   const char* ident;
   // true: WiFi AP + WebSocket host link. false: USB serial host link.

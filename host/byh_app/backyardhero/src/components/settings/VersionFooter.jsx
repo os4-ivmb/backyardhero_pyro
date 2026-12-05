@@ -11,7 +11,7 @@ import {
 import useAppStore from "@/store/useAppStore";
 import { Badge, Button } from "@/design";
 import { HARDWARE } from "@/util/clientEnv";
-import { fwOutOfDate, latestForBoard } from "@/util/firmwareVersion";
+import { fwOutOfDate, latestForBoard, normalizeRadio, RADIO_LABEL } from "@/util/firmwareVersion";
 import {
   DONGLE_KIND_LABEL,
   DONGLE_LINK_WIRELESS,
@@ -38,7 +38,7 @@ const IDLE_POLL_MS = 15000;
 const ACTIVE_PHASES = new Set(["checking", "downloading"]);
 
 export default function VersionFooter() {
-  const stateData = useStateFields(["fw_state.dongle_board_type", "fw_state.dongle_fw_version"]);
+  const stateData = useStateFields(["fw_state.dongle_board_type", "fw_state.dongle_fw_version", "fw_state.dongle_radio"]);
   const { latestFirmware, fetchLatestFirmware, systemConfig } = useAppStore();
 
   const [host, setHost] = useState(null); // /api/system/host_update payload
@@ -140,6 +140,7 @@ export default function VersionFooter() {
   const dongleOutOfDate = fwOutOfDate(dongleFw, latestDongleVersion);
   const dongleLink = stateData?.fw_state?.settings?.rf?.link ?? null;
   const dongleType = dongleKind(stateData?.fw_state?.dongle_board_type, dongleLink);
+  const dongleRadio = normalizeRadio(stateData?.fw_state?.dongle_radio);
 
   return (
     <div className="mt-8 pt-4 border-t border-border-subtle">
@@ -174,6 +175,7 @@ export default function VersionFooter() {
           stale={!!latestDongle?.stale}
           kind={dongleType}
           link={dongleLink}
+          radio={dongleRadio}
         />
       </div>
     </div>
@@ -272,7 +274,7 @@ function HostRow({
   );
 }
 
-function DongleRow({ running, latestVersion, outOfDate, stale, kind, link }) {
+function DongleRow({ running, latestVersion, outOfDate, stale, kind, link, radio }) {
   let badge = null;
   if (outOfDate && latestVersion) {
     badge = (
@@ -297,7 +299,9 @@ function DongleRow({ running, latestVersion, outOfDate, stale, kind, link }) {
   const value = running != null ? `v${running}` : "unknown";
 
   const wireless = link === DONGLE_LINK_WIRELESS;
-  const linkLabel = wireless ? "Wireless" : "USB";
+  // v37: only receivers with the same radio can join this base.
+  const linkLabel = (wireless ? "Wireless" : "USB") +
+    (radio != null && RADIO_LABEL[radio] ? ` · ${RADIO_LABEL[radio]}` : "");
 
   return (
     <VersionLine

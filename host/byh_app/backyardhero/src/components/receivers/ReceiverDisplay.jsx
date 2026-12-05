@@ -33,7 +33,7 @@ import {
   BILUSOCN_RANGE_LEN,
 } from "@/util/showReceivers";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
-import { fwOutOfDate, latestForBoard } from "@/util/firmwareVersion";
+import { fwOutOfDate, latestForBoard, RADIO_LABEL } from "@/util/firmwareVersion";
 
 // FW_VERSION: Frontend version tracking for ReceiverDisplay component
 // v1.0.0: Initial version - Basic receiver display with battery, connectivity, and cue status
@@ -518,6 +518,9 @@ function SingleReceiver({
             <span>
               Board <span className="text-gray-200">v{receiver.board_version}</span>
               {receiver.board_type === 1 && <span className="text-gray-200"> (omni)</span>}
+              {receiver.radio != null && RADIO_LABEL[receiver.radio] && (
+                <span className="text-gray-200"> · {RADIO_LABEL[receiver.radio]}</span>
+              )}
             </span>
           )}
           {receiver.config_data?.fire_duration_ms != null && (

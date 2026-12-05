@@ -201,6 +201,11 @@ function initializeDatabase(db) {
   //   board_type       INT    -- product family from config resp reserved[1]:
   //                              0 = dedicated os4_receiver, 1 = omni. Picks
   //                              the OTA image. NULL until the first rxcfg.
+  //   radio            INT    -- v37: 0 = nRF24, 1 = SX1280 (omni v11). A
+  //                              receiver only talks to a base with the same
+  //                              radio, and an SX1280 board needs a
+  //                              byh_omni v37+ image. NULL until the first
+  //                              rxcfg.
   //   cues_available   INT    -- physically-usable cues per the receiver's
   //                              own NUM_BOARDS detection. 0 when no boards
   //                              are plugged in. Authoritative; replaces the
@@ -223,6 +228,7 @@ function initializeDatabase(db) {
       fw_version INTEGER,
       board_version INTEGER,
       board_type INTEGER,
+      radio INTEGER,
       cues_available INTEGER,
       config_data TEXT NOT NULL DEFAULT '{}', -- JSON: { fire_duration_ms?: number, ... }
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
@@ -353,6 +359,7 @@ function initializeDatabase(db) {
       `ALTER TABLE Receivers ADD COLUMN fw_version INTEGER`,
       `ALTER TABLE Receivers ADD COLUMN board_version INTEGER`,
       `ALTER TABLE Receivers ADD COLUMN board_type INTEGER`,
+      `ALTER TABLE Receivers ADD COLUMN radio INTEGER`,
       `ALTER TABLE Receivers ADD COLUMN cues_available INTEGER`,
       `ALTER TABLE Receivers ADD COLUMN config_data TEXT NOT NULL DEFAULT '{}'`,
     ]) {

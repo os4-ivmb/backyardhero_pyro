@@ -105,6 +105,7 @@ function receiverRowOut(row) {
     fw_version: null,
     board_version: null,
     board_type: null,
+    radio: null,
     cues_available: null,
     config_data: {},
     updated_at: row.updated_at,

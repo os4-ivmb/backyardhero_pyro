@@ -9,7 +9,7 @@ import { ensureHardware } from '@/util/apiGuards';
 // native bridge and the WSL2 container share no filesystem.
 import { COMMAND_DIR, STAGING_DIR, STATE_FILE_PATH } from '@/util/paths';
 import { writeCommandFile } from '@/util/commandFile';
-import { imageMismatchError } from '@/util/firmwareVersion';
+import { imageMismatchError, radioMismatchError } from '@/util/firmwareVersion';
 
 // Dongle board type from the daemon state file (heartbeat `bt`), plus
 // whether the heartbeat actually carried it (vs. the daemon defaulting to 0).
@@ -19,9 +19,10 @@ function dongleBoardType() {
     return {
       boardType: st?.dongle_board_type ?? null,
       reported: st?.dongle_board_type_reported === true,
+      radio: st?.dongle_radio ?? null,
     };
   } catch {
-    return { boardType: null, reported: false };
+    return { boardType: null, reported: false, radio: null };
   }
 }
 
@@ -132,9 +133,11 @@ function handleStart(req, res) {
       });
     }
 
-    const { boardType, reported } = dongleBoardType();
+    const { boardType, reported, radio } = dongleBoardType();
     const mismatch = imageMismatchError(name, boardType, 'dongle', { typeCertain: reported });
     if (mismatch) return res.status(409).json({ error: mismatch });
+    const radioErr = radioMismatchError(image, radio, 'base');
+    if (radioErr) return res.status(409).json({ error: radioErr });
 
     // Stage to /tmp/ota_staging/<ts>_dongle/app.bin. The daemon (same
     // container, same filesystem) reads this back and forwards the bytes

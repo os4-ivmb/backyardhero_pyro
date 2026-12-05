@@ -22,6 +22,8 @@ The board can be charged with any USB-PD compatible charger. The charging status
 
 The Omni can be flashed using either method:
 
+Building needs the libraries RF24, Adafruit NeoPixel, ArduinoJson and RadioLib 7.8.1 (`arduino-cli lib install "RadioLib@7.8.1"`). The sketch's `build_opt.h` trims RadioLib to the SX1280 driver in both the IDE and `build_omni.sh`.
+
 **Method 1: Arduino IDE**
 1. Select `LOLIN S2 MINI` as the board type
 2. Select the appropriate serial port (the device will appear as a serial device)
@@ -39,6 +41,15 @@ If the board does not show up as a serial device, force boot flash mode by:
 3. While holding BOOT, press the RESET button
 4. Release both buttons - the board should now appear in bootloader mode
 
+
+### Board v11 (SX1280 radio)
+Board v11 replaces the nRF24L01+ with an SX1280 behind the RFX2401C PA/LNA. The same `byh_omni` image (v37 or newer) runs both; older images have no SX1280 driver, and the flash tools refuse them for a v11 board.
+
+- **Provisioning:** set the board version to 11 (`flash_omni.py --set-board --board-version 11`, or `SETBOARD 11` over serial). A v11 board left at the default 10 is still detected at boot by an SX1280 probe, and the boot log says `Radio: SX1280 (probe found SX1280)`. `WIPEID` keeps the board version.
+- **One radio per system:** SX1280 receivers only talk to an SX1280 base, and nRF24 receivers to an nRF24 base. The status JSON, `rxcfg` and the host UI show the radio (`rd`: 0 nRF24, 1 SX1280).
+- **Channel:** the stored `rf_ch` / host `rf_channel` uses the same numbering (2400 + ch MHz). The SX1280 uses the stored channel as given (0..100 = 2400..2500 MHz) and defaults to 85 (2485 MHz) like the nRF24 fleet. Channel 85 is above the 2483.5 MHz ISM band edge, so use it only in a closed setting.
+- **Link settings:** `SETSX <profile> <power_dbm> [cap_dbm]` over serial. Profile 0 = FLRC 1.3M, 1 = FLRC 650k (default), 2 = FLRC 325k, 3 = LoRa SF7/BW800; it must match the base's (host JSON `rf_profile`). Power at the SX1280 pin defaults to -10 dBm (about +15 dBm after the PA) and is capped at -3 dBm, or lower with `cap_dbm` (EU: -7). `GETRF` prints the values in use.
+- **Bench override:** `SETRADIO 0|1|2` (auto / nRF24 / SX1280) skips detection.
 
 ### Status Lights
 There are 3 status lights located by the output port.

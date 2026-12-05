@@ -9,6 +9,7 @@ import {
   normalizeBoardType,
   normalizeVersion,
   PRODUCT_BIN_PREFIX,
+  radioMismatchError,
 } from '@/util/firmwareVersion';
 
 // Mirrors the caps in dongle_flash.js / ota_flash.js: the app .bin is ~340KB;
@@ -55,6 +56,7 @@ async function resolveTarget(req, device, ident) {
       // Heartbeat had no `bt`; type 0 was assumed. A pre-v35 omni dongle
       // looks exactly like this too.
       inferred: state?.dongle_board_type_reported === false,
+      radio: state?.dongle_radio ?? null,
     };
   }
 
@@ -68,7 +70,12 @@ async function resolveTarget(req, device, ident) {
       error: `Board type for ${ident} is unknown. Refresh its config (rxcfg) first.`,
     };
   }
-  return { boardType, running: normalizeVersion(row.fw_version), inferred: false };
+  return {
+    boardType,
+    running: normalizeVersion(row.fw_version),
+    inferred: false,
+    radio: row.radio ?? null,
+  };
 }
 
 async function downloadBin(link) {
@@ -172,6 +179,8 @@ export default async function handler(req, res) {
         error: "Downloaded file isn't an ESP32 app image (first byte must be 0xE9).",
       });
     }
+    const radioErr = radioMismatchError(image, target.radio, device === 'dongle' ? 'base' : 'receiver');
+    if (radioErr) return res.status(409).json({ error: radioErr, product });
 
     if (!fs.existsSync(STAGING_DIR)) fs.mkdirSync(STAGING_DIR, { recursive: true });
     if (!fs.existsSync(COMMAND_DIR)) fs.mkdirSync(COMMAND_DIR, { recursive: true });

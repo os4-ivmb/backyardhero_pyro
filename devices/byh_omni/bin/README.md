@@ -29,7 +29,7 @@ Symlinks:
 - `latest.partitions.bin` -> newest `byh_omni_v<N>.partitions.bin`
 - `latest.boot_app0.bin` -> newest `byh_omni_v<N>.boot_app0.bin`
 
-`FW_VERSION` is read from `#define FW_VERSION` in `byh_omni.ino` at
+`FW_VERSION` is read from `#define FW_VERSION` in `omni_version.h` at
 build time. Re-building at the same `FW_VERSION` overwrites all four
 files; bump `FW_VERSION` in the sketch to keep multiple versions
 side-by-side.
