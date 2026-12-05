@@ -25,6 +25,13 @@
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
 //
+// v42: 2026-12-04 - SX1280 replies never reached the dongle (TX FAIL on
+//   every exchange while the receiver's message LED still flashed). The
+//   reply window came from RadioLib's getTimeOnAir(), which returns an
+//   error code for FLRC; read as an unsigned time it wrapped the window to
+//   ~1.2 ms, shorter than any reply. omni_sx now computes FLRC time on air
+//   itself and allows 2 ms of receiver turnaround (~2.9 ms window on the
+//   default FLRC 650k profile). Dongle-side fix; no protocol change.
 // v41: 2026-12-04 - Merge of main's nRF24 omni v39 / v40 into the SX1280
 //   line, so one image again carries everything for both radios:
 //   * Dongle: OTA lockup fixes from os4_dongle v34 (task WDT now resets,

@@ -22,6 +22,14 @@ namespace omni_sx {
 // SPI clock. SX1280 allows 18 MHz; 8 MHz leaves margin for the board.
 #define SX_SPI_HZ 8000000
 
+// FLRC preamble length in bits, as passed to beginFLRC (also used by
+// flrcAirUs below).
+#define SX_FLRC_PREAMBLE_BITS 16
+// Dongle: time allowed, on top of the reply's time on air, for the
+// receiver to finish receiving the request, wake its task, read the frame
+// and start transmitting. Only spent in full when no reply comes.
+#define SX_REPLY_TURNAROUND_US 2000
+
 // Receiver: how long a request seq is remembered for duplicate detection.
 #define DUP_WINDOW_MS 2000
 // Receiver: restart RX if nothing has arrived for this long (cheap
@@ -150,6 +158,31 @@ static void syncWordFor(uint8_t sid, uint8_t out[4]) {
   out[3] = 0x5F;
 }
 
+// Time on air of a frame of `len` bytes, us, for the current profile.
+// RadioLib 7.8.1's getTimeOnAir() covers only LoRa and GFSK: for FLRC it
+// returns RADIOLIB_ERR_WRONG_MODEM (-20), which as an unsigned time wrapped
+// the reply window to ~1.2 ms, shorter than any reply (v42 fix). FLRC is
+// computed here, conservatively: preamble + 32-bit sync word uncoded, then
+// 16-bit header + payload + 16-bit CRC + 6 tail bits at the coding rate.
+static uint32_t airTimeUs(uint8_t len) {
+  uint32_t kbps, num, den;
+  switch (cfg.profile) {
+    case PROFILE_LORA_SF7: {
+      RadioLibTime_t t = radio->getTimeOnAir(len);
+      // Guard against an error code read as a time.
+      return (t > 0 && t < 100000UL) ? (uint32_t)t : 10000UL;
+    }
+    case PROFILE_FLRC_1300: kbps = 1300; num = 3; den = 4; break;
+    case PROFILE_FLRC_325:  kbps = 325;  num = 1; den = 2; break;
+    case PROFILE_FLRC_650:
+    default:                kbps = 650;  num = 3; den = 4; break;
+  }
+  uint32_t coded = 16 + 8UL * len + 16 + 6;
+  coded = (coded * den + num - 1) / num;
+  uint32_t bits = SX_FLRC_PREAMBLE_BITS + 32 + coded;
+  return (bits * 1000UL + kbps - 1) / kbps;
+}
+
 // Full modem setup for cfg (chip reset included). Caller holds the lock.
 static int16_t setupModem() {
   chApplied = effectiveChannel(cfg.channel);
@@ -157,11 +190,11 @@ static int16_t setupModem() {
   float freq = 2400.0f + (float)chApplied;
   int16_t st;
   switch (cfg.profile) {
-    case PROFILE_FLRC_1300: st = radio->beginFLRC(freq, 1300, 3, pwrApplied, 16, RADIOLIB_SHAPING_0_5); break;
-    case PROFILE_FLRC_325:  st = radio->beginFLRC(freq, 325, 2, pwrApplied, 16, RADIOLIB_SHAPING_0_5); break;
+    case PROFILE_FLRC_1300: st = radio->beginFLRC(freq, 1300, 3, pwrApplied, SX_FLRC_PREAMBLE_BITS, RADIOLIB_SHAPING_0_5); break;
+    case PROFILE_FLRC_325:  st = radio->beginFLRC(freq, 325, 2, pwrApplied, SX_FLRC_PREAMBLE_BITS, RADIOLIB_SHAPING_0_5); break;
     case PROFILE_LORA_SF7:  st = radio->begin(freq, 812.5f, 7, 7, RADIOLIB_SX128X_SYNC_WORD_PRIVATE, pwrApplied, 12); break;
     case PROFILE_FLRC_650:
-    default:                st = radio->beginFLRC(freq, 650, 3, pwrApplied, 16, RADIOLIB_SHAPING_0_5); break;
+    default:                st = radio->beginFLRC(freq, 650, 3, pwrApplied, SX_FLRC_PREAMBLE_BITS, RADIOLIB_SHAPING_0_5); break;
   }
   if (st != RADIOLIB_ERR_NONE) return st;
   st = forceLdo();
@@ -177,7 +210,7 @@ static int16_t setupModem() {
   if (st != RADIOLIB_ERR_NONE) return st;
   // Reply window: the receiver needs to finish receiving our frame, wake
   // its task, read it and transmit a full-size reply.
-  replyTimeoutUs = (uint32_t)radio->getTimeOnAir(SX_HDR_LEN + 40) + 1200;
+  replyTimeoutUs = airTimeUs(SX_HDR_LEN + 40) + SX_REPLY_TURNAROUND_US;
   return RADIOLIB_ERR_NONE;
 }
 
