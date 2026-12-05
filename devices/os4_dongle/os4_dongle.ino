@@ -252,7 +252,20 @@
 //     broadcast address without auto-ACK (5x at 3ms, again after 100ms);
 //     caps bit 2. Needs a bench test with every nRF24 module type in the
 //     fleet before the host turns it on.
-#define FW_VERSION 32
+// v33: 2026-12-04 - Beat sync flashes. `beatflash IDENT <showId> <firstMs>
+//   <intervalMs> <count> <rep>` queues a BEAT_FLASH frame (type 23) for that
+//   receiver; a later `stop` scrubs it like SHOW_START. Advertised as `caps`
+//   bit 4 so the host only sends it to dongles that understand it (older
+//   firmware answers `C?UK`). Receivers without it drop the frame.
+// v34: 2026-12-04 - Distinct from early v33 bench builds, which advertised
+//   beat flash as `caps` bit 3 (0x08, now SX1280 OTA on byh_omni); v34 always
+//   reports it as bit 4 (0x10). Plus OTA dongle-lockup fixes:
+//   * Task WDT trigger_panic false -> true. Since v15 the WDT only logged and
+//     never reset, so a wedged dongle stayed mute until replugged.
+//   * USB TX stall restart: mid-OTA, if the USB-CDC TX FIFO stays full for
+//     OTA_USB_TX_STALL_RESTART_MS while DTR is up, esp_restart().
+//   * Boot prints `INFO: reset_reason=N`.
+#define FW_VERSION 34
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
 // reserved[1] and as `bt` in host JSON. The host keys its firmware catalog
@@ -298,7 +311,9 @@ enum MessageType {
   RECEIVER_OTA_STATUS      = 17,
   RECEIVER_CONFIG_QUERY    = 18,  // dongle -> receiver (paired with FW v22+)
   RECEIVER_CONFIG_RESPONSE = 19,  // receiver -> dongle (in ACK payload)
-  BCAST_CONTROL            = 20   // T27: dongle -> every receiver, no ACK
+  BCAST_CONTROL            = 20,  // T27: dongle -> every receiver, no ACK
+  // 21 / 22 are taken by SX1280 OTA (OTA_DATA2 / OTA_QUERY) on byh_omni.
+  BEAT_FLASH               = 23   // beat sync flash schedule (see the receiver)
 };
 
 // Bit flags for ReceiverConfigSetMessage.flags. flags == 0 is a pure
@@ -376,6 +391,19 @@ struct ShowStartMessage {
   uint8_t numTargetsToFire;
   uint16_t showId;
 } __attribute__((packed));
+
+// Beat sync flashes: the receiver flashes its first 8 cue LEDs white `count`
+// times, `firstBeatMs` after show start and then every `intervalMs`.
+// Receivers that predate it drop the unknown type.
+struct BeatFlashMessage {
+  uint8_t  type;         // BEAT_FLASH
+  uint16_t showId;
+  uint32_t firstBeatMs;
+  uint16_t intervalMs;
+  uint8_t  count;
+} __attribute__((packed));
+
+static_assert(sizeof(BeatFlashMessage) == 10, "beat flash wire layout changed");
 
 // Status piggybacks in the auto-ACK from receiver -> master.
 // Must stay <= 32 bytes (nRF24 max payload). Currently 31 bytes packed.
@@ -645,6 +673,12 @@ struct QueuedCommand {
   uint8_t  cfg_flags;
   uint16_t cfg_fire_duration_ms;
 
+  // For BEAT_FLASH.
+  uint16_t beat_showId;
+  uint32_t beat_firstMs;
+  uint16_t beat_intervalMs;
+  uint8_t  beat_count;
+
   // QF_* bits: where the command came from. Background polls are counted
   // toward a receiver's poll backoff (T08); follow-up polls are not (T09).
   uint8_t  qflags;
@@ -705,6 +739,10 @@ uint16_t otaLastFrameChunk    = 0xFFFF;
 // drops are harmless because the host has retry/timeout fallback for
 // every dropped event type (OA acks, ON nacks, OP pongs).
 uint32_t otaSerialDropped     = 0;
+// millis() when the OTA emitter first found the USB-CDC TX FIFO full while
+// the host still held the port open; 0 while output is draining. Checked by
+// serviceUsbTxStallWatchdog() against OTA_USB_TX_STALL_RESTART_MS.
+uint32_t otaUsbTxStallSinceMs = 0;
 uint64_t otaLastChunkSentMs   = 0;
 uint64_t otaRejoinDeadlineMs  = 0;
 // Per-chunk RF retry budget on the dongle side, on top of the radio's own
@@ -748,6 +786,14 @@ uint64_t otaRejoinDeadlineMs  = 0;
 // 16x headroom for that and keeps the dongle silence window short
 // enough that the host's retry budget can actually save the transfer.
 #define OTA_DONGLE_WDT_TIMEOUT_S 10
+// USB-CDC TX stall restart. If the TX FIFO stays full this long while the
+// host still has the port open (DTR up), the USB IN pipe is dead: every OTA
+// line is dropped, the loop keeps feeding the task WDT, and nothing short of
+// a restart brings the dongle back. That is the 2026-12-03 failure flashing
+// RX216 (Omni receiver): the dongle went mute mid-stream, never reset,
+// never re-enumerated, and needed a replug. A live host drains the 256B
+// FIFO in well under a millisecond, so 8s can't fire on normal backpressure.
+#define OTA_USB_TX_STALL_RESTART_MS 8000
 
 // `flash_recover` level: how aggressively to try to revive the link
 // before bouncing the failure back to the host. Each escalation costs
@@ -915,6 +961,7 @@ static inline void radioEnterRx() { radio.startListening(); radioListening = tru
 #define DONGLE_CAPS_CMD_ACKS   0x01
 #define DONGLE_CAPS_TIMED_PAUSE 0x02   // forwards `play/pause IDENT <at>` (T25)
 #define DONGLE_CAPS_BCAST       0x04   // `bcast <op> <showId> <at>` (T27)
+#define DONGLE_CAPS_BEAT_FLASH  0x10   // `beatflash IDENT <showId> <firstMs> <intervalMs> <count> <rep>`
 uint16_t pendingSeq = 0;
 uint8_t  cmdResult = CMD_HANDLED;
 
@@ -1959,6 +2006,12 @@ bool sendShowStart(uint16_t nodeID, uint64_t startTime, uint8_t numTargets, uint
   return sendCommandFrame(nodeID, &msg, sizeof(msg), now);
 }
 
+bool sendBeatFlash(uint16_t nodeID, uint16_t showId, uint32_t firstMs, uint16_t intervalMs,
+                   uint8_t count, uint64_t now) {
+  BeatFlashMessage msg = { (uint8_t)BEAT_FLASH, showId, firstMs, intervalMs, count };
+  return sendCommandFrame(nodeID, &msg, sizeof(msg), now);
+}
+
 bool sendGeneric(uint16_t nodeID, uint8_t commandType, uint64_t now) {
   GenericMessage msg = { commandType };
   return sendCommandFrame(nodeID, &msg, sizeof(msg), now);
@@ -2199,12 +2252,30 @@ static inline size_t otaEmitLineNonBlocking(const char* buf, size_t len) {
   int avail = Serial.availableForWrite();
   if (avail <= 0 || (size_t)avail < len) {
     otaSerialDropped++;
+    // Only a FIFO that stays full while the host still has the port open
+    // counts as a stall. A closed port (DTR down) isn't one.
+    if (!Serial)                        otaUsbTxStallSinceMs = 0;
+    else if (otaUsbTxStallSinceMs == 0) otaUsbTxStallSinceMs = millis() | 1;
     yield();
     return 0;
   }
+  otaUsbTxStallSinceMs = 0;
   size_t n = Serial.write((const uint8_t*)buf, len);
   yield();
   return n;
+}
+
+// Restart when the USB IN pipe has been dead for OTA_USB_TX_STALL_RESTART_MS
+// mid-OTA. Without this, the non-blocking OTA emitter keeps the loop alive
+// (and the task WDT fed) while the host hears nothing, forever. After the
+// restart the host sees the port drop, its OTA driver ends the job as
+// dongle_gone, and the receiver's resume support picks up on the retry.
+void serviceUsbTxStallWatchdog() {
+  if (!otaActive) { otaUsbTxStallSinceMs = 0; return; }
+  if (otaUsbTxStallSinceMs != 0 &&
+      (uint32_t)(millis() - otaUsbTxStallSinceMs) >= OTA_USB_TX_STALL_RESTART_MS) {
+    esp_restart();
+  }
 }
 
 void emitOtaAckCompact(uint16_t idx, uint8_t state, uint32_t bytes, uint8_t attempts) {
@@ -3283,6 +3354,21 @@ void processSerialCommandBody(String inStr) {
     qc.showstart_targetStartTime = ts_param;
     qc.showstart_numTargetsToFire = int_tokens[0];
     qc.showstart_showId = int_tokens[1];
+  } else if (cmdStr == "beatflash") {
+    // beatflash IDENT <showId> <firstMs> <intervalMs> <count> <repeat>
+    unsigned showId = 0, intervalMs = 0, count = 0, rep = 0;
+    unsigned long firstMs = 0;
+    if (sscanf(paramsStr.c_str(), "%u %lu %u %u %u", &showId, &firstMs, &intervalMs, &count, &rep) < 4 ||
+        showId > 0xFFFF || intervalMs > 0xFFFF || count > 0xFF) {
+      cmdResult = CMD_REJECTED; Serial.println(F("CV beatflash"));
+      return;
+    }
+    qc.messageType = BEAT_FLASH;
+    qc.beat_showId = (uint16_t)showId;
+    qc.beat_firstMs = (uint32_t)firstMs;
+    qc.beat_intervalMs = (uint16_t)intervalMs;
+    qc.beat_count = (uint8_t)count;
+    qc.repeat_count = rep > 0 ? (uint8_t)(rep > 10 ? 10 : rep) : 1;
   } else if (cmdStr == "rxcfg") {
     // FW v16: receiver config query/set. Grammar:
     //   rxcfg IDENT                  (pure fetch)
@@ -3352,7 +3438,7 @@ void processSerialCommandBody(String inStr) {
       // the stop goes: PLAY, SHOW_START and load frames.
       scrubQueueForNodeTypes(targetNodeID,
           TYPE_BIT(GENERIC_PLAY) | TYPE_BIT(SHOW_START) | TYPE_BIT(START_LOAD) |
-          TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN));
+          TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH));
     } else if (qc.messageType == GENERIC_PAUSE) {
       // PAUSE jumps the queue, so an older queued PLAY would otherwise run
       // after it and undo the pause.
@@ -3513,6 +3599,9 @@ void dispatchOneCommand(uint64_t now) {
       case RECEIVER_CONFIG_QUERY:
         ok = sendConfigQuery(cmd.targetNodeID, cmd.cfg_flags,
                              cmd.cfg_fire_duration_ms, now); break;
+      case BEAT_FLASH:
+        ok = sendBeatFlash(cmd.targetNodeID, cmd.beat_showId, cmd.beat_firstMs,
+                           cmd.beat_intervalMs, cmd.beat_count, now); break;
       default:
         Serial.print(F("ERR: unknown cmd type=")); Serial.println(cmd.messageType);
         emitCmdResult(cmd.seq, CMD_NOT_DELIVERED);
@@ -3675,13 +3764,14 @@ void setup() {
   esp_task_wdt_config_t wdtCfg = {
     .timeout_ms     = OTA_DONGLE_WDT_TIMEOUT_S * 1000,
     .idle_core_mask = 0,
-    // Soft reset (false) instead of panic (true). Panic dumps a
-    // backtrace over Serial which can stall the reboot path -- worse,
-    // some host USB stacks treat the resulting USB-CDC reset
-    // differently and don't re-enumerate cleanly. Soft reset is
-    // basically `esp_restart()` and the device comes back on the same
-    // /dev/tty.usbmodem* path within ~2s.
-    .trigger_panic  = false,
+    // Must be true. With false (FW v15..v33), ESP-IDF's TWDT only
+    // prints "Task watchdog got triggered" to the UART0 console and
+    // NEVER resets, so the "last-resort safety net" was inert and a
+    // wedged loop (e.g. USBCDC::write, which busy-spins with no timeout
+    // while the TX FIFO is full and DTR is up) stayed mute until the
+    // user replugged the dongle. The panic backtrace goes to UART0, not
+    // the USB-CDC port, so it can't stall the reboot.
+    .trigger_panic  = true,
   };
   esp_err_t wdtErr = esp_task_wdt_init(&wdtCfg);
   if (wdtErr == ESP_ERR_INVALID_STATE) {
@@ -3704,7 +3794,8 @@ void setup() {
   while (!radio.begin()) {
     Serial.println(F("ERROR: Radio hardware not responding!"));
     pixels.setPixelColor(5, COLOR_RED); pixels.show();
-    delay(5000);
+    // The task WDT resets now (trigger_panic), so feed it while we wait.
+    for (int i = 0; i < 50; i++) { esp_task_wdt_reset(); delay(100); }
   }
   radio.setDataRate(RF24_250KBPS);
   radio.setPALevel(RF24_PA_MAX);
@@ -3733,6 +3824,9 @@ void setup() {
   radioListening = false;
 
   Serial.println(F("M+ (RF24 Master Hub Online v4: ACK-payloads)"));
+  // esp_reset_reason(): 1 power-on, 3 esp_restart (USB TX stall or host
+  // reboot), 4 panic, 6 task WDT. Lets a bench test see which net fired.
+  Serial.print(F("INFO: reset_reason=")); Serial.println((int)esp_reset_reason());
 
   // Static memory check for the receiver table and command queue (T11).
   Serial.print(F("INFO: rx_entry=")); Serial.print((unsigned)sizeof(ReceiverInfo));
@@ -3782,7 +3876,8 @@ void emitStatusTick(uint64_t now) {
   // Receivers currently in poll backoff (T08).
   doc["off"] = countBackedOffReceivers();
   // Capability bits: bit 0 = `#<seq>` command acks (T14).
-  doc["caps"] = DONGLE_CAPS_CMD_ACKS | DONGLE_CAPS_TIMED_PAUSE | DONGLE_CAPS_BCAST;
+  doc["caps"] = DONGLE_CAPS_CMD_ACKS | DONGLE_CAPS_TIMED_PAUSE | DONGLE_CAPS_BCAST |
+                DONGLE_CAPS_BEAT_FLASH;
 
   uint32_t totalLat = 0; int avgLat = 0;
   if (latencySampleCount > 0) {
@@ -3841,6 +3936,7 @@ void loop() {
   // Feed the task watchdog. Long inner loops (OTA recovery, radio.write
   // bursts) also feed it inline -- this is the baseline tick.
   esp_task_wdt_reset();
+  serviceUsbTxStallWatchdog();
 
   // Pull host commands in before routine LED/status/poll work. Manual fire
   // commands also enter the front of the queue, so the next dispatch can send

@@ -32,6 +32,41 @@ const buildCuesData = (ident, count) => {
   return { [ident]: Array.from({ length: safe }, (_, i) => i + 1) };
 };
 
+// Create a native receiver in the palette (POST /api/receivers via the store)
+// and re-pull the palette. `digits` is the number after the fixed "RX"
+// prefix. Returns the new id; throws an Error with a user-facing message.
+// Shared by this modal and MigrateCuesModal's "new receiver" path.
+export async function createNativeReceiver({
+  createReceiver,
+  fetchReceivers,
+  digits,
+  label,
+  cues,
+  dbReceivers,
+}) {
+  const clean = (digits || "").replace(/\D/g, "");
+  if (!clean) throw new Error("Enter the receiver number (e.g. 163).");
+  const id = `RX${clean}`;
+  if (dbReceivers && dbReceivers[id]) throw new Error(`Receiver "${id}" already exists.`);
+  try {
+    await createReceiver({
+      id,
+      label: (label || "").trim() || id,
+      type: NATIVE_RECEIVER_TYPE,
+      cues_data: buildCuesData(id, cues),
+      enabled: true,
+    });
+  } catch (err) {
+    throw new Error(err?.response?.data?.error || err?.message || "Failed to create receiver.");
+  }
+  // Re-pull the whole palette from the server so the `receivers` slice is
+  // fully hydrated (createReceiver only merges the one new row, which in
+  // the cloud — where the slice starts empty — would otherwise hide the
+  // receivers that live only in systemConfig.receivers).
+  try { await fetchReceivers(); } catch { /* optimistic row is already in */ }
+  return id;
+}
+
 // Modal for adding or editing a single show-receiver entry.
 //
 // Two kinds, picked by the tab strip in ADD mode (and locked to the
@@ -150,41 +185,21 @@ export default function ShowReceiverModal({
 
   const handleCreateReceiver = async () => {
     setCreateError(null);
-    // The id field holds only the number; "RX" is fixed chrome and prepended
-    // here. Mirrors the Receivers page so the dongle (which parses the node id
-    // out of "RX<digits>") can always address it, and operators can't mistype
-    // the prefix.
-    const digits = (newIdent || "").replace(/\D/g, "");
-    const id = digits ? `RX${digits}` : "";
-    if (!digits) {
-      setCreateError("Enter the receiver number (e.g. 163).");
-      return;
-    }
-    if (dbReceivers && dbReceivers[id]) {
-      setCreateError(`Receiver "${id}" already exists.`);
-      return;
-    }
     setCreateBusy(true);
     try {
-      await createReceiver({
-        id,
-        label: (newLabel || "").trim() || id,
-        type: NATIVE_RECEIVER_TYPE,
-        cues_data: buildCuesData(id, newCues),
-        enabled: true,
+      const id = await createNativeReceiver({
+        createReceiver,
+        fetchReceivers,
+        digits: newIdent,
+        label: newLabel,
+        cues: newCues,
+        dbReceivers,
       });
-      // Re-pull the whole palette from the server so the `receivers` slice is
-      // fully hydrated (createReceiver only merges the one new row, which in
-      // the cloud — where the slice starts empty — would otherwise hide the
-      // receivers that live only in systemConfig.receivers).
-      try { await fetchReceivers(); } catch { /* optimistic row is already in */ }
       // Select the freshly-created receiver and collapse the sub-form.
       setReceiverId(id);
       setCreatingNew(false);
     } catch (err) {
-      setCreateError(
-        err?.response?.data?.error || err?.message || "Failed to create receiver.",
-      );
+      setCreateError(err.message);
     } finally {
       setCreateBusy(false);
     }
@@ -433,7 +448,9 @@ function ReceiverKindTab({ active, onClick, label }) {
 // Inline create-a-receiver card shown under the native picker in ADD mode.
 // Mints a logical receiver into the user's palette (cloud: builder_receivers;
 // device: the Receivers table) so it can immediately be picked above.
-function NewReceiverCard({
+// `cuesLockedHint` (string) replaces the cue dropdown with a read-only count
+// -- used by MigrateCuesModal, where the count must match the source.
+export function NewReceiverCard({
   ident,
   onIdentChange,
   label,
@@ -444,6 +461,7 @@ function NewReceiverCard({
   error,
   onCreate,
   onCancel,
+  cuesLockedHint,
 }) {
   return (
     <div className="flex flex-col gap-3 rounded-sm border border-border-subtle bg-surface-base/40 px-3 py-3">
@@ -480,18 +498,27 @@ function NewReceiverCard({
         />
       </Field>
 
-      <Field label="Number of cues">
-        <select
-          value={cues}
-          onChange={(e) => onCuesChange(parseInt(e.target.value, 10))}
-          className={selectClass}
-        >
-          {SHOW_RECEIVER_CUE_OPTIONS.map((n) => (
-            <option key={n} value={n}>
-              {n}
-            </option>
-          ))}
-        </select>
+      <Field label="Number of cues" hint={cuesLockedHint}>
+        {cuesLockedHint ? (
+          <input
+            type="text"
+            readOnly
+            value={cues}
+            className={`${inputClass} opacity-70 cursor-not-allowed`}
+          />
+        ) : (
+          <select
+            value={cues}
+            onChange={(e) => onCuesChange(parseInt(e.target.value, 10))}
+            className={selectClass}
+          >
+            {SHOW_RECEIVER_CUE_OPTIONS.map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+          </select>
+        )}
       </Field>
 
       {error ? (

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Card, Badge, Button, cn } from "@/design";
 import { FiChevronDown, FiAlertTriangle, FiArchive, FiRotateCcw } from "react-icons/fi";
 import { protoStatusLabel } from "@/util/protoStatus";
@@ -6,23 +6,38 @@ import useAppStore from "@/store/useAppStore";
 import { inventoryUsageRows } from "@/util/showInventoryUsage";
 import { formatShowCreatedAt } from "@/util/showStats";
 import { asyncAlert, asyncConfirm } from "@/components/common/AsyncPrompt";
+import CurrentlyFiring from "./CurrentlyFiring";
 
 // Collapsible details drawer. Replaces the always-visible MultiShowSection
 // tab strip. Holds:
 //   - Status explainer (proto handler stage in human language).
 //   - Pre-check / proto handler errors, if any.
 //   - Show actions (archive / un-archive).
+//   - Currently firing: one tile per cue whose bar spans the time cursor.
 //
 // Default: collapsed. Auto-opens if there are errors so the operator
-// doesn't miss them.
+// doesn't miss them. Auto-opens onto "Currently firing" each time the
+// parent bumps `playSignal` (preview Play or a live start).
 
-export default function ShowDetails({ errors = [], protoHandlerStatus, show }) {
+export default function ShowDetails({
+  errors = [],
+  protoHandlerStatus,
+  show,
+  timeCursor = 0,
+  playSignal = 0,
+}) {
   const hasErrors = errors.length > 0;
   const [open, setOpen] = useState(hasErrors);
   const explainer = protoStatusLabel(protoHandlerStatus);
 
-  // Tabs: "Status" / "Errors" / "Actions". If errors present, default to errors tab.
+  // Tabs: "Firing" / "Status" / "Errors" / "Actions". If errors present, default to errors tab.
   const [tab, setTab] = useState(hasErrors ? "errors" : "status");
+
+  useEffect(() => {
+    if (!playSignal) return;
+    setOpen(true);
+    setTab("firing");
+  }, [playSignal]);
 
   return (
     <Card padding="none" tone="neutral" className="overflow-hidden">
@@ -52,6 +67,7 @@ export default function ShowDetails({ errors = [], protoHandlerStatus, show }) {
         <div className="border-t border-border-subtle">
           <div className="flex border-b border-border-subtle px-2">
             {[
+              { id: "firing", label: "Currently Firing" },
               { id: "status", label: "Status" },
               { id: "errors", label: `Pre-check errors${hasErrors ? ` (${errors.length})` : ""}` },
               { id: "actions", label: "Actions" },
@@ -71,7 +87,9 @@ export default function ShowDetails({ errors = [], protoHandlerStatus, show }) {
             ))}
           </div>
           <div className="p-4 text-sm">
-            {tab === "status" ? (
+            {tab === "firing" ? (
+              <CurrentlyFiring show={show} timeCursor={timeCursor} />
+            ) : tab === "status" ? (
               <p className="text-fg-secondary leading-relaxed">
                 {explainer || "No active status."}
               </p>

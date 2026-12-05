@@ -746,6 +746,10 @@ uint16_t otaLastFrameChunk    = 0xFFFF;
 // drops are harmless because the host has retry/timeout fallback for
 // every dropped event type (OA acks, ON nacks, OP pongs).
 uint32_t otaSerialDropped     = 0;
+// millis() when the OTA emitter first found the USB-CDC TX FIFO full while
+// the host still held the port open; 0 while output is draining. Checked by
+// serviceUsbTxStallWatchdog() against OTA_USB_TX_STALL_RESTART_MS.
+uint32_t otaUsbTxStallSinceMs = 0;
 uint64_t otaLastChunkSentMs   = 0;
 uint64_t otaRejoinDeadlineMs  = 0;
 // v37 SX1280 windowed OTA. Host chunks are up to SX_OTA_CHUNK_MAX bytes;
@@ -798,6 +802,14 @@ void sxOtaReleaseBuffer();
 // 16x headroom for that and keeps the dongle silence window short
 // enough that the host's retry budget can actually save the transfer.
 #define OTA_DONGLE_WDT_TIMEOUT_S 10
+// USB-CDC TX stall restart. If the TX FIFO stays full this long while the
+// host still has the port open (DTR up), the USB IN pipe is dead: every OTA
+// line is dropped, the loop keeps feeding the task WDT, and nothing short of
+// a restart brings the dongle back. That is the 2026-12-03 failure flashing
+// RX216 (Omni receiver): the dongle went mute mid-stream, never reset,
+// never re-enumerated, and needed a replug. A live host drains the 256B
+// FIFO in well under a millisecond, so 8s can't fire on normal backpressure.
+#define OTA_USB_TX_STALL_RESTART_MS 8000
 
 // `flash_recover` level: how aggressively to try to revive the link
 // before bouncing the failure back to the host. Each escalation costs
@@ -2454,12 +2466,30 @@ static inline size_t otaEmitLineNonBlocking(const char* buf, size_t len) {
   int avail = Host.availableForWrite();
   if (avail <= 0 || (size_t)avail < len) {
     otaSerialDropped++;
+    // Only a FIFO that stays full while the host still has the port open
+    // counts as a stall. A closed port (DTR down) isn't one.
+    if (dcfg.hubMode || !Serial)        otaUsbTxStallSinceMs = 0;
+    else if (otaUsbTxStallSinceMs == 0) otaUsbTxStallSinceMs = millis() | 1;
     yield();
     return 0;
   }
+  otaUsbTxStallSinceMs = 0;
   size_t n = Host.write((const uint8_t*)buf, len);
   yield();
   return n;
+}
+
+// Restart when the USB IN pipe has been dead for OTA_USB_TX_STALL_RESTART_MS
+// mid-OTA. Without this, the non-blocking OTA emitter keeps the loop alive
+// (and the task WDT fed) while the host hears nothing, forever. After the
+// restart the host sees the port drop, its OTA driver ends the job as
+// dongle_gone, and the receiver's resume support picks up on the retry.
+void serviceUsbTxStallWatchdog() {
+  if (!otaActive) { otaUsbTxStallSinceMs = 0; return; }
+  if (otaUsbTxStallSinceMs != 0 &&
+      (uint32_t)(millis() - otaUsbTxStallSinceMs) >= OTA_USB_TX_STALL_RESTART_MS) {
+    esp_restart();
+  }
 }
 
 void emitOtaAckCompact(uint16_t idx, uint8_t state, uint32_t bytes, uint8_t attempts) {
@@ -4318,7 +4348,9 @@ void setup(const OmniDongleConfig& cfg) {
   esp_task_wdt_config_t wdtCfg = {
     .timeout_ms     = OTA_DONGLE_WDT_TIMEOUT_S * 1000,
     .idle_core_mask = 0,
-    .trigger_panic  = false,
+    // Must be true: with false, ESP-IDF's TWDT only logs a warning and
+    // never resets, so a wedged loop stays mute until the user replugs it.
+    .trigger_panic  = true,
   };
   esp_err_t wdtErr = esp_task_wdt_init(&wdtCfg);
   if (wdtErr == ESP_ERR_INVALID_STATE) {
@@ -4401,6 +4433,9 @@ void setup(const OmniDongleConfig& cfg) {
   Host.println(dcfg.hubMode ? F("M+ (RF24 Master Hub Online v4: ACK-payloads, WiFi hub)")
                             : F("M+ (RF24 Master Hub Online v4: ACK-payloads)"));
   }  // nRF24
+  // esp_reset_reason(): 1 power-on, 3 esp_restart (USB TX stall or host
+  // reboot), 4 panic, 6 task WDT. Lets a bench test see which net fired.
+  Host.print(F("INFO: reset_reason=")); Host.println((int)esp_reset_reason());
 
   // Static memory check for the receiver table and command queue (T11).
   Host.print(F("INFO: rx_entry=")); Host.print((unsigned)sizeof(ReceiverInfo));
@@ -4530,6 +4565,7 @@ void loop() {
   // Feed the task watchdog. Long inner loops (OTA recovery, radio.write
   // bursts) also feed it inline -- this is the baseline tick.
   esp_task_wdt_reset();
+  serviceUsbTxStallWatchdog();
 
   // Pull host commands in before routine LED/status/poll work. Manual fire
   // commands also enter the front of the queue, so the next dispatch can send

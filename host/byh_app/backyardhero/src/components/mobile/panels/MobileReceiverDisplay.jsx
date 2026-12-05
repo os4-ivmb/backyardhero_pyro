@@ -1,4 +1,5 @@
 import useStateFields from "@/store/useStateFields";
+import { getReceiverTimeoutMs } from "@/store/useStateAppStore";
 import React, { useEffect, useMemo, useState } from "react";
 import {
   MdBatteryFull, MdBatteryAlert, MdBatteryUnknown,
@@ -77,7 +78,7 @@ function MobileReceiverCard({
   let isOnline = false;
   if (receiver.status?.lmt) {
     freshness = Date.now() - receiver.status.lmt;
-    isOnline = freshness <= 10_000;
+    isOnline = freshness <= getReceiverTimeoutMs();
   } else {
     isOnline = receiver.connectionStatus === "good";
   }

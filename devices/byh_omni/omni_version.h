@@ -3,7 +3,7 @@
 // Single source of the omni firmware version, shared by byh_omni.ino and
 // ver.c (the ESP-IDF app descriptor). build_omni.sh parses FW_VERSION from
 // this file.
-#define FW_VERSION 38
+#define FW_VERSION 41
 
 // Radios this image drives. The host's flash guards read this from the
 // app descriptor's `version` field ("byh-omni 37 nrf24,sx1280") and refuse

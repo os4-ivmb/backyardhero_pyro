@@ -28,6 +28,27 @@ export const serverElapsedMs = (serverTs, _stateData) => {
   return Date.now() - offset - serverTs;
 };
 
+// Default for the daemon's `receiver_timeout_ms` setting (pc_daemon.py).
+export const DEFAULT_RECEIVER_TIMEOUT_MS = 30000;
+
+// Normalize a receiver_timeout_ms value; non-positive / missing -> default.
+export const normalizeReceiverTimeoutMs = (value) => {
+  const v = Number(value);
+  return Number.isFinite(v) && v > 0 ? v : DEFAULT_RECEIVER_TIMEOUT_MS;
+};
+
+// The operator's "Receiver timeout" setting, read from the store so callers
+// that subscribe to narrow field sets (useStateFields) still see it.
+export const getReceiverTimeoutMs = () =>
+  normalizeReceiverTimeoutMs(
+    useStateAppStore.getState().stateData?.fw_state?.settings?.receiver_timeout_ms
+  );
+
+// Single online rule for every receiver indicator: heard from within the
+// configured receiver timeout (the same window the dongle prunes on).
+export const isLmtOnline = (lmt) =>
+  serverElapsedMs(lmt) <= getReceiverTimeoutMs();
+
 // The WS server sends static receiver config (label, type, cues, metadata)
 // as a separate `{ _rcfg, rev }` message whenever it changes, and the
 // regular payload carries only live status per receiver plus

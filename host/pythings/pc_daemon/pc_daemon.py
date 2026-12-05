@@ -392,6 +392,13 @@ class FireworkDaemon:
         self.link_error = None
         self.loaded_show_name = None
         self.loaded_show_id = None
+        # Receivers the dongle should track, from the staged (or loaded)
+        # show: a list of idents, or None for "every enabled receiver" when
+        # nothing is staged. Persisted in the state file's settings so a
+        # daemon restart keeps polling only the show's receivers. See
+        # BYHProtocolHandler._scoped_receiver_idents.
+        self.receiver_scope = None
+        self.receiver_scope_show_id = None
         self.time_cursor = None
         self.protocol_handler = None
         self.delegate_start_to_client = True
@@ -720,6 +727,10 @@ class FireworkDaemon:
                     self.rf433_repetition = clamp_rf433_repeat(
                         cfg_file.get("rf433_repeat_ct", RF433_REPEAT_DEFAULT))
                     self.led_handler.update("led_brightness", self.led_brightness)
+                    scope = self._clean_receiver_scope(cfg_file.get("receiver_scope"))
+                    if scope is not None:
+                        self.receiver_scope = scope
+                        self.receiver_scope_show_id = cfg_file.get("receiver_scope_show_id")
 
 
             
@@ -1553,6 +1564,10 @@ class FireworkDaemon:
                             self.write_error(f"reload_receivers failed: {e}")
                 else:
                     print("reload_receivers: protocol handler not ready.")
+            elif command['type'] == 'set_receiver_scope':
+                # Sent by the UI when a show is staged (its receivers) or
+                # unstaged (null = every enabled receiver).
+                self.set_receiver_scope(command.get('idents'), command.get('show_id'))
             elif command['type'] == 'retry_receiver':
                 ident = command.get('ident')
                 if not ident:
@@ -1778,6 +1793,48 @@ class FireworkDaemon:
         self.loaded_show_id = None
         self.write_time_cursor(-1)
         
+    @staticmethod
+    def _clean_receiver_scope(idents):
+        """None stays None (no scope); anything else becomes a de-duplicated
+        list of non-empty ident strings, in order."""
+        if idents is None or not isinstance(idents, (list, tuple)):
+            return None
+        out = []
+        for ident in idents:
+            if isinstance(ident, str) and ident and ident not in out:
+                out.append(ident)
+        return out
+
+    def set_receiver_scope(self, idents, show_id=None):
+        """Limit the dongle to `idents` (None = all enabled receivers) and
+        reconcile its poll table. Safe to call before the protocol handler
+        exists -- it picks the scope up when it registers receivers."""
+        scope = self._clean_receiver_scope(idents)
+        if scope == self.receiver_scope and show_id == self.receiver_scope_show_id:
+            return
+        handler = self.protocol_handler
+        before = (handler._scoped_receiver_idents()
+                  if handler is not None and hasattr(handler, '_scoped_receiver_idents') else None)
+        self.receiver_scope = scope
+        self.receiver_scope_show_id = show_id if scope is not None else None
+        if before is not None and hasattr(handler, 'apply_receiver_scope'):
+            try:
+                handler.apply_receiver_scope(before)
+            except Exception as e:
+                self.write_error(f"Applying receiver scope failed: {e}")
+        self.mark_state_dirty()
+
+    @staticmethod
+    def _show_receiver_idents(show_receivers):
+        """Native (nRF24) receiver idents from a show's `show_receivers`
+        list. Bilusocn zones are one-way 433MHz and never polled. Returns
+        None when the show has no receiver list (legacy shows)."""
+        if not isinstance(show_receivers, list) or not show_receivers:
+            return None
+        idents = [str(e.get('id')) for e in show_receivers
+                  if isinstance(e, dict) and e.get('id') and e.get('kind', 'native') != 'bilusocn']
+        return idents or None
+
     def signal_show_loaded(self, show_id):
         self.loaded_show_id = show_id
         self.led_handler.update("show_load_state", LOAD_STATE.LOADED.value)
@@ -1827,7 +1884,7 @@ class FireworkDaemon:
                 # with no show_receivers column populated just pass
                 # None through and the daemon's behaviour is unchanged.
                 cursor.execute(
-                    "SELECT name, display_payload, protocol, show_receivers FROM Show WHERE id = ?",
+                    "SELECT name, display_payload, protocol, show_receivers, show_config, audio_file FROM Show WHERE id = ?",
                     (show_id,),
                 )
                 row = cursor.fetchone()
@@ -1862,6 +1919,15 @@ class FireworkDaemon:
                 )
                 conn.commit()
 
+            # Track only this show's receivers from here on, even if no UI
+            # sent a scope for it (e.g. loaded from another client).
+            show_idents = self._show_receiver_idents(show_receivers)
+            if show_idents is not None:
+                self.set_receiver_scope(show_idents, show_id)
+            # Beat sync flashes (show_config.beatSyncFlashes + the first
+            # track's BPM). Handlers without the feature skip it.
+            if hasattr(self.protocol_handler, 'set_beat_flash'):
+                self.protocol_handler.set_beat_flash(row[4], row[5])
             if(self.protocol_handler.load_show(firing_array, show_id, show_receivers=show_receivers)):
                 self.led_handler.update("show_load_state", LOAD_STATE.LOADED.value)
                 print(f"Show ID {show_id} loaded and processed.")
@@ -2123,6 +2189,14 @@ class FireworkDaemon:
             # "pending" spinner / fall back to a timeout warning.
             "last_command_ack": self.last_command_ack,
             "sst": self.protocol_handler is not None and self.protocol_handler.show_start_time,
+            # Beat sync flash plan for the loaded show ({count, first_ms,
+            # interval_ms, bpm, supported}) or None.
+            "beat_flash": (
+                self.protocol_handler.beat_flash_state()
+                if self.protocol_handler is not None
+                and hasattr(self.protocol_handler, 'beat_flash_state')
+                else None
+            ),
             "receivers": self.protocol_handler is not None and self.protocol_handler.receivers,
             "waiting_for_client_start": self.waiting_for_client_start,
             # OTA flash mode state (None when no job has ever run).
@@ -2157,6 +2231,8 @@ class FireworkDaemon:
             "settings": {
                 "led_brightness": self.led_brightness,
                 "rf433_repeat_ct": self.rf433_repetition,
+                "receiver_scope": self.receiver_scope,
+                "receiver_scope_show_id": self.receiver_scope_show_id,
                 "receiver_timeout_ms": self.led_handler.led_states.get("receiver_timeout_ms", 30000),
                 "command_response_timeout_ms": self.led_handler.led_states.get("command_response_timeout_ms", 100),
                 "clock_sync_interval_ms": self.led_handler.led_states.get("clock_sync_interval_ms", 2000),

@@ -3,7 +3,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import axios from "axios";
 import { FaKey, FaTriangleExclamation } from "react-icons/fa6";
 
-import { serverElapsedMs } from "@/store/useStateAppStore";
+import { serverElapsedMs, normalizeReceiverTimeoutMs } from "@/store/useStateAppStore";
 import useAppStore from "@/store/useAppStore";
 import useAppMode from "@/design/useAppMode";
 import { Card, Button, Section, Badge, Dot, cn } from "@/design";
@@ -511,7 +511,7 @@ export default function ManualFirePanel() {
   const hasProtocol = !!fw.active_protocol;
   const keyTurned = !!fw.manual_fire_active;
   const armSwitchActive = !!fw.device_is_armed;
-  const receiverTimeoutMs = fw.settings?.receiver_timeout_ms || 10_000;
+  const receiverTimeoutMs = normalizeReceiverTimeoutMs(fw.settings?.receiver_timeout_ms);
 
   // Compute the primary blocker (if any). Priority: link-down → show-loaded
   // → no protocol → manual key → arm switch.

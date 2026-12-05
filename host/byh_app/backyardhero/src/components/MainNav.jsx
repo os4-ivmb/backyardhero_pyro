@@ -12,6 +12,7 @@ import { Button } from "@/design";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
 import useCloudSession, { SIGN_IN_URL } from "@/util/useCloudSession";
 import { HARDWARE } from "@/util/clientEnv";
+import useReceiverScopeSync from "@/util/useReceiverScopeSync";
 import AppShell from "./shell/AppShell";
 import TopBar from "./shell/TopBar";
 import StatusBar from "./shell/StatusBar";
@@ -218,5 +219,8 @@ function DesktopMainNav() {
 // parallel, never double-fetching.
 export default function MainNav() {
   const isMobile = useIsMobile();
+  // Keep the daemon's receiver scope in step with the staged show,
+  // whichever layout is showing.
+  useReceiverScopeSync();
   return isMobile ? <MobileMainNav /> : <DesktopMainNav />;
 }

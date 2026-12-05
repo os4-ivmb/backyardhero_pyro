@@ -371,6 +371,7 @@ function SyncOffsetCluster({
   isPlaying,
   onNudge,
   onSave,
+  beatFlash,
 }) {
   const fmt = (ms) => {
     const v = Math.round(ms);
@@ -428,6 +429,23 @@ function SyncOffsetCluster({
       >
         Save
       </Button>
+      {beatFlash ? (
+        <span
+          className={cn(
+            "ml-1 text-2xs tabular-nums whitespace-nowrap",
+            beatFlash.supported ? "text-fg-muted" : "text-warn-fg"
+          )}
+          title={
+            beatFlash.supported
+              ? `Receivers flash their first 8 cue lights white on the first ${beatFlash.count} beats ` +
+                `(every ${beatFlash.interval_ms}ms from ${(beatFlash.first_ms / 1000).toFixed(2)}s). ` +
+                "Nudge the sync until the music lands on the flashes."
+              : "The dongle's firmware doesn't advertise beat sync flashes (caps bit 0x10). Flash the current dongle build to use them."
+          }
+        >
+          {beatFlash.supported ? `${beatFlash.count} beat flashes` : "Beat flashes: update dongle"}
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -551,6 +569,11 @@ export default function ShowControl({
       audioFile: apiAudioBlob,
       receiver_locations: stagedShow.receiver_locations || null,
       receiver_labels: stagedShow.receiver_labels || null,
+      // The PATCH writes every column, so these must ride along or saving
+      // the offset would wipe the show's receivers and its show config
+      // (sequence steps, beat sync flashes).
+      show_receivers: stagedShow.show_receivers || null,
+      show_config: stagedShow.show_config || null,
     };
     const res = await updateShow(stagedShow.id, apiShowData);
     if (res && res.ok === false) {
@@ -917,6 +940,7 @@ export default function ShowControl({
               isPlaying={isPlaying || audioIsPlaying}
               onNudge={nudgeSync}
               onSave={saveSyncOffset}
+              beatFlash={stateData.fw_state?.beat_flash || null}
             />
           ) : null}
           <label

@@ -1,4 +1,5 @@
 import useStateFields from "@/store/useStateFields";
+import { isLmtOnline } from "@/store/useStateAppStore";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import {
@@ -92,14 +93,13 @@ function useFlashableReceivers() {
   return useMemo(() => {
     const live = stateData?.fw_state?.receivers || {};
     const out = [];
-    const now = Date.now();
     for (const id of Object.keys(dbReceivers || {})) {
       const def = dbReceivers[id];
       if (!def?.enabled) continue;
       if (def.type === "BILUSOCN_433_TX_ONLY") continue;
       const liveRow = live[id];
       const lmt = liveRow?.status?.lmt;
-      const online = lmt != null && now - lmt < 10000;
+      const online = lmt != null && isLmtOnline(lmt);
       out.push({
         id,
         label: def.label || id,

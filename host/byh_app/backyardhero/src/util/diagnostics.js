@@ -30,9 +30,9 @@ import { readMergedSystemConfigSync } from '@/util/systemcfg';
 // log written by pc_daemon.py. We grab the tail of each one.
 const LOG_FILES = ['app.log', 'daemon.log', 'ws.log', 'bridge.log', 'daemon.err'];
 
-// A receiver is "connected" if the dongle heard from it within this window.
-// Mirrors the 10s rule in components/receivers/ReceiverDisplay.jsx.
-const CONNECTED_WINDOW_MS = 10000;
+// A receiver is "connected" if the dongle heard from it within the daemon's
+// receiver_timeout_ms (same rule as the UI; see isLmtOnline in the store).
+const DEFAULT_RECEIVER_TIMEOUT_MS = 30000;
 
 function readJsonSafe(filePath) {
   try {
@@ -102,8 +102,10 @@ function deviceId() {
   }
 }
 
-function buildReceivers(dbReceivers, stateReceivers) {
+function buildReceivers(dbReceivers, stateReceivers, receiverTimeoutMs) {
   const now = Date.now();
+  const t = Number(receiverTimeoutMs);
+  const connectedWindowMs = Number.isFinite(t) && t > 0 ? t : DEFAULT_RECEIVER_TIMEOUT_MS;
   const byId = new Map();
 
   for (const r of dbReceivers || []) {
@@ -145,7 +147,7 @@ function buildReceivers(dbReceivers, stateReceivers) {
     if (typeof lmt === 'number') {
       const delta = now - lmt;
       entry.last_seen_ms_ago = delta;
-      entry.connected = delta <= CONNECTED_WINDOW_MS;
+      entry.connected = delta <= connectedWindowMs;
     }
     byId.set(id, entry);
   }
@@ -184,6 +186,7 @@ export async function collectDiagnostics({ stagedShowId = null, req } = {}) {
   const receivers = buildReceivers(
     Array.isArray(dbReceivers) ? dbReceivers : [],
     daemonState?.receivers || {},
+    daemonState?.settings?.receiver_timeout_ms,
   );
 
   // --- show data -----------------------------------------------------------

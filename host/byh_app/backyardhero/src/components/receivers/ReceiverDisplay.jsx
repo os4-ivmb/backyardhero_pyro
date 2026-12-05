@@ -1,6 +1,6 @@
 import useStateFields from "@/store/useStateFields";
 import useAppStore from "@/store/useAppStore"
-import useStateAppStore, { serverElapsedMs } from "@/store/useStateAppStore";
+import useStateAppStore, { serverElapsedMs, getReceiverTimeoutMs, isLmtOnline } from "@/store/useStateAppStore";
 import { asyncConfirm } from "@/components/common/AsyncPrompt";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { 
@@ -271,7 +271,7 @@ function SingleReceiver({
   let freshness = null;
   if (receiver.status && receiver.status.lmt) {
     freshness = Date.now() - clockOffsetMs - receiver.status.lmt;
-    isConnectionGood = (freshness <= 10000);
+    isConnectionGood = (freshness <= getReceiverTimeoutMs());
   } else {
     isConnectionGood = receiver.connectionStatus === "good";
   }
@@ -1150,11 +1150,12 @@ export default function ReceiverDisplay({ setCurrentTab }) {
     // with the WiFi-icon tone the operator sees on each card.
     const clockOffsetMs = useStateAppStore((s) => s.clockOffsetMs);
 
-    // A receiver is "connected" if the dongle heard from it within the last
-    // 10s; otherwise we treat it as dead/offline (same rule as the card).
+    // A receiver is "connected" if the dongle heard from it within the
+    // configured receiver timeout; otherwise it's dead/offline (same rule
+    // as the card).
     const isReceiverConnected = useCallback((receiver) => {
       if (receiver?.status?.lmt) {
-        return (Date.now() - clockOffsetMs - receiver.status.lmt) <= 10000;
+        return (Date.now() - clockOffsetMs - receiver.status.lmt) <= getReceiverTimeoutMs();
       }
       return receiver?.connectionStatus === "good";
     }, [clockOffsetMs]);
@@ -1507,12 +1508,12 @@ export default function ReceiverDisplay({ setCurrentTab }) {
         return { ident, tone: freshnessTone(fresh) };
       });
 
-      // Online = anything we've heard from in the last 10s. Used by the
+      // Online = heard from within the receiver timeout. Used by the
       // success-rate / continuity panels which only make sense for
       // currently-talking nodes.
       const onlineReceivers = pollableEntries.filter(([_, receiver]) => {
         if (!receiver.status || !receiver.status.lmt) return false;
-        return serverElapsedMs(receiver.status.lmt, stateData) <= 10000;
+        return isLmtOnline(receiver.status.lmt);
       });
 
       if (onlineReceivers.length === 0) {
