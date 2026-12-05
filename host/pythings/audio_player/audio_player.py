@@ -37,6 +37,7 @@ import asyncio
 import json
 import os
 from contextlib import closing
+from pathlib import Path
 import sqlite3
 import time
 
@@ -161,7 +162,10 @@ def load_manifest(show_id):
     track to the firing clock instead of accumulating spawn/decode drift.
     """
     try:
-        with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5.0)) as conn:
+        # as_uri() percent-encodes and forward-slashes the path, so a Windows
+        # profile dir (C:\Users\...\Backyard Hero\...) is a valid SQLite URI.
+        db_uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(db_uri, uri=True, timeout=5.0)) as conn:
             row = conn.execute(
                 "SELECT audio_file FROM Show WHERE id = ?", (show_id,)
             ).fetchone()

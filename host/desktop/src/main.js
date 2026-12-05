@@ -150,6 +150,20 @@ function registerServices(dirs, baseEnv) {
     env: baseEnv,
   });
 
+  // Host-device show audio ("Play show audio on this device"). When that
+  // setting is on, the Console mutes the browser and relies on this daemon to
+  // play the soundtrack via ffplay, keyed to the daemon's sst. Mirrors the
+  // `audio_player` program in supervisord.conf; without it the desktop build
+  // plays NO show audio while the setting is enabled (the Settings test tone
+  // still works because it runs inside the Next server, not here).
+  supervisor.register({
+    name: 'audio',
+    command: resources.python,
+    args: ['-u', 'audio_player.py'],
+    cwd: path.join(resources.pythingsDir, 'audio_player'),
+    env: { ...baseEnv, BYH_APP_URL: UI_URL },
+  });
+
   // The Next standalone server runs on Electron's own bundled Node via
   // ELECTRON_RUN_AS_NODE -- no separate node binary needed. PYTHON_PATH +
   // BYH_PYTHINGS_DIR let the on-demand firing-profile feature find the
