@@ -112,6 +112,10 @@ def test_watchdog_defers_restart_during_show(daemon, monkeypatch):
     daemon._check_worker_health()
     assert not exits
     daemon.command_timer_threads.clear()
+    # A stall must be confirmed on a second check at least
+    # WATCHDOG_CONFIRM_S after the first before the daemon exits.
+    daemon._check_worker_health()
+    daemon._stall_strikes['monitor_switch'] -= module.WATCHDOG_CONFIRM_S + 1
     daemon._check_worker_health()
     assert exits == [70]
 

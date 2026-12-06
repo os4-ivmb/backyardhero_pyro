@@ -1,7 +1,13 @@
 """v37 OTA guards: image radio support and the SX1280 chunk size."""
 import struct
+import sys
+from pathlib import Path
 
-from pc_daemon.protocol_handler.OtaFlashDriver import (
+# Import the way the daemon runs (pc_daemon/ on sys.path), like conftest's
+# `modules` fixture; `pc_daemon.protocol_handler...` isn't importable.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pc_daemon'))
+
+from protocol_handler.OtaFlashDriver import (  # noqa: E402
     ESP_APP_DESC_MAGIC,
     ESP_APP_DESC_OFFSET,
     OTA_CHUNK_BYTES,

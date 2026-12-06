@@ -37,6 +37,8 @@ namespace omni_sx {
 #define SX_MAX_PAYLOAD    (SX_MAX_FRAME - SX_HDR_LEN)   // 122
 #define SX_NODE_DONGLE    0x0000
 #define SX_NODE_BROADCAST 0xFFFF
+// Link-quality value meaning "not measured" (int8).
+#define SX_LQ_NONE        (-128)
 
 // Output power at the SX1280 pin, dBm. The hard ceiling is compile-time
 // and below the RFX2401C 0..+5 dBm input limit; a stored (regional) cap can
@@ -48,9 +50,7 @@ static_assert(SX_PWR_HARD_MAX_DBM <= 0, "SX1280 drive must stay below the RFX240
 
 // Channel numbering matches the nRF24: centre = 2400 + ch MHz. Any channel
 // the SX1280 can tune (0..100 = 2400..2500 MHz) is used as given, so the
-// fleet's channel 85 (2485 MHz) works unchanged. Note 85 is above the
-// 2483.5 MHz ISM band edge: it is meant for a closed setting, and the
-// harmonic filter / PA have not been checked there. Values the SX1280 can't
+// fleet's channel 85 (2485 MHz) works unchanged. Values the SX1280 can't
 // tune map to SX_CH_DEFAULT; both ends apply the same mapping, so a dongle
 // and receiver given the same stored channel always meet.
 #define SX_CH_MIN     0
@@ -73,6 +73,7 @@ struct Config {
   uint8_t profile;      // Profile
   int8_t  powerDbm;     // requested; clampPower() is applied
   int8_t  powerCapDbm;  // stored regional cap (<= SX_PWR_HARD_MAX_DBM)
+  uint8_t rxGain;       // v44: RX gain byte (omni_radio_power.h)
 };
 
 // The only function that turns a requested power into one RadioLib sees.
@@ -82,12 +83,13 @@ int8_t clampPower(int8_t requestedDbm, int8_t capDbm);
 // inline (dongle). myNode is the receiver's NODE_ID (0 for the dongle).
 bool begin(const Config& cfg, uint16_t myNode, bool receiverRole);
 bool started();
-// Apply a new channel / system ID / profile / power. A profile change
-// re-runs the modem setup.
+// Apply a new channel / system ID / profile / power / RX gain. A profile
+// change re-runs the modem setup.
 bool reconfigure(const Config& cfg);
 const Config& config();          // as requested
 uint8_t appliedChannel();
 int8_t  appliedPowerDbm();
+uint8_t appliedRxGain();
 // One GetStatus round trip; false if the chip doesn't answer sanely.
 bool chipAlive();
 // Longest payload a frame can carry.
@@ -98,6 +100,7 @@ struct RxFrame {
   uint8_t  len;
   bool     broadcast;
   uint32_t rxMs;          // millis() when RX_DONE was serviced
+  uint32_t rxUs;          // v45: micros() at the RX_DONE interrupt (T11 time sync)
   uint8_t  data[SX_MAX_PAYLOAD];
 };
 // The payload answered to the next request(s); stays until replaced.
@@ -107,6 +110,10 @@ bool pop(RxFrame& f);
 // Restart reception (disconnect recovery).
 void rearm();
 uint32_t droppedFrames();
+// Link quality of the last frame this receiver received (SX_LQ_NONE if
+// none yet): RSSI dBm at the chip, SNR dB x4 (LoRa only).
+int8_t lastRxRssi();
+int8_t lastRxSnr4();
 
 // ---- dongle role ----------------------------------------------------------
 // Called right before each transmit attempt with the payload, so a
@@ -118,6 +125,15 @@ struct TxResult {
   uint8_t  tries;       // transmissions used (1 = first attempt answered)
   uint32_t us;          // first transmit to reply (or give-up)
   uint8_t  replyLen;
+  // v45 link quality of the exchange that succeeded (SX_LQ_NONE if not
+  // known). Down = the reply as this dongle heard it; up = the request as
+  // the receiver heard it (receivers v45+). RSSI dBm at the SX1280 pin
+  // (after the RFX2401C LNA); SNR dB x4, LoRa only.
+  int8_t   rssiDown, snrDown4;
+  int8_t   rssiUp, snrUp4;
+  // v45 (T8): micros() when the answered request finished transmitting and
+  // when its reply finished arriving (0 if none). For time sync (T11).
+  uint32_t txDoneUs, rxDoneUs;
 };
 
 // Request / reply exchange with up to `retries` retransmissions spaced by

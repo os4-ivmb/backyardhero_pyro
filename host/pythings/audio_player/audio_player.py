@@ -36,6 +36,7 @@ play instant to launch ffplay, to hide the player's own startup latency
 import asyncio
 import json
 import os
+import shutil
 from contextlib import closing
 from pathlib import Path
 import sqlite3
@@ -74,6 +75,32 @@ NO_DEVICE_MARKERS = (
 def log(msg):
     # -u (unbuffered) is set in the supervisord command so this is live.
     print(f"[audio_player] {msg}", flush=True)
+
+
+# Operator-visible error log shared with the daemon (pc_daemon.ERR_LOG_PATH).
+ERR_LOG_PATH = os.path.join(_DATA_DIR, "log", "daemon.err")
+_reported_missing = set()
+
+
+def report_missing_player(name):
+    """Tell the operator, once per process, that host audio cannot play
+    because `name` (ffplay/ffmpeg) is not installed. Without this the only
+    trace is a line in audio.log and the show runs silently."""
+    if name in _reported_missing:
+        return
+    _reported_missing.add(name)
+    msg = (f"Host audio is enabled but {name} was not found on this computer; "
+           f"show audio will not play here. Install ffmpeg or turn off "
+           f"\"Play show audio on this device\".")
+    log(msg)
+    try:
+        from datetime import datetime, timezone
+        os.makedirs(os.path.dirname(ERR_LOG_PATH), exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime('[%Y-%m-%d %H:%M:%SZ]')
+        with open(ERR_LOG_PATH, "a", encoding="utf-8") as stream:
+            stream.write(f"{stamp} {msg}\n")
+    except OSError as e:
+        log(f"could not write {ERR_LOG_PATH}: {e}")
 
 
 # --- Config -----------------------------------------------------------------
@@ -361,6 +388,7 @@ class AudioPlayer:
                 )
             except FileNotFoundError:
                 log(f"{args[0]} not found on PATH; cannot play audio on this device")
+                report_missing_player(args[0])
                 self._stop.set()
                 return
             _out, err = await self._proc.communicate()
@@ -440,6 +468,10 @@ async def main():
     cfg = read_host_audio_config()
     log(f"host audio {'ENABLED' if cfg['enabled'] else 'disabled'} "
         f"(device latency {cfg['deviceLatencyMs']:.0f}ms)")
+    # Neither player present: nothing can play. (Which one is needed depends
+    # on the output device; a missing one is also reported when it is used.)
+    if cfg["enabled"] and not (shutil.which("ffplay") or shutil.which("ffmpeg")):
+        report_missing_player("ffplay")
     player = AudioPlayer()
     # Reconnect forever: the ws server may restart independently under
     # supervisord, and this process should just re-attach.

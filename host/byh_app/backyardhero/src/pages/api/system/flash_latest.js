@@ -4,12 +4,15 @@ import { ensureHardware } from '@/util/apiGuards';
 import { getRepo } from '@/data';
 import { COMMAND_DIR, STAGING_DIR, STATE_FILE_PATH } from '@/util/paths';
 import { getLatest } from '@/util/firmwareLatest';
+import { sweepStaging } from '@/util/stagingSweep';
 import {
   firmwareProduct,
   normalizeBoardType,
   normalizeVersion,
   PRODUCT_BIN_PREFIX,
   radioMismatchError,
+  RADIO_NAME,
+  normalizeRadio,
 } from '@/util/firmwareVersion';
 
 // Mirrors the caps in dongle_flash.js / ota_flash.js: the app .bin is ~340KB;
@@ -138,7 +141,11 @@ export default async function handler(req, res) {
       });
     }
 
-    const latest = await getLatest(product, { force: false });
+    // byh_omni v45+: the newest image this board's radio can run. A board
+    // that hasn't reported its radio (omnis before v37 are all nRF24) gets
+    // the nRF24 line, whose dual-radio image runs on either radio.
+    const radioName = RADIO_NAME[normalizeRadio(target.radio)] || null;
+    const latest = await getLatest(product, { force: false, radio: radioName, pickUnknown: true });
     if (!latest.available || !latest.link) {
       return res.status(503).json({
         error: 'Latest firmware metadata is unavailable (no internet?). Try "Check for updates" first.',
@@ -190,6 +197,7 @@ export default async function handler(req, res) {
     if (device === 'dongle') {
       const jobDir = path.join(STAGING_DIR, `${Date.now()}_dongle`);
       fs.mkdirSync(jobDir, { recursive: true });
+      sweepStaging({ dir: STAGING_DIR, keep: jobDir });
       const stagedPath = path.join(jobDir, 'app.bin');
       fs.writeFileSync(stagedPath, image);
 
@@ -218,6 +226,7 @@ export default async function handler(req, res) {
     const stagedName = `${Date.now()}_${safeIdent}_${fileName}`;
     const stagedPath = path.join(STAGING_DIR, stagedName);
     fs.writeFileSync(stagedPath, image);
+    sweepStaging({ dir: STAGING_DIR, keep: stagedPath });
 
     const cmd = {
       type: 'ota_flash_start',

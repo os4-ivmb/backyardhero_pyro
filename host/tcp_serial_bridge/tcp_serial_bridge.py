@@ -186,6 +186,11 @@ PORT_REDETECT_AFTER_FAILURES = 3
 # this threshold we force a close + reopen (which re-resolves the port by
 # VID) so the link self-heals without operator intervention.
 SERIAL_SILENCE_TIMEOUT_S = 10.0
+# Bound on a single serial write. Without it a dongle that stops draining
+# its USB-CDC endpoint (hung firmware, a handle gone stale across sleep)
+# blocks the write forever while holding serial_lock, which also stalls the
+# reader and its stale-handle watchdog until the app restarts.
+SERIAL_WRITE_TIMEOUT_S = 2.0
 
 
 def _resolve_dongle_port_safe(prefer=None, before=None):
@@ -258,6 +263,7 @@ def _try_auto_reopen():
                 SERIAL_CONFIG['port'],
                 SERIAL_CONFIG['baud'],
                 timeout=1,
+                write_timeout=SERIAL_WRITE_TIMEOUT_S,
             )
             print(f"Serial auto-reconnected: {SERIAL_CONFIG['port']} "
                   f"after {_consecutive_failures} failed attempt(s)")
@@ -314,7 +320,8 @@ def reconnect_serial(client_socket):
                 serial_conn = serial.Serial(
                     port,
                     SERIAL_CONFIG['baud'],
-                    timeout=1
+                    timeout=1,
+                    write_timeout=SERIAL_WRITE_TIMEOUT_S,
                 )
                 if port != SERIAL_CONFIG['port']:
                     print(f"Serial: configured port {SERIAL_CONFIG['port']} "
@@ -729,6 +736,7 @@ def serial_to_tcp(client, stop):
                 time.sleep(0.05)
                 continue
 
+            data = b''
             try:
                 with serial_lock:
                     if not (serial_conn and serial_conn.is_open):
@@ -736,29 +744,30 @@ def serial_to_tcp(client, stop):
                     n = serial_conn.in_waiting
                     if n > 0:
                         data = serial_conn.read(n)
-                    else:
-                        data = b''
             except (OSError, serial.SerialException) as e:
                 # Disconnected mid-read. Drop the dead handle, kick off
-                # the auto-reconnect path. Throttle the log line so a
-                # multi-second outage doesn't flood the daemon log.
+                # the auto-reconnect path. Only the log line is throttled:
+                # the recovery must run on EVERY read error, otherwise a
+                # second error inside 2s fell through and re-forwarded the
+                # previous iteration's bytes while spinning on the dead
+                # handle.
                 now = time.monotonic()
                 if now - last_disconnect_log > 2.0:
                     print(f"serial_to_tcp: read error ({e}); "
                           f"will auto-reconnect")
                     last_disconnect_log = now
-                    with serial_lock:
-                        if serial_conn:
-                            try:
-                                serial_conn.close()
-                            except Exception:
-                                pass
-                            serial_conn = None
-                    if _try_auto_reopen():
-                        _notify_serial_reopened(client)
-                    last_rx = time.monotonic()
-                    time.sleep(0.05)
-                    continue
+                with serial_lock:
+                    if serial_conn:
+                        try:
+                            serial_conn.close()
+                        except Exception:
+                            pass
+                        serial_conn = None
+                if _try_auto_reopen():
+                    _notify_serial_reopened(client)
+                last_rx = time.monotonic()
+                time.sleep(0.05)
+                continue
 
             if data:
                 empty_polls = 0
@@ -855,12 +864,16 @@ def tcp_to_serial(client, stop):
                                 # Race: closed by serial_to_tcp between
                                 # the outer check and lock acquisition.
                                 raise serial.SerialException("closed mid-write")
-                    except (OSError, serial.SerialException):
-                        # Dongle disappeared between checks. Drop this
-                        # outbound line (host will retry the OTA chunk
-                        # via timeout) and let serial_to_tcp's auto-
-                        # reconnect bring the link back.
-                        _tx_drops.note(client, "dongle write error")
+                    except (OSError, serial.SerialException) as e:
+                        # Dongle disappeared between checks, or stopped
+                        # draining (write timeout). Drop this outbound line
+                        # (host will retry the OTA chunk via timeout) and
+                        # let serial_to_tcp's auto-reconnect bring the link
+                        # back.
+                        reason = ("dongle write timeout"
+                                  if isinstance(e, serial.SerialTimeoutException)
+                                  else "dongle write error")
+                        _tx_drops.note(client, reason)
                         with serial_lock:
                             if serial_conn:
                                 try:
@@ -906,12 +919,38 @@ def handle_client(client_socket):
     client_socket.close()
     print("Client disconnected")
 
-def start_tcp_server():
-    """Start the TCP server"""
+def bind_tcp_server(host=None, port=None):
+    """Create and bind the daemon-facing listener, or exit the process.
+
+    On Windows SO_REUSEADDR lets a second process bind a port another
+    process is actively listening on, so a leftover bridge and a new one
+    could both own :9000 and the daemon could attach to the one without the
+    COM port. Use SO_EXCLUSIVEADDRUSE there; keep SO_REUSEADDR (TIME_WAIT
+    rebinding only) elsewhere. A failed bind exits non-zero so the
+    supervisor's backoff handles it.
+    """
+    host = TCP_HOST if host is None else host
+    port = TCP_PORT if port is None else port
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind((TCP_HOST, TCP_PORT))
-    server.listen(1)
+    try:
+        if os.name == 'nt' and hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((host, port))
+        server.listen(1)
+    except OSError as e:
+        server.close()
+        print(f"FATAL: cannot listen on {host}:{port} ({e}). "
+              "Another bridge (or another program) already owns the port.")
+        raise SystemExit(3)
+    return server
+
+
+def start_tcp_server(server=None):
+    """Start the TCP server"""
+    if server is None:
+        server = bind_tcp_server()
     print(f"TCP server listening on {TCP_HOST}:{TCP_PORT}")
     
     try:
@@ -994,6 +1033,10 @@ def flash_set_port(port: str) -> None:
 
 
 if __name__ == '__main__':
+    # Claim the daemon port FIRST: a duplicate bridge must exit before it
+    # opens (and steals) the dongle's serial port.
+    _server = bind_tcp_server()
+
     # Establish the configured dongle link before accepting daemon
     # clients, so the first config_serial isn't racing a doomed open
     # of the other transport.
@@ -1023,4 +1066,4 @@ if __name__ == '__main__':
               "the forwarder is still up.")
 
     # Start TCP server
-    start_tcp_server()
+    start_tcp_server(_server)

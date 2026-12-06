@@ -1,4 +1,5 @@
 #include "omni_sx.h"
+#include "omni_radio_power.h"
 
 #include <SPI.h>
 #include <RadioLib.h>
@@ -6,6 +7,7 @@
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <esp_timer.h>
 
 namespace omni_sx {
 
@@ -17,7 +19,26 @@ namespace omni_sx {
 
 #define SXF_REQ   0x01   // unicast request, answer with the reply payload
 #define SXF_REPLY 0x02   // receiver -> dongle reply
+// v45 link quality (T2). On a request: "append the link trailer to your
+// reply". On a reply: the last SX_LQ_TRAILER bytes are [rssi int8 dBm][snr
+// int8 dB x4] for the request as the receiver heard it. Older receivers
+// ignore the request bit and never set the reply bit; older dongles never
+// ask. So mixed versions keep working, just without uplink numbers.
+#define SXF_LQ    0x04
+#define SX_LQ_TRAILER 2
 #define SXF_VER   0x10   // header version 1 (upper nibble)
+
+// v45 (T8): the hot path (transmit, receive, read) writes the SX1280
+// commands directly instead of through RadioLib's blocking transmit() /
+// startReceive() / readData(), which add standby round trips, re-send the
+// IRQ mapping and buffer pointers every time, and need the setSyncWord()
+// workaround to restore the RX length (v43). RadioLib still does setup.
+// 0 restores the v44 RadioLib path, for an A/B comparison on hardware.
+#ifndef SX_FAST_PATH
+#define SX_FAST_PATH 1
+#endif
+// LoRa preamble, symbols (as passed to begin()).
+#define SX_LORA_PREAMBLE_SYMS 12
 
 // SPI clock. SX1280 allows 18 MHz; 8 MHz leaves margin for the board.
 #define SX_SPI_HZ 8000000
@@ -87,6 +108,14 @@ class OmniSx1280 : public SX1280 {
   explicit OmniSx1280(Module* m) : SX1280(m) {}
   using SX128x::clearIrqStatus;
   using SX128x::getStatus;
+  using SX128x::setPacketParamsGFSK;
+  using SX128x::setPacketParamsLoRa;
+  using SX128x::writeBuffer;
+  using SX128x::readBuffer;
+  using SX128x::setTx;
+  using SX128x::setRx;
+  using SX128x::setDioIrqParams;
+  using SX128x::setBufferBaseAddress;
 };
 
 static Module*     mod = nullptr;
@@ -94,6 +123,7 @@ static OmniSx1280* radio = nullptr;
 static Config   cfg;
 static uint8_t  chApplied = SX_CH_DEFAULT;
 static int8_t   pwrApplied = SX_PWR_DEFAULT_DBM;
+static uint8_t  rxgApplied = RF_RXG_SX_DEFAULT;
 static uint16_t selfNode = 0;
 static bool     isReceiver = false;
 static bool     isStarted = false;
@@ -112,9 +142,38 @@ static uint32_t lastSeqMs = 0;
 static bool     haveLastSeq = false;
 static uint32_t lastRxMs = 0;
 static volatile uint32_t dropped = 0;
+// micros() at the last DIO1 rising edge (receiver ISR).
+static volatile uint32_t dio1Us = 0;
+// Link quality of the last frame received (either role), from
+// GetPacketStatus. SX_LQ_NONE until a frame has arrived.
+static int8_t lastPktRssi = SX_LQ_NONE;
+static int8_t lastPktSnr4 = SX_LQ_NONE;
 
 // Dongle-role state.
 static uint8_t txSeq = 0;
+
+// GetPacketStatus for the frame just received: RSSI at the chip (dBm) and,
+// on LoRa, SNR in dB x4. One SPI read; valid until the next packet. Caller
+// holds the lock (receiver) or owns the radio (dongle).
+static void readPacketQuality(int8_t* rssi, int8_t* snr4) {
+  uint8_t ps[5] = { 0 };
+  mod->SPIreadStream(RADIOLIB_SX128X_CMD_GET_PACKET_STATUS, ps, 5);
+  int v;
+  if (cfg.profile == PROFILE_LORA_SF7) {
+    v = -(int)ps[0] / 2;
+    int8_t snr = (int8_t)ps[1];
+    // Below the noise floor the sync RSSI over-reads by the SNR deficit
+    // (datasheet 11.8.2), as RadioLib's getRSSI() does.
+    if (snr < 0) v -= snr / 4;
+    *snr4 = snr;
+  } else {
+    v = -(int)ps[1] / 2;
+    *snr4 = SX_LQ_NONE;
+  }
+  if (v < -127) v = -127;
+  if (v > 20) v = 20;
+  *rssi = (int8_t)v;
+}
 
 static inline void lock()   { if (spiMutex) xSemaphoreTake(spiMutex, portMAX_DELAY); }
 static inline void unlock() { if (spiMutex) xSemaphoreGive(spiMutex); }
@@ -183,6 +242,20 @@ static uint32_t airTimeUs(uint8_t len) {
   return (bits * 1000UL + kbps - 1) / kbps;
 }
 
+#if SX_FAST_PATH
+static void fastInit();
+#endif
+
+// v44: RX gain (omni_radio_power.h). The registers are lost on a chip reset,
+// so setupModem() re-applies it. Caller holds the lock; the chip must be in
+// standby.
+static int16_t applyRxGain() {
+  rxgApplied = omniSanitizeRxGain(cfg.rxGain, true);
+  int16_t st = radio->setHighSensitivityMode((rxgApplied & RF_RXG_BOOST) != 0);
+  if (st != RADIOLIB_ERR_NONE) return st;
+  return radio->setGainControl(rxgApplied & RF_RXG_GAIN_MASK);
+}
+
 // Full modem setup for cfg (chip reset included). Caller holds the lock.
 static int16_t setupModem() {
   chApplied = effectiveChannel(cfg.channel);
@@ -208,9 +281,14 @@ static int16_t setupModem() {
   // Belt and braces: re-apply the clamped power explicitly.
   st = radio->setOutputPower(pwrApplied);
   if (st != RADIOLIB_ERR_NONE) return st;
+  st = applyRxGain();
+  if (st != RADIOLIB_ERR_NONE) return st;
   // Reply window: the receiver needs to finish receiving our frame, wake
   // its task, read it and transmit a full-size reply.
   replyTimeoutUs = airTimeUs(SX_HDR_LEN + 40) + SX_REPLY_TURNAROUND_US;
+#if SX_FAST_PATH
+  fastInit();
+#endif
   return RADIOLIB_ERR_NONE;
 }
 
@@ -230,22 +308,121 @@ static void armRxLength() {
   radio->setSyncWord(sw, 4);
 }
 
+#if SX_FAST_PATH
+// ---------------------------------------------------------------------------
+// Direct hot path (T8)
+// ---------------------------------------------------------------------------
+// LoRa preamble as the SX1280 encodes it (mantissa / exponent), the same
+// rounding RadioLib's setPreambleLength() uses.
+static uint8_t loraPreambleCode() {
+  for (uint8_t e = 1; e <= 15; e++)
+    for (uint8_t m = 1; m <= 15; m++)
+      if ((uint32_t)m << e >= SX_LORA_PREAMBLE_SYMS) return (uint8_t)((e << 4) | m);
+  return 0x16;
+}
+
+// SetPacketParams with the given payload length and everything else as
+// setupModem() configured it. FLRC (variable length) uses the length as
+// the longest frame it will accept on receive, so RX passes 255.
+static int16_t setPacketLen(uint8_t len) {
+  if (cfg.profile == PROFILE_LORA_SF7) {
+    return radio->setPacketParamsLoRa(loraPreambleCode(), RADIOLIB_SX128X_LORA_HEADER_EXPLICIT, len,
+                                      RADIOLIB_SX128X_LORA_CRC_ON, RADIOLIB_SX128X_LORA_IQ_STANDARD);
+  }
+  return radio->setPacketParamsGFSK((uint8_t)(((SX_FLRC_PREAMBLE_BITS / 4) - 1) << 4), 4,
+                                    RADIOLIB_SX128X_GFSK_FLRC_SYNC_WORD_1, RADIOLIB_SX128X_GFSK_FLRC_CRC_2_BYTE,
+                                    RADIOLIB_SX128X_GFSK_BLE_WHITENING_OFF, RADIOLIB_SX128X_GFSK_FLRC_PACKET_VARIABLE,
+                                    len);
+}
+
+// Once after every modem setup (and after anything that goes through
+// RadioLib's startReceive, which remaps the IRQs): buffers at 0, DIO1 on
+// TX done / RX done / timeout.
+static void fastInit() {
+  radio->standby();
+  radio->setBufferBaseAddress(0, 0);
+  radio->setDioIrqParams(RADIOLIB_SX128X_IRQ_TX_DONE | RADIOLIB_SX128X_IRQ_RX_DONE |
+                         RADIOLIB_SX128X_IRQ_CRC_ERROR | RADIOLIB_SX128X_IRQ_HEADER_ERROR |
+                         RADIOLIB_SX128X_IRQ_RX_TX_TIMEOUT,
+                         RADIOLIB_SX128X_IRQ_TX_DONE | RADIOLIB_SX128X_IRQ_RX_DONE |
+                         RADIOLIB_SX128X_IRQ_RX_TX_TIMEOUT);
+  radio->clearIrqStatus();
+}
+
+// Continuous receive. The chip must be in standby. It stays in RX after
+// each frame, so only a transmit has to restart it.
+static void fastRx() {
+  if (cfg.profile != PROFILE_LORA_SF7) setPacketLen(0xFF);
+  radio->clearIrqStatus();
+  mod->setRfSwitchState(Module::MODE_RX);
+  radio->setRx(RADIOLIB_SX128X_RX_TIMEOUT_INF);
+}
+
+// Transmit one frame and wait for TX done (the chip then drops to standby
+// by itself). From standby. *doneUs = micros() at TX done.
+static bool fastTx(const uint8_t* f, uint8_t n, uint32_t* doneUs) {
+  setPacketLen(n);
+  radio->writeBuffer(f, n, 0);
+  radio->clearIrqStatus();
+  mod->setRfSwitchState(Module::MODE_TX);
+  radio->setTx();
+  uint32_t t0 = micros();
+  uint32_t lim = airTimeUs(n) + 2000;
+  uint8_t dio1 = omniPins->dio1;
+  while (!digitalRead(dio1)) {
+    if ((uint32_t)(micros() - t0) > lim) {
+      radio->standby();
+      radio->clearIrqStatus();
+      return false;
+    }
+  }
+  if (doneUs) *doneUs = micros();
+  mod->setRfSwitchState(Module::MODE_IDLE);
+  radio->clearIrqStatus();
+  return true;
+}
+
+// The frame behind a DIO1 edge in receive: its length, or -1 (CRC / header
+// error, timeout, or nothing received). Clears the IRQs; the chip stays in
+// RX.
+static int fastRead(uint8_t* buf, uint8_t cap) {
+  uint16_t irq = radio->getIrqStatus();
+  if (!(irq & RADIOLIB_SX128X_IRQ_RX_DONE) ||
+      (irq & (RADIOLIB_SX128X_IRQ_CRC_ERROR | RADIOLIB_SX128X_IRQ_HEADER_ERROR))) {
+    radio->clearIrqStatus();
+    return -1;
+  }
+  uint8_t st[2] = { 0, 0 };
+  mod->SPIreadStream(RADIOLIB_SX128X_CMD_GET_RX_BUFFER_STATUS, st, 2);
+  uint8_t n = st[0];
+  if (n > cap) n = cap;
+  radio->readBuffer(buf, n, st[1]);
+  radio->clearIrqStatus();
+  return n;
+}
+#endif  // SX_FAST_PATH
+
 static void startRx() {
   radio->standby();
+#if SX_FAST_PATH
+  fastRx();
+#else
   armRxLength();
   radio->startReceive();
+#endif
 }
 
 // ---------------------------------------------------------------------------
 // Receiver role
 // ---------------------------------------------------------------------------
 static void IRAM_ATTR onDio1() {
+  dio1Us = (uint32_t)esp_timer_get_time();
   BaseType_t woken = pdFALSE;
   if (rxTask) vTaskNotifyGiveFromISR(rxTask, &woken);
   portYIELD_FROM_ISR(woken);
 }
 
-static void sendReplyFrame(uint8_t seq) {
+static void sendReplyFrame(uint8_t seq, bool withLq) {
   uint8_t f[SX_MAX_FRAME];
   f[H_SID] = cfg.systemId;
   f[H_FLAGS] = SXF_VER | SXF_REPLY;
@@ -257,10 +434,23 @@ static void sendReplyFrame(uint8_t seq) {
   n = replyLen;
   memcpy(f + SX_HDR_LEN, replyBuf, n);
   portEXIT_CRITICAL(&replyMux);
+  if (withLq && n + SX_LQ_TRAILER <= SX_MAX_PAYLOAD) {
+    f[H_FLAGS] |= SXF_LQ;
+    f[SX_HDR_LEN + n] = (uint8_t)lastPktRssi;
+    f[SX_HDR_LEN + n + 1] = (uint8_t)lastPktSnr4;
+    n += SX_LQ_TRAILER;
+  }
+#if SX_FAST_PATH
+  // From RX: standby, send, and back to RX right away.
+  radio->standby();
+  fastTx(f, SX_HDR_LEN + n, nullptr);
+  fastRx();
+#else
   radio->transmit(f, SX_HDR_LEN + n);
+#endif
 }
 
-static void handleRxFrame(const uint8_t* buf, size_t len, uint32_t rxMs) {
+static void handleRxFrame(const uint8_t* buf, size_t len, uint32_t rxMs, uint32_t rxUs) {
   if (len < SX_HDR_LEN) return;
   if (buf[H_SID] != cfg.systemId) return;
   uint8_t flags = buf[H_FLAGS];
@@ -276,7 +466,7 @@ static void handleRxFrame(const uint8_t* buf, size_t len, uint32_t rxMs) {
     uint8_t seq = buf[H_SEQ];
     uint16_t c = crc16(pl, plen);
     bool dup = haveLastSeq && seq == lastSeq && c == lastCrc && (rxMs - lastSeqMs) < DUP_WINDOW_MS;
-    sendReplyFrame(seq);
+    sendReplyFrame(seq, (flags & SXF_LQ) != 0);
     lastSeq = seq;
     lastCrc = c;
     lastSeqMs = rxMs;
@@ -289,6 +479,7 @@ static void handleRxFrame(const uint8_t* buf, size_t len, uint32_t rxMs) {
   fr.len = plen;
   fr.broadcast = bcast;
   fr.rxMs = rxMs;
+  fr.rxUs = rxUs;
   memcpy(fr.data, pl, plen);
   if (xQueueSend(rxQueue, &fr, 0) != pdTRUE) dropped++;
 }
@@ -302,6 +493,20 @@ static void serviceRadioIrq() {
     }
     return;
   }
+#if SX_FAST_PATH
+  // Continuous RX: the chip is still receiving. A reply (sendReplyFrame)
+  // re-enters RX itself; anything else leaves it as it is.
+  uint32_t rxUs = dio1Us;
+  uint8_t buf[SX_MAX_FRAME];
+  int n = fastRead(buf, sizeof(buf));
+  if (n >= 0) {
+    uint32_t rxMs = millis();
+    lastRxMs = rxMs;
+    readPacketQuality(&lastPktRssi, &lastPktSnr4);
+    handleRxFrame(buf, (size_t)n, rxMs, rxUs);
+  }
+  return;
+#else
   uint16_t irq = radio->getIrqStatus();
   if (irq & RADIOLIB_SX128X_IRQ_RX_DONE) {
     uint8_t buf[SX_MAX_FRAME];
@@ -310,11 +515,15 @@ static void serviceRadioIrq() {
     uint32_t rxMs = millis();
     int16_t st = radio->readData(buf, len);   // standby + read + clear IRQs
     lastRxMs = rxMs;
-    if (st == RADIOLIB_ERR_NONE) handleRxFrame(buf, len, rxMs);
+    if (st == RADIOLIB_ERR_NONE) {
+      readPacketQuality(&lastPktRssi, &lastPktSnr4);
+      handleRxFrame(buf, len, rxMs, dio1Us);
+    }
   } else {
     radio->clearIrqStatus();
   }
   startRx();
+#endif
 }
 
 static void rxTaskMain(void*) {
@@ -349,6 +558,8 @@ void rearm() {
 }
 
 uint32_t droppedFrames() { return dropped; }
+int8_t lastRxRssi() { return lastPktRssi; }
+int8_t lastRxSnr4() { return lastPktSnr4; }
 
 // ---------------------------------------------------------------------------
 // Common
@@ -414,6 +625,10 @@ bool reconfigure(const Config& c) {
       syncWordFor(cfg.systemId, sw);
       st = radio->setSyncWord(sw, 4);
     }
+    if (st == RADIOLIB_ERR_NONE) st = applyRxGain();
+#if SX_FAST_PATH
+    fastInit();
+#endif
   }
   if (isReceiver) startRx();
   unlock();
@@ -423,6 +638,7 @@ bool reconfigure(const Config& c) {
 const Config& config() { return cfg; }
 uint8_t appliedChannel() { return chApplied; }
 int8_t appliedPowerDbm() { return pwrApplied; }
+uint8_t appliedRxGain() { return rxgApplied; }
 
 bool chipAlive() {
   if (!isStarted) return false;
@@ -448,11 +664,11 @@ bool transact(uint16_t node, const void* req, uint8_t len,
               uint8_t* reply, uint8_t replyCap,
               uint8_t retries, uint16_t gapUs,
               TxResult* res, StampFn stamp) {
-  TxResult r = { false, 0, 0, 0 };
+  TxResult r = { false, 0, 0, 0, SX_LQ_NONE, SX_LQ_NONE, SX_LQ_NONE, SX_LQ_NONE, 0, 0 };
   if (!isStarted || len > SX_MAX_PAYLOAD) { if (res) *res = r; return false; }
   uint8_t f[SX_MAX_FRAME];
   uint8_t seq = ++txSeq;
-  putHeader(f, SXF_REQ, seq, node);
+  putHeader(f, SXF_REQ | SXF_LQ, seq, node);
   uint32_t t0 = micros();
   uint8_t dio1 = omniPins->dio1;
 
@@ -461,34 +677,58 @@ bool transact(uint16_t node, const void* req, uint8_t len,
     memcpy(f + SX_HDR_LEN, req, len);
     if (stamp) stamp(f + SX_HDR_LEN, len);
     r.tries++;
+    uint32_t txDone = 0;
+#if SX_FAST_PATH
+    if (!fastTx(f, SX_HDR_LEN + len, &txDone)) continue;
+    fastRx();
+#else
     if (radio->transmit(f, SX_HDR_LEN + len) != RADIOLIB_ERR_NONE) continue;
+    txDone = micros();
     armRxLength();   // transmit() left standby; restore the max RX length
     radio->startReceive();
+#endif
     uint32_t w0 = micros();
     while ((uint32_t)(micros() - w0) < replyTimeoutUs) {
       if (!digitalRead(dio1)) continue;
+      uint32_t rxDone = micros();
       uint8_t in[SX_MAX_FRAME];
+#if SX_FAST_PATH
+      int got = fastRead(in, sizeof(in));
+      size_t n = got > 0 ? (size_t)got : 0;
+      bool good = got >= 0 && n >= SX_HDR_LEN &&
+#else
       size_t n = radio->getPacketLength();
       if (n > sizeof(in)) n = sizeof(in);
       bool good = radio->readData(in, n) == RADIOLIB_ERR_NONE && n >= SX_HDR_LEN &&
+#endif
                   in[H_SID] == cfg.systemId &&
                   (in[H_FLAGS] & 0xF0) == SXF_VER && (in[H_FLAGS] & SXF_REPLY) &&
                   in[H_SEQ] == seq &&
                   ((uint16_t)in[H_NODE] | ((uint16_t)in[H_NODE + 1] << 8)) == node;
       if (good) {
         uint8_t pl = (uint8_t)(n - SX_HDR_LEN);
+        readPacketQuality(&r.rssiDown, &r.snrDown4);
+        if ((in[H_FLAGS] & SXF_LQ) && pl >= SX_LQ_TRAILER) {
+          pl -= SX_LQ_TRAILER;
+          r.rssiUp = (int8_t)in[SX_HDR_LEN + pl];
+          r.snrUp4 = (int8_t)in[SX_HDR_LEN + pl + 1];
+        }
         if (reply) {
           if (pl > replyCap) pl = replyCap;
           memcpy(reply, in + SX_HDR_LEN, pl);
         }
         r.replyLen = pl;
         r.ok = true;
+        r.txDoneUs = txDone;
+        r.rxDoneUs = rxDone;
         break;
       }
       // Someone else's frame: keep listening for the rest of the window.
-      radio->startReceive();
+#if !SX_FAST_PATH
+      radio->startReceive();   // (the fast path never left RX)
+#endif
     }
-    if (!r.ok) radio->standby();
+    radio->standby();
   }
   r.us = micros() - t0;
   if (res) *res = r;
@@ -501,7 +741,12 @@ bool sendNoReply(uint16_t node, const void* buf, uint8_t len) {
   putHeader(f, 0, ++txSeq, node);
   memcpy(f + SX_HDR_LEN, buf, len);
   lock();
+#if SX_FAST_PATH
+  radio->standby();
+  bool ok = fastTx(f, SX_HDR_LEN + len, nullptr);
+#else
   bool ok = radio->transmit(f, SX_HDR_LEN + len) == RADIOLIB_ERR_NONE;
+#endif
   unlock();
   return ok;
 }
@@ -519,6 +764,9 @@ float sampleRssi(uint8_t ch, uint16_t dwellUs) {
 void restoreChannel() {
   radio->standby();
   radio->setFrequency(2400.0f + (float)chApplied);
+#if SX_FAST_PATH
+  fastInit();   // sampleRssi went through RadioLib's startReceive
+#endif
 }
 
 }  // namespace omni_sx

@@ -109,6 +109,8 @@ function useFlashableReceivers() {
         // 0 = dedicated os4_receiver, 1 = omni; null until reported.
         // Picks which firmware product applies (see firmwareProduct).
         board_type: def.board_type ?? null,
+        // 0 nRF24 / 1 SX1280; picks the image line for omnis (v45+ SX only).
+        radio: liveRow?.status?.radio ?? def.radio ?? null,
       });
     }
     out.sort((a, b) => {
@@ -258,7 +260,7 @@ function FlashModal({
   const selected = flashable.find((r) => r.id === selectedIdent) || null;
   const selectedProduct = selected ? firmwareProduct(selected.board_type, "receiver") : null;
   const latestReceiverVersion = selected
-    ? latestForBoard(latestFirmware, selected.board_type, "receiver")?.version ?? null
+    ? latestForBoard(latestFirmware, selected.board_type, "receiver", selected.radio)?.version ?? null
     : null;
   const [file, setFile] = useState(null);
   const [rate, setRate] = useState(2);
@@ -446,7 +448,7 @@ function FlashModal({
               <option value="">— pick one —</option>
               {flashable.map((r) => {
                 const product = firmwareProduct(r.board_type, "receiver");
-                const latestV = latestForBoard(latestFirmware, r.board_type, "receiver")?.version ?? null;
+                const latestV = latestForBoard(latestFirmware, r.board_type, "receiver", r.radio)?.version ?? null;
                 const upd = fwOutOfDate(r.fw_version, latestV);
                 return (
                   <option key={r.id} value={r.id} disabled={!r.online}>

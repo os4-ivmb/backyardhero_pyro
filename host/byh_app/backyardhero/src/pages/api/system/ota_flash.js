@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { ensureHardware } from '@/util/apiGuards';
 import { COMMAND_DIR, STAGING_DIR } from '@/util/paths';
+import { sweepStaging } from '@/util/stagingSweep';
 import { writeCommandFile } from '@/util/commandFile';
 import { getRepo } from '@/data';
 import { imageMismatchError, radioMismatchError } from '@/util/firmwareVersion';
@@ -99,6 +100,7 @@ export default async function handler(req, res) {
       const stagedName = `${Date.now()}_${ident}_${cleanedName}`;
       const stagedPath = path.join(STAGING_DIR, stagedName);
       fs.writeFileSync(stagedPath, image);
+      sweepStaging({ dir: STAGING_DIR, keep: stagedPath });
 
       // Drop the daemon command pointing at the staged file.
       if (!fs.existsSync(COMMAND_DIR)) {

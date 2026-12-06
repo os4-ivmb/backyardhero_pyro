@@ -53,7 +53,18 @@ async function fetchOne(device) {
     const version = parseVersion(data && data.version);
     const link = data && typeof data.link === 'string' ? data.link : null;
     if (version == null || !link) throw new Error('malformed latest.json');
-    return { version, link, fetchedAt: Date.now() };
+    // byh_omni v45+: optional per-radio pointers ({ nrf24: {version, link},
+    // sx1280: {...} }), so a board is offered the newest image its radio can
+    // run (nRF24 omnis: the dual-radio image).
+    const byRadio = {};
+    if (data && data.by_radio && typeof data.by_radio === 'object') {
+      for (const [radio, entry] of Object.entries(data.by_radio)) {
+        const v = parseVersion(entry && entry.version);
+        if (v != null && entry && typeof entry.link === 'string') byRadio[radio] = { version: v, link: entry.link };
+      }
+    }
+    const radios = Array.isArray(data && data.radios) ? data.radios.filter((r) => typeof r === 'string') : null;
+    return { version, link, radios, byRadio, fetchedAt: Date.now() };
   } finally {
     clearTimeout(timer);
   }
@@ -66,7 +77,16 @@ async function fetchOne(device) {
  *   - available:false => we have no data at all (never fetched successfully)
  *   - stale:true      => served cached data after a failed/forced refresh
  */
-export async function getLatest(device, { force = false } = {}) {
+// The entry for one radio ('nrf24' / 'sx1280'), else the product's latest.
+// pickUnknown: with no radio, use the nRF24 line (see latestForBoard).
+function pick(entry, radio, pickUnknown = false) {
+  const want = radio || (pickUnknown ? 'nrf24' : null);
+  const r = want && entry.byRadio ? entry.byRadio[want] : null;
+  const base = { byRadio: entry.byRadio || null, radios: entry.radios || null };
+  return r ? { ...base, version: r.version, link: r.link, radio: want } : { ...base, version: entry.version, link: entry.link };
+}
+
+export async function getLatest(device, { force = false, radio = null, pickUnknown = false } = {}) {
   if (!DEVICES.includes(device)) {
     return { device, available: false, stale: false, error: 'unknown device' };
   }
@@ -76,8 +96,7 @@ export async function getLatest(device, { force = false } = {}) {
     return {
       device,
       available: true,
-      version: cached.version,
-      link: cached.link,
+      ...pick(cached, radio, pickUnknown),
       fetchedAt: cached.fetchedAt,
       stale: false,
     };
@@ -88,8 +107,7 @@ export async function getLatest(device, { force = false } = {}) {
     return {
       device,
       available: true,
-      version: fetched.version,
-      link: fetched.link,
+      ...pick(fetched, radio, pickUnknown),
       fetchedAt: fetched.fetchedAt,
       stale: false,
     };
@@ -98,8 +116,7 @@ export async function getLatest(device, { force = false } = {}) {
       return {
         device,
         available: true,
-        version: cached.version,
-        link: cached.link,
+        ...pick(cached, radio, pickUnknown),
         fetchedAt: cached.fetchedAt,
         stale: true,
       };

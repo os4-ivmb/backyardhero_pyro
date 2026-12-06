@@ -64,3 +64,6 @@ ehthumbs.db
 devices/os4_receiver/bin/*.bin
 devices/byh_omni/bin/*.bin
 devices/os4_dongle/bin/*.bin
+
+# RF2 network key (pc_daemon rf_key.py creates it on first start). Secret.
+**/rf_network_key

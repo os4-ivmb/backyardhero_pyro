@@ -119,6 +119,13 @@ jobs:
       - name: Build firmware
         run: ./${{ steps.meta.outputs.build }}
 
+      # byh_omni v45+: the default image is SX1280-only. Also build the
+      # dual-radio image (byh_omni_v<N>-dual.*) so nRF24 omnis have one to
+      # update to; ci_publish_firmware.sh publishes it as by_radio.nrf24.
+      - name: Build dual-radio omni image
+        if: steps.meta.outputs.device == 'omni'
+        run: ./devices/utils/build_omni.sh --dual
+
       - name: Configure scoped deploy SSH key
         env:
           DEPLOY_KEY: ${{ secrets.DOWNLOAD_DEPLOY_SSH_KEY }}

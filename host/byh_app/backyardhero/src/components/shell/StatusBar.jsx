@@ -272,6 +272,7 @@ export default function StatusBar() {
   // dongle (fw_state.dongle_board_type from the heartbeat `bt`).
   const latestDongleVersion = latestForBoard(
     latestFirmware, stateData.fw_state?.dongle_board_type, "dongle",
+    stateData.fw_state?.dongle_radio,
   )?.version ?? null;
   const dongleFwStale = fwOutOfDate(dongleFwVersion, latestDongleVersion);
 

@@ -30,10 +30,12 @@ export default async function handler(req, res) {
 
   const force = req.query.refresh === '1' || req.query.refresh === 'true';
   const device = typeof req.query.device === 'string' ? req.query.device : null;
+  // byh_omni v45+: ?radio=nrf24|sx1280 picks that radio's newest image.
+  const radio = ['nrf24', 'sx1280'].includes(req.query.radio) ? req.query.radio : null;
 
   try {
     if (device) {
-      const result = await getLatest(device, { force });
+      const result = await getLatest(device, { force, radio });
       return res.status(200).json(result);
     }
     const results = await Promise.all(

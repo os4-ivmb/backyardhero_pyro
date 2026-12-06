@@ -3,6 +3,7 @@ import axios from "axios";
 import useAppStore from "@/store/useAppStore";
 import { Toggle, Field, Button, inputClass, selectClass, fieldHintClass } from "@/design";
 import SaveBar from "./SaveBar";
+import useHostAudioPlayerMissing, { missingPlayerText } from "@/util/useHostAudioPlayerMissing";
 
 // Host-device audio output. When enabled, the box running the show plays the
 // soundtrack out its OWN audio output (wired to the venue PA, etc.), scheduled
@@ -37,6 +38,7 @@ export default function HostAudioSettings() {
   const [devices, setDevices] = useState([{ id: "default", label: "System default" }]);
   // Test-tone playback: { state: "idle"|"playing"|"ok"|"error", message? }.
   const [test, setTest] = useState({ state: "idle" });
+  const player = useHostAudioPlayerMissing(draft.enabled, draft.deviceId);
 
   useEffect(() => {
     if (!systemConfig || Object.keys(systemConfig).length === 0) fetchSystemConfig();
@@ -161,6 +163,15 @@ export default function HostAudioSettings() {
         label="Play show audio on this device"
         description="The box hosting the show drives its own audio output, synced to firing. Consoles on other devices go silent so the sound only comes from here."
       />
+
+      {player.missing ? (
+        <div className="flex items-start justify-between gap-3 rounded-sm border border-warn/40 bg-warn-bg/60 px-3 py-2 text-sm text-warn-fg">
+          <span>{missingPlayerText(player.missing, player.isDesktop)}</span>
+          <Button type="button" variant="ghost" size="xs" onClick={player.recheck}>
+            Check again
+          </Button>
+        </div>
+      ) : null}
 
       <Field
         label="Output device"

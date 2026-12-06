@@ -28,7 +28,8 @@ import { readMergedSystemConfigSync } from '@/util/systemcfg';
 
 // Supervisor service logs (see desktop/src/supervisor.js) + the daemon error
 // log written by pc_daemon.py. We grab the tail of each one.
-const LOG_FILES = ['app.log', 'daemon.log', 'ws.log', 'bridge.log', 'daemon.err'];
+// main.log is the Electron main process (desktop only; absent elsewhere).
+const LOG_FILES = ['main.log', 'app.log', 'daemon.log', 'ws.log', 'bridge.log', 'audio.log', 'daemon.err'];
 
 // A receiver is "connected" if the dongle heard from it within the daemon's
 // receiver_timeout_ms (same rule as the UI; see isLmtOnline in the store).

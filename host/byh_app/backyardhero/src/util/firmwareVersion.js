@@ -81,11 +81,18 @@ export function firmwareProduct(boardType, role) {
  * The latestFirmware store entry ({ available, version, ... }) that applies
  * to a board, or null when the product is unknown / nothing was fetched.
  */
-export function latestForBoard(latestFirmware, boardType, role) {
+export function latestForBoard(latestFirmware, boardType, role, radio = null) {
   const product = firmwareProduct(boardType, role);
   if (!product) return null;
   const entry = latestFirmware?.[product];
-  return entry?.available ? entry : null;
+  if (!entry?.available) return null;
+  // byh_omni v45+: the catalog names the newest image per radio (nRF24
+  // omnis get the dual-radio image). An unknown radio gets the nRF24 line:
+  // omnis before v37 don't report one and are all nRF24, and the dual image
+  // runs on either radio. No per-radio pointers -> the product's latest.
+  const name = RADIO_NAME[normalizeRadio(radio)] || 'nrf24';
+  const r = entry.byRadio ? entry.byRadio[name] : null;
+  return r ? { ...entry, version: r.version, link: r.link, radio: name } : entry;
 }
 
 /**

@@ -13,6 +13,9 @@
  *   resources/devices/utils/  shared esptool helpers (dongle_flasher.py) the
  *                       flash_server imports for UI-driven dongle flashing
  *   resources/config/   default systemcfg.json seed
+ *   resources/launcher/ desktop-only launchers that stop each service when the
+ *                       Electron main process goes away (byh_launch.py,
+ *                       next_launch.js)
  *
  * Runs on macOS, Windows, and Linux. Designed to be the single command a CI
  * job (or a developer) invokes before electron-builder. Platform/arch are
@@ -223,6 +226,12 @@ async function copySources() {
   await mkdir(path.dirname(devUtilsOut), { recursive: true });
   await cp(path.join(REPO_ROOT, 'devices', 'utils'), devUtilsOut, { recursive: true, filter: skipPy });
 
+  // Desktop-only launchers (see launcher/byh_launch.py). They live outside
+  // the asar because the embedded Python has to read them from disk.
+  const launcherOut = path.join(RES, 'launcher');
+  await rm(launcherOut, { recursive: true, force: true });
+  await cp(path.join(DESKTOP_DIR, 'launcher'), launcherOut, { recursive: true, filter: skipPy });
+
   const cfgOut = path.join(RES, 'config');
   await mkdir(cfgOut, { recursive: true });
   await cp(path.join(HOST_DIR, 'config', 'systemcfg.json'), path.join(cfgOut, 'systemcfg.json'));
@@ -240,6 +249,8 @@ async function writeRuntimeConfig() {
   const cfg = {
     bugReportSecret: process.env.BYH_BUGREPORT_SECRET || '',
     bugReportUrl: process.env.BYH_BUGREPORT_URL || '',
+    // Only a signed macOS build can update itself (see updater.js).
+    macSelfUpdate: process.env.BYH_MAC_SELF_UPDATE === '1',
   };
   await mkdir(RES, { recursive: true });
   await writeFile(
@@ -253,12 +264,31 @@ async function writeRuntimeConfig() {
   );
 }
 
+// --- 3b. Precompiled bytecode -------------------------------------------------
+// The installed app sets PYTHONDONTWRITEBYTECODE=1 so Python never writes
+// __pycache__ into the install directory (read-only for some users, and files
+// the NSIS uninstaller would not know about). Ship the bytecode instead, so
+// the first start is not slowed by compiling every module. unchecked-hash
+// .pyc files stay valid even though packaging changes the source mtimes.
+function compileBytecode() {
+  const pyBin = isWin ? path.join(RES, 'python', 'python.exe') : path.join(RES, 'python', 'bin', 'python3');
+  const targets = [path.join(RES, 'python'), path.join(RES, 'pythings'), path.join(RES, 'bridge'), path.join(RES, 'launcher'), path.join(RES, 'devices', 'utils')];
+  const args = ['-m', 'compileall', '-q', '-j', '0', '--invalidation-mode', 'unchecked-hash', ...targets];
+  log('$', pyBin, args.join(' '));
+  const r = spawnSync(pyBin, args, { stdio: 'inherit' });
+  // Some third-party packages ship files that do not compile (templates,
+  // py2-only tests). That is harmless: those files are never imported.
+  if (r.error || r.status !== 0) log(`compileall finished with status ${r.status ?? r.error?.message}; continuing`);
+  else log('Bytecode precompiled');
+}
+
 async function main() {
   log(`Platform ${process.platform}/${process.arch}, audio=${INCLUDE_AUDIO}`);
   await mkdir(RES, { recursive: true });
   await buildNext();
   await buildPython();
   await copySources();
+  compileBytecode();
   await writeRuntimeConfig();
   log('Done. Now run: npx electron-builder');
 }

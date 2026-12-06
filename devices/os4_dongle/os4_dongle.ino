@@ -265,7 +265,11 @@
 //   * USB TX stall restart: mid-OTA, if the USB-CDC TX FIFO stays full for
 //     OTA_USB_TX_STALL_RESTART_MS while DTR is up, esp_restart().
 //   * Boot prints `INFO: reset_reason=N`.
-#define FW_VERSION 34
+// v35: 2026-12-05 - `bcast` seq starts from a random value after boot, so
+//   the first broadcast can't reuse the last seq sent before a reboot (which
+//   receivers then dropped as a repeat). Receivers v36+ also expire seqs
+//   after 2s. No wire change.
+#define FW_VERSION 35
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
 // reserved[1] and as `bt` in host JSON. The host keys its firmware catalog
@@ -3117,6 +3121,10 @@ bool sendBroadcastControl(uint8_t op, uint16_t showId, uint64_t at) {
   BroadcastControlMessage m;
   m.type = BCAST_CONTROL;
   m.op = op;
+  // Start from a random seq after boot so the first broadcast can't repeat
+  // the last one before a reboot (receivers also expire seqs after 2s, T1).
+  static bool bcastSeqSeeded = false;
+  if (!bcastSeqSeeded) { bcastSeq = (uint8_t)esp_random(); bcastSeqSeeded = true; }
   m.seq = ++bcastSeq;
   m.showId = showId;
   m.at = at;

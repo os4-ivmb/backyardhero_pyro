@@ -79,6 +79,11 @@ jobs:
           # Optional override of the cloud gateway base URL (defaults to
           # https://cloud.backyard-hero.com in the app).
           BYH_BUGREPORT_URL: ${{ vars.BYH_BUGREPORT_URL }}
+          # macOS self-update needs a signed build (Squirrel.Mac rejects
+          # ad-hoc signatures). Baked into runtime-config.json as
+          # macSelfUpdate; without it the app offers a manual download.
+          # Same condition as the signing step below.
+          BYH_MAC_SELF_UPDATE: ${{ secrets.MAC_CSC_LINK != '' && '1' || '0' }}
 
       # Only export signing/notarization vars when the secret is actually
       # present. A bare `env: CSC_LINK: ${{ secrets.X }}` injects an EMPTY

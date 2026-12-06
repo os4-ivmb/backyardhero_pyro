@@ -245,7 +245,11 @@
 //   sweep is gone); status-LED breaths ~0.8s (were ~1.5s) and the battery
 //   bars hold 0.6s (was 1.5s), so the 3-light sequence is ~2.5s (was
 //   ~4.8s); the radio-up green pulse is ~0.95s (was ~2s). No protocol change.
-#define FW_VERSION 35
+// v36: 2026-12-05 - Broadcast control dedupe expires. A BCAST_CONTROL with
+//   the same seq as the last one is a repeat only within 2s; after that it is
+//   applied. The dongle's seq restarted at 1 on every reboot, so the first
+//   broadcast after a dongle reboot (often a STOP) could be dropped.
+#define FW_VERSION 36
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
 // reserved[1] and as `bt` in host JSON. The host keys its firmware catalog
@@ -998,12 +1002,23 @@ void handleShowLoadN(ShowLoadNMessage* msg, uint8_t msgSize) {
 // ACK is sent for these frames.
 uint8_t lastBroadcastSeq = 0;
 bool    haveBroadcastSeq = false;
+// A repeat is the same seq inside this window. Past it the seq is taken as a
+// new command: the dongle's counter restarts on reboot and wraps at 256, and
+// without the window a STOP that reused the last seq was dropped (T1).
+#define BCAST_DEDUP_WINDOW_MS 2000UL
+uint32_t lastBroadcastMs = 0;
 
 void handleBroadcast(const uint8_t* buf, uint8_t msgSize) {
   if (msgSize < sizeof(BroadcastControlMessage)) return;
   const BroadcastControlMessage* m = (const BroadcastControlMessage*)buf;
-  if (haveBroadcastSeq && m->seq == lastBroadcastSeq) return;   // a repeat
+  uint32_t nowMs = millis();
+  if (haveBroadcastSeq && m->seq == lastBroadcastSeq &&
+      nowMs - lastBroadcastMs < BCAST_DEDUP_WINDOW_MS) {
+    lastBroadcastMs = nowMs;   // a repeat; the burst is still going
+    return;
+  }
   lastBroadcastSeq = m->seq;
+  lastBroadcastMs = nowMs;
   haveBroadcastSeq = true;
   if (m->showId != 0 && m->showId != currentShowId) return;
   GenericTimedMessage g;

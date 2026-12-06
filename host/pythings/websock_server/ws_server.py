@@ -5,9 +5,11 @@ import errno
 import tempfile
 import traceback
 import websockets
+from http import HTTPStatus
 import json
 import time
 import hashlib
+import zlib
 import psutil
 from datetime import datetime
 
@@ -31,6 +33,14 @@ ERR_LOG_PATH = os.path.join(_DATA_DIR, "log", "daemon.err")
 # polling-on-a-500ms-sleep loop.
 STATE_SOCKET_PATH = os.path.join(_RUN_DIR, "byh_state.sock")
 STATE_UDP_PORT = int(os.environ.get("BYH_STATE_UDP_PORT", "8091"))
+# Address the WebSocket listens on. Docker/Pi serve phones and tablets on the
+# LAN, so the default stays the wildcard; the desktop bundle sets 127.0.0.1
+# (its UI is only ever loaded from loopback), which avoids the Windows /
+# macOS firewall prompt for the bundled python.
+WS_BIND = os.environ.get("BYH_WS_BIND", "0.0.0.0")
+# Windows state datagrams (UDP) whose first byte is this marker carry a
+# zlib-compressed snapshot; a plain snapshot starts with "{".
+STATE_ZLIB_MARKER = 0x01
 CLIENT_COUNT = 0
 
 # Prime psutil.cpu_percent so subsequent non-blocking calls return a real
@@ -46,18 +56,34 @@ class WEB_ACT_STATE(Enum):
     CRASHED = 3
 
 
+def _replace_with_retry(src, dst, attempts=5, delay_s=0.01):
+    """os.replace with a short retry: on Windows it raises PermissionError
+    while another process (the daemon, antivirus) has `dst` open."""
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay_s)
+
+
 def updateWebLEDState(value):
     temporary = None
     try:
         fd, temporary = tempfile.mkstemp(prefix=".webact.", suffix=".tmp", dir=_DATA_DIR)
-        with os.fdopen(fd, "w") as stream:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(str(value))
-        os.replace(temporary, LED_FILE_PATH)
+        _replace_with_retry(temporary, LED_FILE_PATH)
     except OSError as exc:
         print(f"Cannot update web activity: {exc}")
     finally:
         if temporary is not None and os.path.exists(temporary):
-            os.unlink(temporary)
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 DAEMON_INAC_SECONDS = 10
@@ -159,7 +185,7 @@ def _read_fw_state_from_file():
     try:
         if not os.path.exists(STATE_FILE_PATH):
             return {}
-        with open(STATE_FILE_PATH, "r") as state_file:
+        with open(STATE_FILE_PATH, "r", encoding="utf-8") as state_file:
             return _augment_fw_state(json.loads(state_file.read().strip()))
     except Exception:
         return {}
@@ -179,6 +205,9 @@ STATE_VERSION = 0
 STATE_COND = None  # populated in main() once the loop is running
 
 
+_LAST_CURSOR = None
+
+
 def _gather_aux_blocking():
     """Read the small auxiliary inputs that aren't carried on the
     unix-socket fast path: timeline cursor, last-fired marker, daemon
@@ -196,18 +225,23 @@ def _gather_aux_blocking():
     aux["fw_system"]["temp"] = get_cpu_temperature()
     aux["fw_system"]["usage"] = get_system_usage()
 
+    global _LAST_CURSOR
     try:
         if os.path.exists(CURSOR_FILE_PATH):
-            with open(CURSOR_FILE_PATH, "r") as cursor_file:
+            with open(CURSOR_FILE_PATH, "r", encoding="utf-8") as cursor_file:
                 aux["fw_cursor"] = float(cursor_file.read().strip())
+            _LAST_CURSOR = aux["fw_cursor"]
         else:
             aux["fw_cursor"] = -1
+            _LAST_CURSOR = None
     except Exception:
-        aux["fw_cursor"] = -2
+        # A read that races the daemon's replace (Windows: file briefly
+        # locked) keeps the previous value rather than flashing an error.
+        aux["fw_cursor"] = _LAST_CURSOR if _LAST_CURSOR is not None else -2
 
     try:
         if os.path.exists(FIRING_FILE_PATH):
-            with open(FIRING_FILE_PATH, "r") as firing_file:
+            with open(FIRING_FILE_PATH, "r", encoding="utf-8") as firing_file:
                 aux["fw_firing"] = json.loads(firing_file.read().strip())
         else:
             aux["fw_firing"] = {}
@@ -235,8 +269,22 @@ async def _bind_state_socket():
     """
     if not (os.name != "nt" and hasattr(socket, "AF_UNIX")):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setblocking(False)
-        sock.bind(("127.0.0.1", STATE_UDP_PORT))
+        try:
+            sock.setblocking(False)
+            # Two snapshots queued back to back must both fit.
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+            except OSError:
+                pass
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind(("127.0.0.1", STATE_UDP_PORT))
+        except OSError as e:
+            # Close it: _supervise retries, and an unclosed socket per retry
+            # leaked a handle every second while the port was taken.
+            sock.close()
+            print(f"State UDP bind on 127.0.0.1:{STATE_UDP_PORT} failed (file fallback in use): {e}")
+            return None
         return sock
     os.makedirs(_RUN_DIR, exist_ok=True)
     try:
@@ -274,6 +322,8 @@ def _ingest_state_datagram(data):
     """
     global LATEST_FW_STATE, LATEST_FW_STATE_TS, STATE_VERSION
     try:
+        if data[:1] == bytes([STATE_ZLIB_MARKER]):
+            data = zlib.decompress(data[1:])
         fw_state = json.loads(data.decode("utf-8"))
         if not isinstance(fw_state, dict):
             raise ValueError("State must be an object")
@@ -655,16 +705,44 @@ async def file_update_server(websocket):
         updateWebLEDState(WEB_ACT_STATE.RUNNING.value if CLIENT_COUNT else WEB_ACT_STATE.DISCONNECTED.value)
 
 
+# Retry delays for a pump that keeps failing (e.g. its port is taken).
+SUPERVISE_BACKOFF_S = (1, 1, 5, 5, 30)
+
+
 async def _supervise(name, factory):
+    failures = 0
+    last_error = None
     while True:
+        started = time.monotonic()
         try:
             await factory()
             print(f"State pump {name} returned; restarting")
         except asyncio.CancelledError:
             raise
-        except Exception:
-            traceback.print_exc()
-        await asyncio.sleep(1)
+        except Exception as e:
+            # Full traceback once per distinct error, then one short line.
+            sig = f"{type(e).__name__}: {e}"
+            if sig != last_error:
+                traceback.print_exc()
+                last_error = sig
+            elif failures in (5, 50) or failures % 500 == 0:
+                print(f"State pump {name} still failing ({failures}x): {sig}")
+        if time.monotonic() - started > 60:
+            failures = 0
+        delay = SUPERVISE_BACKOFF_S[min(failures, len(SUPERVISE_BACKOFF_S) - 1)]
+        failures += 1
+        await asyncio.sleep(delay)
+
+
+HEALTH_PATH = "/healthz"
+
+
+def _health_check(connection, request):
+    """Answer GET /healthz with 200 instead of a WebSocket handshake, so the
+    desktop app's liveness probe doesn't log a failed handshake each time."""
+    if request.path == HEALTH_PATH:
+        return connection.respond(HTTPStatus.OK, "ok\n")
+    return None
 
 
 async def main():
@@ -685,8 +763,9 @@ async def main():
     # can outweigh the bandwidth saved now that payloads are compact (T19);
     # WS_COMPRESSION=none turns it off so the two can be compared on the Pi.
     compression = None if os.environ.get("WS_COMPRESSION", "deflate").lower() == "none" else "deflate"
-    server = await websockets.serve(file_update_server, "0.0.0.0", 8090,
-                                    compression=compression, ping_interval=10, ping_timeout=10)
+    server = await websockets.serve(file_update_server, WS_BIND, 8090,
+                                    compression=compression, ping_interval=10, ping_timeout=10,
+                                    process_request=_health_check)
     print("WebSocket server is running")
     try:
         await server.wait_closed()

@@ -37,9 +37,12 @@ def _deep_merge(base, override):
 
 def _read_json(path):
     try:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        # FileNotFoundError / PermissionError, JSONDecodeError and
+        # UnicodeDecodeError (both ValueError): never raise, per the
+        # contract of load_system_config().
         return {}
 
 

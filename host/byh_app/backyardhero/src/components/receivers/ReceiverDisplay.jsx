@@ -34,6 +34,7 @@ import {
 } from "@/util/showReceivers";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
 import { fwOutOfDate, latestForBoard, RADIO_LABEL } from "@/util/firmwareVersion";
+import { formatTxPower, formatLinkQuality, linkQualityTone, linkWorstRssi } from "@/util/radioPower";
 
 // FW_VERSION: Frontend version tracking for ReceiverDisplay component
 // v1.0.0: Initial version - Basic receiver display with battery, connectivity, and cue status
@@ -346,7 +347,7 @@ function SingleReceiver({
   // boards, byh_omni for omnis (receiver.board_type). Unknown board type =>
   // no badge rather than comparing against the wrong product's counter.
   const latestReceiverVersion =
-    latestForBoard(latestFirmware, receiver.board_type, "receiver")?.version ?? null;
+    latestForBoard(latestFirmware, receiver.board_type, "receiver", receiver.status?.radio ?? receiver.radio)?.version ?? null;
   const fwUpdateAvailable = fwOutOfDate(receiver.fw_version, latestReceiverVersion);
 
   return (
@@ -533,6 +534,20 @@ function SingleReceiver({
               RF <span className="text-gray-200">
                 ch {receiver.config_data.rf_channel}
                 {receiver.config_data.rf_system_id ? ` / sys ${receiver.config_data.rf_system_id}` : ''}
+              </span>
+            </span>
+          )}
+          {receiver.config_data?.tx_power_dbm != null && (
+            <span>
+              TX <span className="text-gray-200">
+                {formatTxPower(receiver.radio ?? 0, receiver.config_data.tx_power_dbm)}
+              </span>
+            </span>
+          )}
+          {linkWorstRssi(receiver.status) != null && (
+            <span title="SX1280 signal at the radio chip: ↓ receiver to dongle (as the dongle hears it), ↑ dongle to receiver (as the receiver hears it, receiver FW v45+). Smoothed.">
+              Link <span className={linkQualityTone(linkWorstRssi(receiver.status))}>
+                {formatLinkQuality(receiver.status)}
               </span>
             </span>
           )}

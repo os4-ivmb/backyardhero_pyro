@@ -54,3 +54,116 @@ def test_disconnected_client_stops_both_workers(monkeypatch):
     thread.join(timeout=3)
     assert not thread.is_alive()
     assert not [t for t in threading.enumerate() if t.name.endswith('(serial_to_tcp)')]
+
+
+def _stop_after(n):
+    class Stop:
+        def __init__(self):
+            self.checks = 0
+        def is_set(self):
+            self.checks += 1
+            return self.checks > n
+        def wait(self, interval):
+            pass
+        def set(self):
+            self.checks = 10**9
+    return Stop()
+
+
+def test_write_timeout_drops_line_and_closes_handle(monkeypatch):
+    bridge = bridge_module(monkeypatch)
+    import serial
+    closed = []
+
+    class Serial:
+        is_open = True
+        def write(self, _):
+            raise serial.SerialTimeoutException('Write timeout')
+        def close(self):
+            closed.append(1)
+
+    notes = []
+    monkeypatch.setattr(bridge, 'serial_conn', Serial())
+    monkeypatch.setattr(bridge, '_tx_drops', SimpleNamespace(note=lambda c, r: notes.append(r), flush=lambda _: None))
+    monkeypatch.setitem(bridge.SERIAL_CONFIG, 'link', 'usb')
+    monkeypatch.setattr(bridge, 'flashing', False)
+    chunks = [b'fire 1 1\n', b'']
+
+    client = SimpleNamespace(recv=lambda n: chunks.pop(0), sendall=lambda d: None)
+    bridge.tcp_to_serial(client, _stop_after(10))
+    assert notes == ['dongle write timeout']
+    assert closed and bridge.serial_conn is None
+
+
+def test_repeated_read_errors_never_forward_stale_data(monkeypatch):
+    bridge = bridge_module(monkeypatch)
+    import serial
+    reads = {'n': 0}
+
+    class Serial:
+        is_open = True
+        @property
+        def in_waiting(self):
+            reads['n'] += 1
+            if reads['n'] == 1:
+                return 3
+            raise serial.SerialException('device gone')
+        def read(self, n):
+            return b'abc'
+        def close(self):
+            pass
+
+    conn = {'c': Serial()}
+    monkeypatch.setattr(bridge, 'serial_conn', conn['c'])
+    monkeypatch.setitem(bridge.SERIAL_CONFIG, 'link', 'usb')
+    monkeypatch.setattr(bridge, 'flashing', False)
+    monkeypatch.setattr(bridge, '_tx_drops', SimpleNamespace(flush=lambda _: None))
+    sleeps = []
+    monkeypatch.setattr(bridge.time, 'sleep', sleeps.append)
+
+    def reopen():
+        bridge.serial_conn = Serial()   # comes back, then errors again
+        return False
+
+    monkeypatch.setattr(bridge, '_try_auto_reopen', reopen)
+    sent = []
+    bridge.serial_to_tcp(SimpleNamespace(sendall=sent.append), _stop_after(20))
+    assert sent == [b'abc']           # only the one real read, never re-sent
+    assert sleeps and all(s == 0.05 for s in sleeps)   # backs off every error
+
+
+def test_first_read_error_keeps_reader_alive(monkeypatch):
+    bridge = bridge_module(monkeypatch)
+    import serial
+
+    class Serial:
+        is_open = True
+        @property
+        def in_waiting(self):
+            raise serial.SerialException('gone')
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bridge, 'serial_conn', Serial())
+    monkeypatch.setitem(bridge.SERIAL_CONFIG, 'link', 'usb')
+    monkeypatch.setattr(bridge, 'flashing', False)
+    monkeypatch.setattr(bridge, '_tx_drops', SimpleNamespace(flush=lambda _: None))
+    monkeypatch.setattr(bridge.time, 'sleep', lambda s: None)
+    reopened = []
+    monkeypatch.setattr(bridge, '_try_auto_reopen', lambda: reopened.append(1) or False)
+    stop = _stop_after(5)
+    bridge.serial_to_tcp(SimpleNamespace(sendall=lambda d: None), stop)
+    assert stop.checks > 5      # loop ran to the stop, no early exit
+    assert reopened
+
+
+def test_second_bridge_cannot_bind(monkeypatch):
+    bridge = bridge_module(monkeypatch)
+    import pytest
+    first = bridge.bind_tcp_server('127.0.0.1', 0)
+    try:
+        port = first.getsockname()[1]
+        with pytest.raises(SystemExit):
+            bridge.bind_tcp_server('127.0.0.1', port)
+    finally:
+        first.close()

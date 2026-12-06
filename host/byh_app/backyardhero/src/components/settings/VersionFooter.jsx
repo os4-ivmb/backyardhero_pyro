@@ -44,6 +44,7 @@ export default function VersionFooter() {
   const [host, setHost] = useState(null); // /api/system/host_update payload
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
+  const [installAttempted, setInstallAttempted] = useState(false);
   const pollRef = useRef(null);
 
   const fetchHostUpdate = useCallback(async (refresh = false) => {
@@ -63,6 +64,24 @@ export default function VersionFooter() {
   useEffect(() => {
     fetchHostUpdate(false);
   }, [fetchHostUpdate]);
+
+  // One-shot follow-ups after Check / Install. Cleared on unmount so none
+  // fires (and sets state) after the footer is gone.
+  const laterRef = useRef(new Set());
+  const later = useCallback((fn, ms) => {
+    const id = setTimeout(() => {
+      laterRef.current.delete(id);
+      fn();
+    }, ms);
+    laterRef.current.add(id);
+  }, []);
+  useEffect(() => {
+    const timers = laterRef.current;
+    return () => {
+      timers.forEach(clearTimeout);
+      timers.clear();
+    };
+  }, []);
 
   // Poll continuously while mounted so a background check/download surfaces on
   // its own. Self-scheduling timeout picks the cadence from the latest phase:
@@ -107,22 +126,31 @@ export default function VersionFooter() {
           /* best effort */
         }
         // Give the updater a beat to write its status, then refresh.
-        setTimeout(() => fetchHostUpdate(false), 1500);
+        later(() => fetchHostUpdate(false), 1500);
       }
     } finally {
       setChecking(false);
     }
-  }, [fetchLatestFirmware, fetchHostUpdate, host?.isDesktop]);
+  }, [fetchLatestFirmware, fetchHostUpdate, host?.isDesktop, later]);
 
   const handleInstall = useCallback(async () => {
     setInstalling(true);
+    setInstallAttempted(true);
     try {
       await axios.post("/api/system/host_update", { action: "install" });
     } catch {
       setInstalling(false);
+      return;
     }
-    // No reset on success: the app is about to quit + relaunch.
-  }, []);
+    // Normally the app quits and relaunches before this fires. The updater
+    // can also refuse (show loaded, nothing downloaded) or fall back after
+    // its 20 s watchdog; then re-enable the button and show its message.
+    later(() => {
+      setInstalling(false);
+      fetchHostUpdate(false);
+    }, 25000);
+    later(() => fetchHostUpdate(false), 1500);
+  }, [fetchHostUpdate, later]);
 
   // Hardware-only surface. The cloud authoring build has no host/dongle.
   if (!HARDWARE) return null;
@@ -135,6 +163,7 @@ export default function VersionFooter() {
   const dongleFw = stateData?.fw_state?.dongle_fw_version ?? null;
   const latestDongle = latestForBoard(
     latestFirmware, stateData?.fw_state?.dongle_board_type, "dongle",
+    stateData?.fw_state?.dongle_radio,
   );
   const latestDongleVersion = latestDongle?.version ?? null;
   const dongleOutOfDate = fwOutOfDate(dongleFw, latestDongleVersion);
@@ -166,6 +195,7 @@ export default function VersionFooter() {
           stale={hostStale}
           updater={host?.updater}
           installing={installing}
+          installAttempted={installAttempted}
           onInstall={handleInstall}
         />
         <DongleRow
@@ -201,9 +231,16 @@ function HostRow({
   stale,
   updater,
   installing,
+  installAttempted,
   onInstall,
 }) {
   const phase = updater?.phase;
+  // The updater's note for the operator: how to update a manual build, or
+  // why an install request was refused.
+  const note =
+    updater?.message && (phase === "manual" || (phase === "downloaded" && installAttempted))
+      ? updater.message
+      : null;
   const pct = updater?.progress_pct;
 
   let badge = null;
@@ -224,6 +261,26 @@ function HostRow({
         Restart &amp; install
       </Button>
     );
+  } else if (phase === "manual") {
+    // Builds that can't install updates themselves (unsigned macOS): the
+    // updater found a new version and hands over a download link instead.
+    const v = updater?.available_version ?? latestVersion;
+    badge = (
+      <Badge tone="warn" size="xs" title={updater?.message || undefined}>
+        {v ? `Update v${v} available` : "Update available"}
+      </Badge>
+    );
+    action = updater?.download_url ? (
+      <a
+        href={updater.download_url}
+        target="_blank"
+        rel="noreferrer"
+        className="text-xs text-fg-secondary hover:text-fg-primary underline inline-flex items-center gap-1"
+        title={updater?.message || "Download the new version"}
+      >
+        <MdCloudDownload /> Download
+      </a>
+    ) : null;
   } else if (phase === "downloading") {
     badge = (
       <Badge tone="live" size="xs">
@@ -265,6 +322,7 @@ function HostRow({
       {stale && (
         <span className="text-2xs text-fg-muted">(cached — couldn&apos;t reach server)</span>
       )}
+      {note && <span className="text-2xs text-fg-muted">{note}</span>}
       {phase === "error" && updater?.error && (
         <span className="text-2xs text-danger-fg truncate max-w-[20rem]" title={updater.error}>
           updater: {updater.error}

@@ -1,4 +1,5 @@
 import os
+import sys
 import tempfile
 import time
 import sqlite3
@@ -33,6 +34,55 @@ DEBUG = False
 SHOW_START_TIME_SECONDS = 25
 #If we havent gotten start statuses from async nodes by ABORT_PRE_START_SECONDS before the start, abort.
 ABORT_PRE_START_SECONDS = 10
+
+# Host suspend detection for the show loop (see _SuspendDetector). A step of
+# the monotonic clock or of a clock that keeps counting through sleep this
+# much beyond what the code just waited for means the host slept (or the
+# process was frozen), and the show is aborted rather than firing overdue
+# cues in a burst or late. The wall clock is never used: an NTP / OS time
+# step during a show must not look like a suspension.
+SUSPEND_DETECT_THRESHOLD_S = 2.0
+
+
+def _sleep_clock():
+    """Seconds on a monotonic clock that keeps counting while the computer
+    sleeps (time.monotonic() stops on macOS and Linux) and never steps with
+    the wall clock: CLOCK_BOOTTIME on Linux, CLOCK_MONOTONIC on macOS
+    (Darwin's counts sleep), time.monotonic() on Windows (counts sleep)."""
+    if sys.platform.startswith("linux") and hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    if sys.platform == "darwin" and hasattr(time, "CLOCK_MONOTONIC"):
+        return time.clock_gettime(time.CLOCK_MONOTONIC)
+    return time.monotonic()
+# fire_item() can legitimately block while the command window waits on acks;
+# longer than this is treated as a suspension too.
+FIRE_ITEM_MAX_S = 10.0
+
+
+class _SuspendDetector:
+    """Notice that the process was suspended between two points in time.
+
+    mark() records both clocks; gap(allowed_s) compares how far each moved
+    since the last mark with how long the caller expected (`allowed_s`), then
+    re-marks. Returns a description of the discontinuity, or None."""
+
+    def __init__(self, threshold_s=None):
+        self.threshold_s = SUSPEND_DETECT_THRESHOLD_S if threshold_s is None else threshold_s
+        self.mark()
+
+    def mark(self):
+        self._mono = time.monotonic()
+        self._sleep = _sleep_clock()
+
+    def gap(self, allowed_s):
+        mono, slept = time.monotonic(), _sleep_clock()
+        d_mono, d_sleep = mono - self._mono, slept - self._sleep
+        self._mono, self._sleep = mono, slept
+        limit = allowed_s + self.threshold_s
+        if d_mono > limit or d_sleep > limit:
+            return (f"monotonic clock moved {d_mono:.1f}s and suspend-aware clock "
+                    f"{d_sleep:.1f}s where ~{allowed_s:.1f}s was expected")
+        return None
 
 cfg_filepath = os.path.join(_CONFIG_DIR, 'systemcfg.json')
 # The Receivers table in this DB is the source of truth for which receivers
@@ -95,6 +145,26 @@ DONGLE_CAP_BCAST = 0x04
 # is only sent when the dongle advertises this bit. Receivers that predate
 # BEAT_FLASH drop the unknown frame type.
 DONGLE_CAP_BEAT_FLASH = 0x10   # 0x08 is SX1280 OTA on byh_omni
+# byh_omni v44: radio TX power / RX gain. The dongle takes `rxcfg IDENT txp
+# <dBm> rxg <byte>` and the JSON keys rf_pwr / rf_rxg, and reports its own
+# in the status tick (pwr / pcap / rxg). Older dongles reject the rxcfg keys.
+DONGLE_CAP_RADIO_POWER = 0x20
+# Receiver capability bit (config response): settable TX power / RX gain.
+RX_CAP_RADIO_POWER = 0x40
+# byh_omni v45: the dongle persists its JSON rf_pwr_cap and takes `rxcfg
+# IDENT pcap <dBm>`, the SX1280 regional TX power cap. Its rxcfg lines carry
+# the receiver's cap and link profile (pcap / sxp) when the receiver reports
+# them (RX_CAP_CONFIG_EXT).
+DONGLE_CAP_POWER_CAP = 0x40
+RX_CAP_CONFIG_EXT = 0x80
+# The SX1280 drive limit before the RFX2401C (omni_sx.h SX_PWR_HARD_MAX_DBM)
+# and the lowest setting; the firmware clamps to these too.
+SX_POWER_CAP_DBM_MIN = -18
+SX_POWER_CAP_DBM_MAX = -3
+# TX power is dBm at the radio chip; RX gain byte bits 0-3 SX1280 LNA gain
+# (0 auto, 1..13), bit 4 boost. See devices/byh_omni/omni_radio_power.h.
+TX_POWER_DBM_MIN, TX_POWER_DBM_MAX = -18, 0
+RX_GAIN_MAX = 0x1F
 BEAT_FLASH_REPEAT = 2
 # Broadcast control ops (T27, dongle `bcast <op> <showId> <at>`).
 BCAST_STOP, BCAST_PAUSE, BCAST_PLAY, BCAST_SHOW_START = 1, 2, 3, 4
@@ -152,6 +222,64 @@ class BSCFireTranslator:
         rtn_str = str(bin(dev_preamble | zone | safebit | targetbit)).split("b")[1]
 
         return f">>{rtn_str}:{repetition}<<"
+
+
+# ----- RF scan scoring (pure, unit-tested) --------------------------------
+# SX1280 channels the recommendation may pick: everything the radio tunes
+# (omni_sx.h SX_CH_MIN..SX_CH_MAX, 2400..2500 MHz).
+SX_SCAN_PICK_MIN = 0
+SX_SCAN_PICK_MAX = 100
+# A backup channel sits at least this far from the primary, so one Wi-Fi
+# network (~20 MHz wide) can't cover both.
+SCAN_BACKUP_MIN_SPACING = 25
+
+
+def score_scan_hits(rows):
+    """nRF24 RPD scan: own hits + 0.5 x hits within +-2. Lower is better;
+    ties go to the higher channel. Returns (score, -ch, ch, hits) sorted."""
+    by_ch = {r['ch']: r['hits'] for r in rows}
+    scored = []
+    for r in rows:
+        ch = r['ch']
+        neigh = sum(by_ch.get(ch + d, 0) for d in (-2, -1, 1, 2))
+        scored.append((r['hits'] + 0.5 * neigh, -ch, ch, r['hits']))
+    scored.sort()
+    return scored
+
+
+def score_scan_rssi(rows):
+    """SX1280 RSSI scan (byh_omni v45+). Interference power in mW-relative
+    linear units: own average + a quarter of own peak (bursty traffic such as
+    Wi-Fi beacons) + half of each adjacent channel's average. Lower is
+    better; ties go to the higher channel. Channels outside
+    SX_SCAN_PICK_MIN..MAX are never recommended. Returns
+    (score_dbm, -ch, ch, hits) sorted."""
+    import math
+    lin = lambda dbm: 10.0 ** (dbm / 10.0)
+    by_ch = {r['ch']: r for r in rows}
+    scored = []
+    for r in rows:
+        ch = r['ch']
+        if ch < SX_SCAN_PICK_MIN or ch > SX_SCAN_PICK_MAX:
+            continue
+        p = lin(r['avg']) + 0.25 * lin(r['pk'])
+        for d in (-1, 1):
+            n = by_ch.get(ch + d)
+            if n is not None:
+                p += 0.5 * lin(n['avg'])
+        scored.append((10.0 * math.log10(p), -ch, ch, r['hits']))
+    scored.sort()
+    return scored
+
+
+def pick_backup_channel(scored, primary):
+    """Best-scoring channel at least SCAN_BACKUP_MIN_SPACING from primary."""
+    if primary is None:
+        return None
+    for s in scored:
+        if abs(s[2] - primary) >= SCAN_BACKUP_MIN_SPACING:
+            return s[2]
+    return None
 
 class BYHProtocolHandler:
     def __init__(self, parent):
@@ -762,10 +890,17 @@ class BYHProtocolHandler:
             cleaned = []
             for r in results:
                 if 'ch' in r and 'hits' in r:
-                    cleaned.append({'ch': int(r['ch']), 'hits': int(r['hits'])})
+                    row = {'ch': int(r['ch']), 'hits': int(r['hits'])}
+                    # byh_omni v45 SX1280: average / peak RSSI, dBm at the chip.
+                    if 'avg' in r and 'pk' in r:
+                        row['avg'] = int(r['avg'])
+                        row['pk'] = int(r['pk'])
+                    cleaned.append(row)
             if not cleaned:
                 print("scan_result: empty results list, ignoring")
                 return
+            radio = msg_obj.get('rd')
+            has_rssi = all('avg' in r for r in cleaned)
 
             current_ch = msg_obj.get('current_ch')
             passes     = int(msg_obj.get('passes', 0))
@@ -777,19 +912,12 @@ class BYHProtocolHandler:
             # Lower is better. Among ties, prefer the higher channel
             # number (above the 2.4 GHz Wi-Fi band tends to be steadier
             # over time than the gaps between Wi-Fi channels).
-            by_ch = {r['ch']: r['hits'] for r in cleaned}
-            scored = []
-            for r in cleaned:
-                ch = r['ch']
-                neigh = 0
-                for d in (-2, -1, 1, 2):
-                    n = by_ch.get(ch + d)
-                    if n is not None:
-                        neigh += n
-                score = r['hits'] + 0.5 * neigh
-                scored.append((score, -ch, ch, r['hits']))
-            scored.sort()
+            if has_rssi:
+                scored = score_scan_rssi(cleaned)
+            else:
+                scored = score_scan_hits(cleaned)
             recommended_ch = scored[0][2] if scored else None
+            backup_ch = pick_backup_channel(scored, recommended_ch)
             top5 = [
                 {'ch': s[2], 'hits': s[3], 'score': round(s[0], 2)}
                 for s in scored[:5]
@@ -804,6 +932,9 @@ class BYHProtocolHandler:
                 'current_ch':   current_ch,
                 'duration_ms':  duration,
                 'recommended_ch': recommended_ch,
+                'backup_ch':    backup_ch,
+                'radio':        radio,
+                'unit':         'dbm' if has_rssi else 'hits',
                 'top':          top5,
                 'results':      cleaned,
             }
@@ -819,6 +950,7 @@ class BYHProtocolHandler:
                 'duration_ms':    duration,
                 'current_ch':     current_ch,
                 'recommended_ch': recommended_ch,
+                'backup_ch':      backup_ch,
                 'top':            top5,
             }
             self.parent.rf_scan_pending_since_ms = None
@@ -844,7 +976,15 @@ class BYHProtocolHandler:
                 json.dump(payload, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, LAST_SCAN_FILE_PATH)
+            for _attempt in range(5):
+                try:
+                    os.replace(tmp_path, LAST_SCAN_FILE_PATH)
+                    break
+                except PermissionError:
+                    # Windows: a reader holds the file open; retry briefly.
+                    if _attempt == 4:
+                        raise
+                    time.sleep(0.01)
             tmp_path = None
         finally:
             if tmp_path is not None and os.path.exists(tmp_path):
@@ -1028,6 +1168,26 @@ class BYHProtocolHandler:
         'sid': 'rfSystemId',
         # v37: receiver radio, 0 = nRF24, 1 = SX1280 (byh_omni v37+ dongles).
         'rd':  'radio',
+        # byh_omni v44: TX power (dBm at the chip) and RX gain byte, from
+        # rxcfg for receivers that advertise RX_CAP_RADIO_POWER.
+        'txp': 'txPowerDbm',
+        'rxg': 'rxGain',
+        # byh_omni v45 SX1280 link quality (T2): smoothed RSSI in dBm at the
+        # radio chip (after the RFX2401C LNA). d = receiver -> dongle as the
+        # dongle hears it, u = dongle -> receiver as the receiver hears it
+        # (receiver v45+). SNR in dB, LoRa profile only.
+        'rsd': 'rssiDown',
+        'rsu': 'rssiUp',
+        'snd': 'snrDown',
+        'snu': 'snrUp',
+        # byh_omni v45 (RX_CAP_CONFIG_EXT): the SX1280 receiver's regional
+        # TX power cap (dBm at the chip) and link profile index.
+        'pcap': 'powerCapDbm',
+        'sxp': 'sxProfile',
+        # byh_omni v45 (T13): RF config generation in force and the staged
+        # one (rpg is left out when nothing is staged).
+        'rg': 'rfGen',
+        'rpg': 'rfPendingGen',
     }
 
     def _merge_receiver(self, abbr_dict, lmtoffset):
@@ -1190,7 +1350,7 @@ class BYHProtocolHandler:
         BYHProtocolHandler._board_type_column_ready = True
 
     def _persist_rxcfg_to_db(self, ident, fw, bv, ca, fire_dur, bt=None, rf_ch=None, rf_sid=None,
-                             radio=None):
+                             radio=None, tx_power_dbm=None, rx_gain=None):
         """Mirror the receiver-reported config into the Receivers table.
 
         Skips silently if the row doesn't exist (operator may have just
@@ -1234,6 +1394,11 @@ class BYHProtocolHandler:
                     cfg['rf_channel'] = int(rf_ch)
                 if rf_sid is not None:
                     cfg['rf_system_id'] = int(rf_sid)
+                # byh_omni v44 radio power, as the receiver applied it.
+                if tx_power_dbm is not None:
+                    cfg['tx_power_dbm'] = int(tx_power_dbm)
+                if rx_gain is not None:
+                    cfg['rx_gain'] = int(rx_gain)
 
                 # Board type picks the OTA image (os4_receiver vs byh_omni).
                 # An rxcfg without `bt` comes from a dongle that predates
@@ -1371,6 +1536,9 @@ class BYHProtocolHandler:
             self._merge_receiver(msg_obj, lmtoffset=0)
             if 'ch' in msg_obj:
                 self.receivers[ident].setdefault('status', {})['rfChannel'] = msg_obj.get('ch')
+            if 'rg' in msg_obj and 'rpg' not in msg_obj:
+                # v45 (T13): no `rpg` means nothing is staged any more.
+                self.receivers[ident].setdefault('status', {})['rfPendingGen'] = None
             # Stamp lmt with host-now: the rxcfg arrived via the same
             # USB-CDC path as rxupd does for successful TX, so host time
             # is the most accurate "last contact" we have.
@@ -1392,12 +1560,25 @@ class BYHProtocolHandler:
             msg_obj.get('ch'),
             msg_obj.get('sid'),
             msg_obj.get('rd'),
+            msg_obj.get('txp'),
+            msg_obj.get('rxg'),
         )
 
-    def fetch_receiver_config(self, ident, fire_duration_ms=None):
+    def fetch_receiver_config(self, ident, fire_duration_ms=None,
+                              tx_power_dbm=None, rx_gain=None,
+                              power_cap_dbm=None):
         """Send a `rxcfg` command to the dongle. With no args it's a
         pure fetch; pass `fire_duration_ms` to also write a new fire
         pulse width before the receiver sends its CONFIG_RESPONSE.
+
+        `tx_power_dbm` / `rx_gain` (byh_omni v44) set the receiver's radio
+        power; they need a dongle advertising DONGLE_CAP_RADIO_POWER and
+        are skipped for receivers that don't advertise RX_CAP_RADIO_POWER
+        (older firmware would ignore them anyway).
+
+        `power_cap_dbm` (byh_omni v45) sets an SX1280 receiver's regional
+        TX power cap; it needs a dongle advertising DONGLE_CAP_POWER_CAP and
+        is left off for receivers known to be nRF24.
 
         The receiver's response lands asynchronously as a `rxcfg` JSON
         line that process_rxcfg_msg ingests + persists. Returns True if
@@ -1423,6 +1604,43 @@ class BYHProtocolHandler:
                 print(f"fetch_receiver_config: fire_duration_ms {fdv} out of range [50, 5000]")
                 return False
             cmd += f" fd {fdv}"
+        if tx_power_dbm is not None or rx_gain is not None:
+            if not (int(getattr(self.parent, 'dongle_caps', 0) or 0) & DONGLE_CAP_RADIO_POWER):
+                print("fetch_receiver_config: the base firmware can't set radio power")
+                return False
+            rx_caps = (self.receivers[ident].get('status') or {}).get('rxCaps')
+            if rx_caps is not None and not (int(rx_caps) & RX_CAP_RADIO_POWER):
+                print(f"fetch_receiver_config: {ident} firmware can't set radio power")
+                return False
+            try:
+                if tx_power_dbm is not None:
+                    txp = int(tx_power_dbm)
+                    if not (TX_POWER_DBM_MIN <= txp <= TX_POWER_DBM_MAX):
+                        raise ValueError(f"tx_power_dbm {txp} out of range")
+                    cmd += f" txp {txp}"
+                if rx_gain is not None:
+                    rxg = int(rx_gain)
+                    if not (0 <= rxg <= RX_GAIN_MAX):
+                        raise ValueError(f"rx_gain {rxg} out of range")
+                    cmd += f" rxg {rxg}"
+            except (TypeError, ValueError) as e:
+                print(f"fetch_receiver_config: {e}")
+                return False
+        if power_cap_dbm is not None:
+            if not (int(getattr(self.parent, 'dongle_caps', 0) or 0) & DONGLE_CAP_POWER_CAP):
+                print("fetch_receiver_config: the base firmware can't set a power cap")
+                return False
+            try:
+                cap = int(power_cap_dbm)
+            except (TypeError, ValueError):
+                print(f"fetch_receiver_config: bad power_cap_dbm {power_cap_dbm!r}")
+                return False
+            if not (SX_POWER_CAP_DBM_MIN <= cap <= SX_POWER_CAP_DBM_MAX):
+                print(f"fetch_receiver_config: power_cap_dbm {cap} out of range")
+                return False
+            radio = (self.receivers[ident].get('status') or {}).get('radio')
+            if radio is None or int(radio) == 1:
+                cmd += f" pcap {cap}"
         try:
             self.parent.send_serial_command(cmd)
             return True
@@ -1430,7 +1648,9 @@ class BYHProtocolHandler:
             print(f"fetch_receiver_config({ident}): {e}")
             return False
 
-    def fetch_all_receiver_configs(self, fire_duration_ms=None):
+    def fetch_all_receiver_configs(self, fire_duration_ms=None,
+                                   tx_power_dbm=None, rx_gain=None,
+                                   power_cap_dbm=None):
         """Run fetch_receiver_config across every connected receiver.
         Used by the settings-panel "set fire duration for all receivers"
         action and the UI's "refresh everyone" button. Returns the list
@@ -1441,7 +1661,11 @@ class BYHProtocolHandler:
             if not self.receiver_is_connected(ident):
                 results[ident] = False
                 continue
-            ok = self.fetch_receiver_config(ident, fire_duration_ms=fire_duration_ms)
+            ok = self.fetch_receiver_config(
+                ident, fire_duration_ms=fire_duration_ms,
+                tx_power_dbm=tx_power_dbm, rx_gain=rx_gain,
+                power_cap_dbm=power_cap_dbm,
+            )
             results[ident] = ok
             # Light spacing so the dongle's queue doesn't saturate when
             # broadcasting to many receivers. Not needed once the dongle
@@ -1623,6 +1847,30 @@ class BYHProtocolHandler:
                     # firmware just won't include the key (None on parent).
                     if 'ch' in msg_obj:
                         self.parent.current_rf_channel = int(msg_obj['ch'])
+                    # byh_omni v44: the dongle's own radio power. `pwr` was
+                    # SX1280-only before v44; `pcap` / `rxg` are new.
+                    for key, attr in (('pwr', 'dongle_tx_power_dbm'),
+                                      ('pcap', 'dongle_tx_power_cap_dbm'),
+                                      ('rxg', 'dongle_rx_gain'),
+                                      # byh_omni v45 (T8) timing, us: smoothed
+                                      # first-try exchange, slowest exchange and
+                                      # longest loop gap since the last tick.
+                                      ('xus', 'dongle_exch_us'),
+                                      ('xmx', 'dongle_exch_max_us'),
+                                      ('lgx', 'dongle_loop_gap_max_us'),
+                                      # SX1280 link profile in force (T13).
+                                      ('sxp', 'dongle_sx_profile')):
+                        try:
+                            setattr(self.parent, attr,
+                                    int(msg_obj[key]) if key in msg_obj else None)
+                        except (TypeError, ValueError):
+                            setattr(self.parent, attr, None)
+                    # byh_omni v45 (T9): RF2 network key fingerprint;
+                    # null = the base has no key ('none'), absent = older FW.
+                    if 'kfp' in msg_obj:
+                        self.parent.dongle_key_fp = msg_obj['kfp'] or 'none'
+                    else:
+                        self.parent.dongle_key_fp = None
                     # Pipe the dongle's command-queue saturation through to
                     # the UI status bar. `q` is current depth, `qmax` was
                     # added in dongle FW v8 (older firmware just won't
@@ -1682,6 +1930,11 @@ class BYHProtocolHandler:
                     self.parent.mark_state_dirty()
                 elif(msg_type == 'scan_result'):
                     self._handle_scan_result(msg_obj)
+                elif(msg_type == 'rf_switch'):
+                    # v45 (T13): the base's staged RF switch progress.
+                    if hasattr(self.parent, 'on_rf_switch'):
+                        self.parent.on_rf_switch(msg_obj)
+                    self.parent.mark_state_dirty()
                 elif(msg_type == 'ota'):
                     # Per-chunk ack/nack and lifecycle events from the
                     # dongle's flash mode. The driver thread is parked
@@ -2412,6 +2665,20 @@ class BYHProtocolHandler:
         return errors
 
 
+    def _host_suspended(self, detector, allowed_s):
+        """Abort the show if the host was suspended since the detector's last
+        mark. The host cannot know what the field did while it slept, so it
+        stops rather than firing overdue cues. Returns True when aborted."""
+        gap = detector.gap(allowed_s)
+        if gap is None:
+            return False
+        msg = f"Host was suspended during the show ({gap}); show stopped."
+        self.errors.append(msg)
+        self.parent.write_error(msg)
+        self.parent.led_handler.update("error_state", ERR_STATE.DAEMON.value)
+        self._abort_show(msg)
+        return True
+
     def _abort_show(self, reason, send_stop=True):
         """Common exit for every stop / abort branch of run_show()."""
         print(reason)
@@ -2615,6 +2882,7 @@ class BYHProtocolHandler:
         self._send_beat_flash(self.async_load_targets)
 
         print("Waiting on start accept")
+        suspend = _SuspendDetector()
         not_ready_nodes = self.get_async_load_targets_not_with_status('startReady', True)
         nrnct=0
         while(not_ready_nodes):
@@ -2633,8 +2901,11 @@ class BYHProtocolHandler:
                 return
             print("Async nodes have not reported back. Still Waiting on: ")
             print(not_ready_nodes)
+            suspend.mark()
             if self.schedule_stop_event.wait(1):
                 self._abort_show("Schedule stopped while waiting for start accept.")
+                return
+            if self._host_suspended(suspend, 1.0):
                 return
             if(nrnct > 5):
                 print("Nodes not ready, reissuing start command")
@@ -2668,8 +2939,12 @@ class BYHProtocolHandler:
             remaining = show_start_monotonic - time.monotonic()
             if remaining <= 0:
                 break
-            if self.schedule_stop_event.wait(min(3.0, remaining)):
+            wait_s = min(3.0, remaining)
+            suspend.mark()
+            if self.schedule_stop_event.wait(wait_s):
                 self._abort_show("Schedule stopped during countdown.")
+                return
+            if self._host_suspended(suspend, wait_s):
                 return
         self.status = START_SEQUENCE_STEPS.STARTED
         self.parent.led_handler.update("show_run_state", RUN_STATE.RUNNING.value)
@@ -2685,6 +2960,7 @@ class BYHProtocolHandler:
         # the receivers count from.
         start_time_monotonic = show_start_monotonic
         last_write_time = time.monotonic()  # Track last file write time
+        suspend.mark()
 
         for item in self.firing_array:
             delay = item['startTime']  # Convert to MS
@@ -2697,8 +2973,11 @@ class BYHProtocolHandler:
                     if paused_for is None:
                         return
                     pause_offset += paused_for
+                    suspend.mark()
 
                 time.sleep(0.01)  # Check stop event frequently
+                if self._host_suspended(suspend, 0.5):
+                    return
                 self.time_cursor = round((time.monotonic() - start_time_monotonic - pause_offset),2)
 
                 # Overwrite file every second
@@ -2706,7 +2985,13 @@ class BYHProtocolHandler:
                     self.parent.write_time_cursor(self.time_cursor)
                     last_write_time = time.monotonic()
 
+            # Covers an item that was already due when the loop above was
+            # skipped (the suspension happened during the previous fire).
+            if self._host_suspended(suspend, 0.5):
+                return
             self.fire_item(item)
+            if self._host_suspended(suspend, FIRE_ITEM_MAX_S):
+                return
             print(f"Executing scheduled command: {item}")
         print("All commands fired.")
 
@@ -2744,8 +3029,11 @@ class BYHProtocolHandler:
                 if paused_for is None:
                     return
                 pause_offset += paused_for
+                suspend.mark()
 
             time.sleep(0.01)
+            if self._host_suspended(suspend, 0.5):
+                return
             self.time_cursor = round((time.monotonic() - start_time_monotonic - pause_offset), 2)
             if time.monotonic() - last_write_time >= 1:
                 self.parent.write_time_cursor(self.time_cursor)

@@ -132,6 +132,7 @@ _ensure_venv()
 
 
 import argparse  # noqa: E402  (intentional: after _ensure_venv)
+import hashlib   # noqa: E402
 import re        # noqa: E402
 import shutil    # noqa: E402
 import time      # noqa: E402
@@ -697,6 +698,49 @@ def set_rf_and_confirm(port: str, channel: int, system_id: int) -> None:
         log("WARNING: could not confirm the RF settings with GETRF. Verify manually.")
 
 
+# byh_omni v45 (T9): RF2 network key. The host keeps it in
+# $BYH_CONFIG_DIR/rf_network_key (pc_daemon creates it); `--rf-key` takes
+# that file, another file, or the 32 hex digits themselves.
+SETKEY_RE = re.compile(r"(?m)^(?:OK SETKEY KEYFP=([0-9a-f]{4}|none)|(ERR SETKEY.*))\s*$")
+DEFAULT_RF_KEY_FILE = Path(os.environ.get("BYH_CONFIG_DIR", "/config")) / "rf_network_key"
+
+
+def rf_key_fingerprint(hex_key: str) -> str:
+    """Same as rf2::keyFingerprint: SHA-256("byh-rf2-fp" || key), 2 bytes."""
+    return hashlib.sha256(b"byh-rf2-fp" + bytes.fromhex(hex_key)).digest()[:2].hex()
+
+
+def resolve_rf_key(arg: str) -> str:
+    value = arg.strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", value):
+        path = Path(value).expanduser()
+        if value == "auto":
+            path = DEFAULT_RF_KEY_FILE
+        try:
+            value = path.read_text().strip()
+        except OSError as e:
+            raise SystemExit(f"[flash_omni] can't read RF key file {path}: {e}")
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", value):
+        raise SystemExit("[flash_omni] RF key must be 32 hex digits")
+    return value.lower()
+
+
+def set_rf_key_and_confirm(port: str, hex_key: str) -> None:
+    """Store the RF2 network key (SETKEY, no restart) and check the
+    fingerprint the omni reports. The key itself is never printed."""
+    _require_alive(port)
+    want = rf_key_fingerprint(hex_key)
+    m = poll_command(port, f"SETKEY {hex_key}", SETKEY_RE, timeout_s=8.0)
+    if m is None:
+        log("WARNING: omni didn't answer SETKEY (firmware older than byh_omni v45?).")
+    elif m.group(2):
+        log(f"WARNING: omni refused the key: {m.group(2)}")
+    elif m.group(1) == want:
+        log(f"SUCCESS -- omni RF key fingerprint {want}")
+    else:
+        log(f"WARNING: omni reports key fingerprint {m.group(1)}, expected {want}. Verify manually.")
+
+
 def post_flash_confirm_identity(port: str) -> tuple[int | None, str | None, int | None]:
     """After a default (app-only) flash, ask the omni what NODE_ID / IDENT /
     board version it has."""
@@ -760,6 +804,15 @@ def parse_args() -> argparse.Namespace:
         help="RF channel (0-125) and system ID (0-255) to store after flashing "
              "(or alone with --set-rf). Must match the dongle. Default: leave unchanged "
              "(85 / 0 on a fresh omni).",
+    )
+    mode.add_argument(
+        "--set-key", action="store_true",
+        help="do not flash; only store the RF2 network key given with --rf-key (byh_omni v45+).",
+    )
+    p.add_argument(
+        "--rf-key", metavar="KEY|FILE|auto",
+        help="RF2 network key to store after flashing (or alone with --set-key): 32 hex digits, "
+             f"a file holding them, or 'auto' for {DEFAULT_RF_KEY_FILE}. Only its fingerprint is shown.",
     )
     p.add_argument(
         "--force", action="store_true",
@@ -855,9 +908,18 @@ def main() -> int:
         port = args.port or prompt_port()
         set_rf_and_confirm(port, args.rf[0], args.rf[1])
         return 0
+    if args.set_key:
+        if not args.rf_key:
+            raise SystemExit("[flash_omni] --set-key needs --rf-key KEY|FILE|auto")
+        key = resolve_rf_key(args.rf_key)
+        set_rf_key_and_confirm(args.port or prompt_port(), key)
+        return 0
+    key = resolve_rf_key(args.rf_key) if args.rf_key else None   # fail before flashing
     rc = _main(args)
     if rc == 0 and args.rf:
         set_rf_and_confirm(args.port or prompt_port(), args.rf[0], args.rf[1])
+    if rc == 0 and key:
+        set_rf_key_and_confirm(args.port or prompt_port(), key)
     return rc
 
 

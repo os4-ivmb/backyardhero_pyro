@@ -39,6 +39,12 @@
 # overwrites the existing bins (with a warning) -- bump FW_VERSION in the
 # sketch to produce new artifacts alongside the old ones.
 #
+# Radios (byh_omni v45+): the default build is the SX1280-only image
+# ("byh-omni <N> sx1280" in the app descriptor). --dual builds the image that
+# also drives the nRF24 (-DOMNI_FW_NRF24=1, devices/byh_omni/omni_build.h) as
+# byh_omni_v<N>-dual.* and leaves the latest.* symlinks alone. The release
+# workflow builds both and publishes the dual image for nRF24 omnis.
+#
 # Size gate: the build fails if the app image exceeds OMNI_APP_MAX_PCT
 # (default 90) percent of the 1.25 MB OTA app slot, so an image that would
 # leave no room to grow is caught before it ships.
@@ -145,12 +151,29 @@ BOOT_APP0_SRC="$(ls -t ${ARDUINO_ESP32_PARTITIONS_GLOB}/boot_app0.bin 2>/dev/nul
 [[ -n "${BOOT_APP0_SRC}" && -f "${BOOT_APP0_SRC}" ]] || \
   err "couldn't find boot_app0.bin under ${ARDUINO_ESP32_PARTITIONS_GLOB}/"
 
+DUAL=0
+for arg in "$@"; do
+  case "${arg}" in
+    --dual) DUAL=1 ;;
+    *) err "unknown option '${arg}' (only --dual)" ;;
+  esac
+done
+SUFFIX=""
+EXTRA_PROPS=()
+if (( DUAL )); then
+  SUFFIX="-dual"
+  BUILD_DIR="${BUILD_DIR}-dual"
+  EXTRA_PROPS=(--build-property "compiler.cpp.extra_flags=-DOMNI_FW_NRF24=1"
+               --build-property "compiler.c.extra_flags=-DOMNI_FW_NRF24=1")
+  info "building the dual-radio (nRF24 + SX1280) image"
+fi
+
 mkdir -p "${BIN_DIR}" "${BUILD_DIR}"
 
-OUT_APP="${BIN_DIR}/byh_omni_v${FW_VERSION}.bin"
-OUT_BL="${BIN_DIR}/byh_omni_v${FW_VERSION}.bootloader.bin"
-OUT_PT="${BIN_DIR}/byh_omni_v${FW_VERSION}.partitions.bin"
-OUT_BA="${BIN_DIR}/byh_omni_v${FW_VERSION}.boot_app0.bin"
+OUT_APP="${BIN_DIR}/byh_omni_v${FW_VERSION}${SUFFIX}.bin"
+OUT_BL="${BIN_DIR}/byh_omni_v${FW_VERSION}${SUFFIX}.bootloader.bin"
+OUT_PT="${BIN_DIR}/byh_omni_v${FW_VERSION}${SUFFIX}.partitions.bin"
+OUT_BA="${BIN_DIR}/byh_omni_v${FW_VERSION}${SUFFIX}.boot_app0.bin"
 for f in "${OUT_APP}" "${OUT_BL}" "${OUT_PT}" "${OUT_BA}"; do
   if [[ -f "${f}" ]]; then
     info "WARNING: ${f##*/} already exists -- overwriting (bump FW_VERSION to keep both)."
@@ -162,6 +185,7 @@ arduino-cli compile \
   --fqbn "${FQBN}" \
   --build-path "${BUILD_DIR}" \
   --warnings none \
+  ${EXTRA_PROPS[@]+"${EXTRA_PROPS[@]}"} \
   "${SKETCH_DIR}"
 
 APP_SRC="${BUILD_DIR}/byh_omni.ino.bin"
@@ -189,10 +213,12 @@ cp "${BOOT_APP0_SRC}" "${OUT_BA}"
 rm -f "${BIN_DIR}/byh_omni_v${FW_VERSION}_full.bin" \
       "${BIN_DIR}/latest_full.bin"
 
-ln -sfn "$(basename "${OUT_APP}")" "${BIN_DIR}/latest.bin"
-ln -sfn "$(basename "${OUT_BL}")"  "${BIN_DIR}/latest.bootloader.bin"
-ln -sfn "$(basename "${OUT_PT}")"  "${BIN_DIR}/latest.partitions.bin"
-ln -sfn "$(basename "${OUT_BA}")"  "${BIN_DIR}/latest.boot_app0.bin"
+if (( ! DUAL )); then
+  ln -sfn "$(basename "${OUT_APP}")" "${BIN_DIR}/latest.bin"
+  ln -sfn "$(basename "${OUT_BL}")"  "${BIN_DIR}/latest.bootloader.bin"
+  ln -sfn "$(basename "${OUT_PT}")"  "${BIN_DIR}/latest.partitions.bin"
+  ln -sfn "$(basename "${OUT_BA}")"  "${BIN_DIR}/latest.boot_app0.bin"
+fi
 
 bytes() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1"; }
 info "wrote ${OUT_APP##*/} ($(( $(bytes "${OUT_APP}") / 1024 )) KB, app)"

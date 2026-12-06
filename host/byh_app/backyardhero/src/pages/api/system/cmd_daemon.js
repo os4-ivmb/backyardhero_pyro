@@ -113,8 +113,59 @@ const VALIDATORS = {
     if (b.fire_duration_ms !== undefined && b.fire_duration_ms !== null && isNaN(Number(b.fire_duration_ms))) {
       return 'fetch_receiver_config "fire_duration_ms" must be numeric when present';
     }
+    if (b.tx_power_dbm != null && !isInt(Number(b.tx_power_dbm))) {
+      return 'fetch_receiver_config "tx_power_dbm" must be an integer when present';
+    }
+    if (b.rx_gain != null && !isInt(Number(b.rx_gain))) {
+      return 'fetch_receiver_config "rx_gain" must be an integer when present';
+    }
     return null;
   },
+
+  // byh_omni v44: the base's own radio power.
+  set_dongle_radio_power: (b) => {
+    const hasTx = b.tx_power_dbm != null;
+    const hasRx = b.rx_gain != null;
+    if (!hasTx && !hasRx) return 'set_dongle_radio_power needs "tx_power_dbm" and/or "rx_gain"';
+    if (hasTx) {
+      const v = Number(b.tx_power_dbm);
+      if (!isInt(v) || v < -18 || v > 0) return 'set_dongle_radio_power "tx_power_dbm" must be an int -18..0';
+    }
+    if (hasRx) {
+      const v = Number(b.rx_gain);
+      if (!isInt(v) || v < 0 || v > 31) return 'set_dongle_radio_power "rx_gain" must be an int 0..31';
+    }
+    return null;
+  },
+
+  // byh_omni v45 (T9): give the base the host's RF2 network key (USB only;
+  // the daemon reads the key itself, it never passes through here).
+  provision_dongle_key: ok,
+
+  // byh_omni v45: system-wide SX1280 TX power cap (base + receivers).
+  set_radio_power_cap: (b) => {
+    const v = Number(b.cap_dbm);
+    if (!isInt(v) || v < -18 || v > -3) return 'set_radio_power_cap "cap_dbm" must be an int -18..-3';
+    return null;
+  },
+
+  // byh_omni v45 (T13): staged channel / link-profile change.
+  stage_rf_settings: (b) => {
+    const ch = Number(b.channel);
+    const p = Number(b.profile);
+    if (!isInt(ch) || ch < 0 || ch > 100) return 'stage_rf_settings "channel" must be an int 0..100';
+    if (!isInt(p) || p < 0 || p > 3) return 'stage_rf_settings "profile" must be an int 0..3';
+    return null;
+  },
+  commit_rf_switch: (b) => {
+    if (b.delay_ms !== undefined) {
+      const d = Number(b.delay_ms);
+      if (!isInt(d) || d < 600 || d > 10000) return 'commit_rf_switch "delay_ms" must be an int 600..10000';
+    }
+    if (b.force !== undefined && typeof b.force !== 'boolean') return 'commit_rf_switch "force" must be a boolean';
+    return null;
+  },
+  cancel_rf_stage: () => null,
 
   set_rf_channel: (b) => {
     const ch = Number(b.channel);

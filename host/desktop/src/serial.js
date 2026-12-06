@@ -36,7 +36,8 @@ const LIST_PORTS_SNIPPET = [
 
 function listPorts(pythonBin) {
   return new Promise((resolve) => {
-    execFile(pythonBin, ['-c', LIST_PORTS_SNIPPET], { timeout: 8000 }, (err, stdout) => {
+    const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTHONUTF8: '1' };
+    execFile(pythonBin, ['-c', LIST_PORTS_SNIPPET], { timeout: 8000, env, windowsHide: true }, (err, stdout) => {
       if (err) {
         resolve([]);
         return;

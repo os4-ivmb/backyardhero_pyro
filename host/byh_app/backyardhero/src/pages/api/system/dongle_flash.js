@@ -8,6 +8,7 @@ import { ensureHardware } from '@/util/apiGuards';
 // the staging path itself -- important on Docker Desktop / Windows where the
 // native bridge and the WSL2 container share no filesystem.
 import { COMMAND_DIR, STAGING_DIR, STATE_FILE_PATH } from '@/util/paths';
+import { sweepStaging } from '@/util/stagingSweep';
 import { writeCommandFile } from '@/util/commandFile';
 import { imageMismatchError, radioMismatchError } from '@/util/firmwareVersion';
 
@@ -148,6 +149,7 @@ function handleStart(req, res) {
     }
     const jobDir = path.join(STAGING_DIR, `${Date.now()}_dongle`);
     fs.mkdirSync(jobDir, { recursive: true });
+    sweepStaging({ dir: STAGING_DIR, keep: jobDir });
 
     const stagedPath = path.join(jobDir, 'app.bin');
     fs.writeFileSync(stagedPath, image);

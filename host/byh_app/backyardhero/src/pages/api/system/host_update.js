@@ -88,6 +88,8 @@ function readUpdaterStatus() {
       available_version: s.available_version ?? null,
       progress_pct: typeof s.progress_pct === 'number' ? s.progress_pct : null,
       error: s.error ?? null,
+      message: s.message ?? null,
+      download_url: s.download_url ?? null,
       checked_at: s.checked_at ?? null,
     };
   } catch {

@@ -15,14 +15,18 @@
 //   * In hub mode the host link is a WebSocket served over a WiFi AP
 //     (omni_hub.cpp) instead of USB serial.
 
+#include "omni_build.h"
 #include "omni_dongle.h"
 #include "omni_hub.h"
 #include "omni_pins.h"
 #include "omni_sx.h"
+#include "omni_radio_power.h"
+#include "omni_proto_ext.h"
 
 #include <SPI.h>
 #include <RF24.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>   // esp_restart() for the host-requested soft reboot
 #include <esp_timer.h>
@@ -52,7 +56,11 @@ OmniDongleConfig dcfg;
 // See BOARD_TYPE_* in byh_omni.ino: an omni acting as dongle is type 1.
 #define DONGLE_BOARD_TYPE 1
 // v37: the radio this board drives (OMNI_RADIO_NRF24 / OMNI_RADIO_SX1280).
+#if OMNI_FW_NRF24
 static inline bool isSx() { return dcfg.radio == OMNI_RADIO_SX1280; }
+#else
+static inline bool isSx() { return true; }   // SX1280-only image (omni_version.h)
+#endif
 
 // ---------------------------------------------------------------------------
 // Host link: everything the dongle prints goes through `Host`. Over USB it
@@ -305,6 +313,8 @@ enum MessageType {
 // new field slots in ReceiverConfigSetMessage; the receiver dispatch is
 // msgSize-checked so older firmware just ignores trailing bytes.
 #define CFG_FLAG_SET_FIRE_DURATION 0x01
+#define CFG_FLAG_SET_TX_POWER      0x02   // v44: ReceiverConfigSetMessageV44.tx_power_dbm
+#define CFG_FLAG_SET_RX_GAIN       0x04   // v44: ReceiverConfigSetMessageV44.rx_gain
 
 struct ManualFireMessage {
   uint8_t type;
@@ -416,6 +426,7 @@ struct ReceiverStatusMessage {
 #define RX_CAP_RF_CONFIG    0x04   // reserved[4] channel, reserved[5] system ID
 #define RX_CAP_RADIO_KIND   0x08   // v37: reserved[6] = radio (0 nRF24, 1 SX1280)
 #define RX_CAP_BIG_FRAMES   0x10   // v37: SHOW_LOADN up to 24 cues, OTA_DATA2 / OTA_QUERY
+#define RX_CAP_RADIO_POWER  0x40   // v44: settable TX power / RX gain; reserved[2] / [7]
 // v37: an SX1280 frame carries up to 24 SHOW_LOADN cues ((122 - 2) / 5).
 #define SHOW_LOADN_MAX_CUES_BIG 24
 static_assert(sizeof(ReceiverStatusMessage) == 32, "receiver status wire layout changed");
@@ -428,6 +439,15 @@ struct ReceiverConfigSetMessage {
   uint8_t  type;              // RECEIVER_CONFIG_QUERY
   uint8_t  flags;             // bit 0: SET_FIRE_DURATION
   uint16_t fire_duration_ms;  // applied when flags & CFG_FLAG_SET_FIRE_DURATION
+} __attribute__((packed));
+
+// v44: with radio power. Sent only when a power flag is set, so receivers
+// get the short form otherwise (older ones accept either: they size-check
+// with >=).
+struct ReceiverConfigSetMessageV44 {
+  ReceiverConfigSetMessage base;
+  int8_t   tx_power_dbm;      // dBm at the chip (omni_radio_power.h)
+  uint8_t  rx_gain;           // RX gain byte (omni_radio_power.h)
 } __attribute__((packed));
 
 // receiver -> dongle: piggybacks in the same ACK FIFO as
@@ -444,7 +464,9 @@ struct ReceiverConfigResponseMessage {
   uint16_t fireDurationMs;    // currently-effective fire pulse width (ms)
   uint8_t  reserved[8];       // reserved[0] = v30 nodeID high byte
                               // reserved[1] = board type (0 dedicated, 1 omni)
+                              // reserved[2] = v44 TX power, int8 dBm (RX_CAP_RADIO_POWER)
                               // reserved[3] = capability bits (RX_CAP_*)
+                              // reserved[7] = v44 RX gain byte (RX_CAP_RADIO_POWER)
 } __attribute__((packed));
 
 static_assert(sizeof(ReceiverConfigResponseMessage) == 17, "config response wire layout changed");
@@ -541,6 +563,26 @@ struct ReceiverInfo {
   // the host can show and persist them.
   uint8_t rxRfChannel;
   uint8_t rxRfSystemId;
+  // v44: the receiver's TX power (dBm at the chip) and RX gain byte (valid
+  // with RX_CAP_RADIO_POWER).
+  int8_t  rxTxPowerDbm;
+  uint8_t rxRxGain;
+  // v45: config extension (valid with RX_CAP_CONFIG_EXT, omni_proto_ext.h).
+  bool    extValid;
+  int8_t  rxPowerCapDbm;
+  uint8_t rxProfile;
+  uint8_t rxRfGen;          // RF config generation in force (T13)
+  uint8_t rxRfPendingGen;   // staged generation, RF_STAGE_CLEAR = none
+  // v45 link quality (SX1280 only, T2). Smoothed RSSI at the chip in dBm x4
+  // (exponential, 1/4 weight per sample): down = replies as this dongle
+  // hears them, up = requests as the receiver hears them (receivers v45+).
+  // SNR is the last sample, dB x4, LoRa only. SX_LQ_NONE = not measured.
+  int16_t lqRssiDown4;
+  int16_t lqRssiUp4;
+  int8_t  lqSnrDown4;
+  int8_t  lqSnrUp4;
+  bool    lqDownValid;
+  bool    lqUpValid;
 
   uint8_t consecutiveFailures;
 
@@ -678,6 +720,12 @@ struct QueuedCommand {
   // 0 means a pure fetch.
   uint8_t  cfg_flags;
   uint16_t cfg_fire_duration_ms;
+  int8_t   cfg_tx_power_dbm;    // v44: CFG_FLAG_SET_TX_POWER
+  uint8_t  cfg_rx_gain;         // v44: CFG_FLAG_SET_RX_GAIN
+  int8_t   cfg_power_cap_dbm;   // v45: CFG_FLAG_SET_POWER_CAP
+  uint8_t  cfg_stage_gen;       // v45: CFG_FLAG_STAGE_RF
+  uint8_t  cfg_stage_ch;
+  uint8_t  cfg_stage_prof;
 
   // For BEAT_FLASH.
   uint16_t beat_showId;
@@ -861,11 +909,30 @@ uint64_t lastPrintTime = 0;
 char serialLineBuffer[SERIAL_BUFFER_SIZE];
 uint16_t serialBufferIndex = 0;
 
-// Pins and PA level depend on the omni board version; set in setup().
+// Pins depend on the omni board version; set in setup().
 RF24 radio;
 uint8_t rfCePin = RF24_CE_PIN_V6_PLUS;
 uint8_t rfCsnPin = RF24_CSN_PIN_V6_PLUS;
-rf24_pa_dbm_e rfPaLevel = RF24_PA_MAX;
+
+// v44: radio power (omni_radio_power.h). nrfPowerNow is the nRF24 TX power
+// in dBm (NRF_PWR_UNSET = the board's default level, pre-v6 HIGH else MAX);
+// the SX1280's is sxPowerNow. rxGainRaw is the RX gain byte as stored.
+// Set from NVS at boot and by the host's `rf_pwr` / `rf_rxg` JSON keys,
+// which also persist them.
+static int8_t  nrfPowerNow = NRF_PWR_UNSET;
+static uint8_t rxGainRaw   = RF_RXG_UNSET;
+static inline uint8_t rxGainNow() { return omniSanitizeRxGain(rxGainRaw, isSx()); }
+static inline int8_t nrfPowerAppliedDbm() {
+  return omniNrfLevelDbm(omniNrfLevel(nrfPowerNow, dcfg.boardVersion));
+}
+void saveRadioPowerToNvs(bool tx, bool rx);
+void saveLinkConfigToNvs();
+// nRF24 only; the dongle sits in standby (radioEnterTx) between frames, where
+// register writes are allowed.
+static void applyNrfPower() {
+  radio.setPALevel(omniNrfLevel(nrfPowerNow, dcfg.boardVersion),
+                   (rxGainNow() & RF_RXG_BOOST) != 0);
+}
 
 // RF24 addressing (Star Topology):
 // Master listens on pipe 0 at masterReadAddress(); receivers each listen on
@@ -987,7 +1054,10 @@ static inline void radioEnterRx() { radio.startListening(); radioListening = tru
 #define DONGLE_CAPS_BCAST       0x04   // `bcast <op> <showId> <at>` (T27)
 #define DONGLE_CAPS_SX_OTA      0x08   // v37: SX1280 radio, `flash_data` chunks up to `otamax`
 #define DONGLE_CAPS_BEAT_FLASH  0x10   // v38: `beatflash IDENT <showId> <firstMs> <intervalMs> <count> <rep>`
+#define DONGLE_CAPS_RADIO_POWER 0x20   // v44: JSON rf_pwr / rf_rxg, `rxcfg ... txp / rxg`; status pwr / pcap / rxg
                                        // (0x08 on main's nRF24 omni v37, taken here)
+#define DONGLE_CAPS_RF_STAGE   0x80   // v45: `rxcfg ... sgen/sch/sprof`, `rfswitch`; rxcfg rg / rpg
+#define DONGLE_CAPS_POWER_CAP  0x40   // v45: JSON rf_pwr_cap persists; `rxcfg ... pcap`; rxcfg pcap / sxp
 uint16_t pendingSeq = 0;
 uint8_t  cmdResult = CMD_HANDLED;
 
@@ -1233,34 +1303,80 @@ void parseLedJSON(const String& json) {
   if (retryChanged) invalidateRetryPolicy();
 
   bool rfChanged = false;
+  bool linkChanged = false;   // v45: channel / system ID / profile / cap, persisted
   if (doc.containsKey("rf_channel")) {
     uint8_t newCh = doc["rf_channel"].as<uint8_t>();
-    if (newCh <= 125 && newCh != rfChannel) { rfChannel = newCh; rfChanged = true; }
+    if (newCh <= 125 && newCh != rfChannel) { rfChannel = newCh; rfChanged = linkChanged = true; }
   }
   if (doc.containsKey("rf_system_id")) {
     uint8_t newSid = doc["rf_system_id"].as<uint8_t>();
-    if (newSid != rfSystemId) { rfSystemId = newSid; rfChanged = true; }
+    if (newSid != rfSystemId) { rfSystemId = newSid; rfChanged = linkChanged = true; }
   }
   // v37 SX1280 link settings (ignored on the nRF24). The profile must match
   // the receivers' (SETSX), like the channel. Power is clamped centrally.
   if (doc.containsKey("rf_profile")) {
     uint8_t v = doc["rf_profile"].as<uint8_t>();
-    if (v < omni_sx::PROFILE_COUNT && v != sxProfileNow) { sxProfileNow = v; rfChanged = true; }
+    if (v < omni_sx::PROFILE_COUNT && v != sxProfileNow) { sxProfileNow = v; rfChanged = linkChanged = true; }
   }
   if (doc.containsKey("rf_pwr_cap")) {
     int v = constrain(doc["rf_pwr_cap"].as<int>(), -50, 50);
     int8_t c = omni_sx::clampPower((int8_t)v, SX_PWR_HARD_MAX_DBM);
-    if (c != sxPowerCapNow) { sxPowerCapNow = c; rfChanged = true; }
+    if (c != sxPowerCapNow) { sxPowerCapNow = c; rfChanged = linkChanged = true; }
   }
+  // v44: rf_pwr (dBm at the chip) and rf_rxg (RX gain byte) apply to both
+  // radios and persist in NVS (omni_radio_power.h). An nRF24 request maps to
+  // the nearest PA level.
+  bool pwrSet = false, rxgSet = false;
   if (doc.containsKey("rf_pwr")) {
     int8_t v = (int8_t)constrain(doc["rf_pwr"].as<int>(), -50, 50);
-    if (v != sxPowerNow) { sxPowerNow = v; rfChanged = true; }
+    if (isSx()) {
+      if (v != sxPowerNow) { sxPowerNow = v; rfChanged = true; pwrSet = true; }
+    } else {
+      int8_t lv = omniNrfLevelDbm(omniNrfLevel(v, dcfg.boardVersion));
+      if (lv != nrfPowerNow) { nrfPowerNow = lv; rfChanged = true; pwrSet = true; }
+    }
+  }
+  if (doc.containsKey("rf_rxg")) {
+    uint8_t g = omniSanitizeRxGain((uint8_t)constrain(doc["rf_rxg"].as<int>(), 0, 255), isSx());
+    if (g != rxGainRaw) { rxGainRaw = g; rfChanged = true; rxgSet = true; }
   }
   if (isSx()) sxPowerNow = omni_sx::clampPower(sxPowerNow, sxPowerCapNow);
+  if (pwrSet || rxgSet) saveRadioPowerToNvs(pwrSet, rxgSet);
+  if (linkChanged) saveLinkConfigToNvs();
   if (rfChanged) {
     applyRfConfig();
     if (dcfg.hubMode) noteHubNrfChannel();
   }
+}
+
+// v44: persist the dongle's own radio power (same keys as the receiver role,
+// so a board keeps its setting across roles).
+void saveRadioPowerToNvs(bool tx, bool rx) {
+  Preferences p;
+  if (!p.begin(OMNI_NVS_NAMESPACE, false)) return;
+  if (tx) {
+    if (isSx()) p.putChar(OMNI_NVS_KEY_SX_PWR, sxPowerNow);
+    else        p.putChar(OMNI_NVS_KEY_NRF_PWR, nrfPowerNow);
+  }
+  if (rx) p.putUChar(OMNI_NVS_KEY_RF_RXG, rxGainRaw);
+  p.end();
+}
+
+// v45: persist the link settings the host sets (channel, system ID and, on
+// the SX1280, profile, power cap and the TX power as clamped to it), so a
+// dongle that reboots mid-show comes back on the fleet's channel instead of
+// the compiled-in default. Same keys as the receiver role (byh_omni.ino).
+void saveLinkConfigToNvs() {
+  Preferences p;
+  if (!p.begin(OMNI_NVS_NAMESPACE, false)) return;
+  if (p.getUChar("rf_ch", 0xFF) != rfChannel)  p.putUChar("rf_ch", rfChannel);
+  if (p.getUChar("rf_sid", 0xFF) != rfSystemId) p.putUChar("rf_sid", rfSystemId);
+  if (isSx()) {
+    p.putUChar("sx_prof", sxProfileNow);
+    p.putChar("sx_pcap", sxPowerCapNow);
+    p.putChar(OMNI_NVS_KEY_SX_PWR, sxPowerNow);
+  }
+  p.end();
 }
 
 // Hub mode only: remember the host's nRF channel so the next boot can place
@@ -1273,7 +1389,7 @@ void noteHubNrfChannel() {
   if (abs(apMhz - nrfMhz) < 12) {
     StaticJsonDocument<192> d;
     d["type"] = "hub_warn";
-    d["msg"] = "nRF channel overlaps the WiFi AP; reboot the hub to move the AP";
+    d["msg"] = "RF channel overlaps the WiFi AP; reboot the hub to move the AP";
     d["rf_channel"] = ch;
     d["ap_channel"] = omni_hub::apChannel();
     serializeJson(d, Host);
@@ -1563,6 +1679,21 @@ static inline uint16_t receiverRetryAvgX10(const ReceiverInfo* r) {
   return (uint16_t)(((uint32_t)r->retryAvg16 * 10U + 8U) / 16U);
 }
 
+// v45 link quality keys (T2), shared by rxupd and the status slice:
+// rsd / rsu = smoothed RSSI dBm at the chip (down = receiver -> dongle,
+// up = dongle -> receiver), snd / snu = SNR dB (LoRa only).
+static void addLinkQuality(JsonObject o, const ReceiverInfo* r) {
+  if (r->lqDownValid) o["rsd"] = (int)((r->lqRssiDown4 - 2) / 4);
+  if (r->lqUpValid)   o["rsu"] = (int)((r->lqRssiUp4 - 2) / 4);
+  if (r->lqDownValid && r->lqSnrDown4 != SX_LQ_NONE) o["snd"] = r->lqSnrDown4 / 4.0f;
+  if (r->lqUpValid && r->lqSnrUp4 != SX_LQ_NONE)     o["snu"] = r->lqSnrUp4 / 4.0f;
+}
+
+static inline int16_t lqSmooth(int16_t avg4, bool valid, int8_t sample) {
+  int16_t x4 = (int16_t)sample * 4;
+  return valid ? (int16_t)(avg4 + (x4 - avg4) / 4) : x4;
+}
+
 // Stream a single-receiver update line to the host the instant we have
 // fresh data. This collapses the 0..1s latency that the per-second status
 // dump used to impose. Field names match the per-second `receivers[]`
@@ -1611,7 +1742,7 @@ void emitRxUpd(const ReceiverInfo* r, bool includeFreshLatency) {
     rw->lastEmitContinuity[j] = rw->continuity[j];
   }
 
-  StaticJsonDocument<256> d;
+  StaticJsonDocument<384> d;
   d["type"] = "rxupd";
   d["i"]    = r->ident;
   d["n"]    = r->nodeID;
@@ -1631,6 +1762,7 @@ void emitRxUpd(const ReceiverInfo* r, bool includeFreshLatency) {
   // the capability the host can't tell "not playing" from "unknown" (T12).
   if (r->caps & RX_CAP_STATUS_FLAGS) d["pf"] = r->stateFlags;
   d["rt"] = receiverRetryAvgX10(r);
+  addLinkQuality(d.as<JsonObject>(), r);
   JsonArray ca = d.createNestedArray("c");
   for (uint8_t j = 0; j < CONTINUITY_INDEX_CT; j++) ca.add(r->continuity[j]);
   serializeJson(d, Host);
@@ -1738,6 +1870,17 @@ void emitRxCfg(const ReceiverInfo* r) {
     d["ch"]  = r->rxRfChannel;
     d["sid"] = r->rxRfSystemId;
   }
+  if (r->caps & RX_CAP_RADIO_POWER) {
+    d["txp"] = r->rxTxPowerDbm;
+    d["rxg"] = r->rxRxGain;
+  }
+  // v45: SX1280 power cap and link profile (RX_CAP_CONFIG_EXT).
+  if (r->extValid && r->radio == OMNI_RADIO_SX1280) {
+    d["pcap"] = r->rxPowerCapDbm;
+    d["sxp"]  = r->rxProfile;
+    d["rg"]   = r->rxRfGen;
+    if (r->rxRfPendingGen != RF_STAGE_CLEAR) d["rpg"] = r->rxRfPendingGen;
+  }
   d["t"]    = r->lastMessageTime;
   serializeJson(d, Host);
   Host.write('\n');
@@ -1779,6 +1922,8 @@ ReceiverInfo* ingestConfigResponse(const uint8_t* buf, uint8_t len, uint64_t now
   r->caps              = cr->reserved[3];
   r->rxRfChannel       = cr->reserved[4];
   r->rxRfSystemId      = cr->reserved[5];
+  r->rxTxPowerDbm      = (int8_t)cr->reserved[2];
+  r->rxRxGain          = cr->reserved[7];
   // A receiver that answers uses this dongle's radio; older firmware
   // doesn't say so explicitly.
   r->radio             = (r->caps & RX_CAP_RADIO_KIND) ? cr->reserved[6] : (uint8_t)dcfg.radio;
@@ -1786,6 +1931,18 @@ ReceiverInfo* ingestConfigResponse(const uint8_t* buf, uint8_t len, uint64_t now
   r->noBoardsDetected  = cr->noBoardsDetected;
   r->cuesAvailable     = cr->cuesAvailable;
   r->fireDurationMs    = cr->fireDurationMs;
+  r->extValid          = false;
+  if ((r->caps & RX_CAP_CONFIG_EXT) && len >= RECEIVER_CONFIG_RESPONSE_EXT_LEN) {
+    const ReceiverConfigExt* ext =
+        (const ReceiverConfigExt*)(buf + RECEIVER_CONFIG_RESPONSE_LEN);
+    if (ext->ver >= 1) {
+      r->extValid      = true;
+      r->rxPowerCapDbm = ext->powerCapDbm;
+      r->rxProfile     = ext->profile;
+      r->rxRfGen        = ext->rfConfigGen;
+      r->rxRfPendingGen = ext->rfPendingGen;
+    }
+  }
   r->lastMessageTime   = now;
   emitRxCfg(r);
   return r;
@@ -1819,6 +1976,7 @@ static omni_sx::Config sxConfigNow() {
   c.profile     = sxProfileNow;
   c.powerDbm    = sxPowerNow;
   c.powerCapDbm = sxPowerCapNow;
+  c.rxGain      = rxGainNow();
   return c;
 }
 
@@ -1831,7 +1989,7 @@ void softRadioRecovery() {
   radio.setChannel(rfChannel);
   invalidateRetryPolicy();
   setRetryPolicy(rfArcCmd);
-  radio.setPALevel(rfPaLevel);
+  applyNrfPower();
   radio.setDataRate(RF24_250KBPS);
   radio.setCRCLength(RF24_CRC_16);
   radio.setAutoAck(true);
@@ -1852,6 +2010,7 @@ void applyRfConfig() {
   if (isSx()) { omni_sx::reconfigure(sxConfigNow()); return; }
   radioEnterTx();
   radio.setChannel(rfChannel);
+  applyNrfPower();
   // The reading pipe is kept for legacy unsolicited frames, but the dongle
   // stays in TX mode (see radioEnterTx).
   radio.openReadingPipe(0, masterReadAddress());
@@ -1869,6 +2028,10 @@ void applyRfConfig() {
 // Output is a single JSON line so the host can parse one read.
 void runRadioScan(uint16_t passes, uint8_t chStart, uint8_t chEnd) {
   if (chEnd > 125) chEnd = 125;
+  // v45: clamp to what the SX1280 tunes BEFORE sizing the result. The old
+  // clamp came after nCh, so channels 101..125 were reported with 0 hits and
+  // the host recommended one of them (the SX1280 maps those to ch 85).
+  if (isSx() && chEnd > SX_CH_MAX) chEnd = SX_CH_MAX;
   if (chStart > chEnd) chStart = chEnd;
   if (passes == 0) passes = 1;
   if (passes > 50) passes = 50;  // hard cap to keep scan under ~1.2s
@@ -1877,6 +2040,9 @@ void runRadioScan(uint16_t passes, uint8_t chStart, uint8_t chEnd) {
   // Per-channel hit count buffer. 126 * uint16_t = 252B max — fine on stack.
   uint16_t hits[126];
   for (uint16_t i = 0; i < nCh; i++) hits[i] = 0;
+  // v45 SX1280: per-channel RSSI, average and peak over the passes (T3).
+  static float rssiSum[SX_CH_MAX + 1];
+  static float rssiPeak[SX_CH_MAX + 1];
 
   uint64_t startMs = millis();
 
@@ -1884,10 +2050,13 @@ void runRadioScan(uint16_t passes, uint8_t chStart, uint8_t chEnd) {
     // v37 SX1280: instantaneous RSSI per channel instead of the nRF24 RPD
     // latch; a "hit" is a reading above the nRF24 RPD threshold (~-64 dBm
     // at the chip) minus the LNA gain, so the numbers stay comparable.
-    if (chEnd > 100) chEnd = 100;   // 2400..2500 MHz
+    for (uint16_t i = 0; i < nCh; i++) { rssiSum[i] = 0.0f; rssiPeak[i] = -127.0f; }
     for (uint16_t p = 0; p < passes; p++) {
-      for (uint16_t i = 0; i < nCh && (uint16_t)(chStart + i) <= chEnd; i++) {
-        if (omni_sx::sampleRssi(chStart + i, 200) > -80.0f) hits[i]++;
+      for (uint16_t i = 0; i < nCh; i++) {
+        float v = omni_sx::sampleRssi(chStart + i, 200);
+        rssiSum[i] += v;
+        if (v > rssiPeak[i]) rssiPeak[i] = v;
+        if (v > -80.0f) hits[i]++;
       }
       esp_task_wdt_reset();
     }
@@ -1927,7 +2096,10 @@ void runRadioScan(uint16_t passes, uint8_t chStart, uint8_t chEnd) {
   doc["passes"]      = passes;
   doc["ch_start"]    = chStart;
   doc["ch_end"]      = chEnd;
-  doc["current_ch"]  = rfChannel;
+  doc["current_ch"]  = isSx() ? omni_sx::appliedChannel() : rfChannel;
+  // v45: radio, so the host knows the tunable range and whether `avg` /
+  // `pk` (dBm at the chip, SX1280 only) are present.
+  doc["rd"]          = (uint8_t)dcfg.radio;
   doc["started_ms"]  = startMs;
   doc["duration_ms"] = durMs;
   JsonArray arr = doc.createNestedArray("results");
@@ -1935,6 +2107,10 @@ void runRadioScan(uint16_t passes, uint8_t chStart, uint8_t chEnd) {
     JsonObject o = arr.createNestedObject();
     o["ch"]   = chStart + i;
     o["hits"] = hits[i];
+    if (isSx()) {
+      o["avg"] = (int)lroundf(rssiSum[i] / (float)passes);
+      o["pk"]  = (int)lroundf(rssiPeak[i]);
+    }
   }
   String out;
   serializeJson(doc, out);
@@ -1974,6 +2150,14 @@ static void sxStampClockSync(uint8_t* payload, uint8_t len) {
   memcpy(payload + 1, &stamp, sizeof(stamp));
 }
 
+// Link quality of the last successful SX exchange (radioExchange), read by
+// sendCommandFrame into the receiver's entry.
+static omni_sx::TxResult lastSxResult;
+// v45 (T8) timing telemetry, in the status tick: xus = smoothed time of a
+// first-try exchange (us, 1/8 weight), xmx = slowest exchange and lgx =
+// longest gap between loop() passes since the previous tick (us).
+static uint32_t exchUsAvg = 0, exchUsMax = 0, loopGapMaxUs = 0;
+
 // v37: software retry spacing on the SX1280, us. The reply window itself
 // is sized from the profile's time on air (omni_sx).
 #define SX_RETRY_GAP_US 300
@@ -1994,6 +2178,7 @@ static bool radioExchange(uint16_t nodeID, const void* msg, uint8_t msgLen, uint
     *txEndUs = esp_timer_get_time();
     sxStampClock = false;
     *arcOut = tr.tries > 0 ? (uint8_t)(tr.tries - 1) : 0;
+    lastSxResult = tr;
     if (ok && tr.replyLen > 0) *updatedOut = ingestAckPayload(reply, tr.replyLen, now);
     return ok;
   }
@@ -2072,6 +2257,9 @@ bool sendCommandFrame(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t
   if (ok) {
     globalFailStreak = 0;
     globalFailMultiNode = false;
+    uint32_t exchUs = (uint32_t)(txEndUs - txStartUs);
+    if (arc == 0) exchUsAvg = exchUsAvg ? exchUsAvg - exchUsAvg / 8 + exchUs / 8 : exchUs;
+    if (exchUs > exchUsMax) exchUsMax = exchUs;
     uint32_t latency = (uint32_t)((txEndUs - txStartUs + 500) / 1000);
     latencies[latencyNextIndex] = latency;
     latencyNextIndex = (latencyNextIndex + 1) % MAX_LATENCY_SAMPLES;
@@ -2089,6 +2277,19 @@ bool sendCommandFrame(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t
       r->skipRounds = 0;
       // Moving average of auto-retries per delivered frame, x16 (T13).
       r->retryAvg16 = r->retryAvg16 - r->retryAvg16 / 8 + arc * 2;
+      if (isSx()) {
+        const omni_sx::TxResult& tr = lastSxResult;
+        if (tr.rssiDown != SX_LQ_NONE) {
+          r->lqRssiDown4 = lqSmooth(r->lqRssiDown4, r->lqDownValid, tr.rssiDown);
+          r->lqSnrDown4 = tr.snrDown4;
+          r->lqDownValid = true;
+        }
+        if (tr.rssiUp != SX_LQ_NONE) {
+          r->lqRssiUp4 = lqSmooth(r->lqRssiUp4, r->lqUpValid, tr.rssiUp);
+          r->lqSnrUp4 = tr.snrUp4;
+          r->lqUpValid = true;
+        }
+      }
     }
     // Emit AFTER the latency/success bookkeeping so the just-arrived
     // sample is what the host sees. Prefer the pointer the ACK actually
@@ -2256,12 +2457,29 @@ bool sendGenericTimed(uint16_t nodeID, uint8_t commandType, uint64_t at, uint64_
 //
 // If the follow-up is lost, configQueryPending stays set and the next poll
 // slot for the receiver re-issues the query.
-bool sendConfigQuery(uint16_t nodeID, uint8_t flags, uint16_t fire_dur_ms, uint64_t now) {
-  ReceiverConfigSetMessage q;
+bool sendConfigQuery(uint16_t nodeID, uint8_t flags, uint16_t fire_dur_ms,
+                     int8_t txPowerDbm, uint8_t rxGain, int8_t powerCapDbm,
+                     uint8_t stageGen, uint8_t stageCh, uint8_t stageProf,
+                     uint64_t now) {
+  ReceiverConfigSetMessageV45 q;
   q.type = RECEIVER_CONFIG_QUERY;
   q.flags = flags;
   q.fire_duration_ms = fire_dur_ms;
-  return sendCommandFrame(nodeID, &q, sizeof(q), now);
+  q.tx_power_dbm = txPowerDbm;
+  q.rx_gain = rxGain;
+  q.power_cap_dbm = powerCapDbm;
+  q.stage_gen = stageGen;
+  q.stage_channel = stageCh;
+  q.stage_profile = stageProf;
+  // The shortest form that carries every field being set: v45 for the power
+  // cap, v44 for radio power, otherwise the original 4 bytes. A receiver
+  // older than v45 ignores flag 0x08 and the extra byte.
+  uint8_t len = sizeof(ReceiverConfigSetMessage);
+  if (flags & (CFG_FLAG_SET_TX_POWER | CFG_FLAG_SET_RX_GAIN))
+    len = sizeof(ReceiverConfigSetMessageV44);
+  if (flags & CFG_FLAG_SET_POWER_CAP) len = CFG_V45_PCAP_LEN;
+  if (flags & CFG_FLAG_STAGE_RF) len = CFG_V45_STAGE_LEN;
+  return sendCommandFrame(nodeID, &q, len, now);
 }
 
 // 433 MHz Bilusocn TX path (unchanged).
@@ -2584,7 +2802,7 @@ void otaReassertRadioConfig(rf24_datarate_e rate) {
   radio.flush_rx();
   radio.setChannel(rfChannel);
   radio.setDataRate(rate);
-  radio.setPALevel(rfPaLevel);
+  applyNrfPower();
   invalidateRetryPolicy();
   applyRetries(RF_OTA_ARD, RF_OTA_ARC);
   radio.setCRCLength(RF24_CRC_16);
@@ -3647,6 +3865,10 @@ bool sendBroadcastControl(uint8_t op, uint16_t showId, uint64_t at) {
   BroadcastControlMessage m;
   m.type = BCAST_CONTROL;
   m.op = op;
+  // Start from a random seq after boot so the first broadcast can't repeat
+  // the last one before a reboot (receivers also expire seqs after 2s, T1).
+  static bool bcastSeqSeeded = false;
+  if (!bcastSeqSeeded) { bcastSeq = (uint8_t)esp_random(); bcastSeqSeeded = true; }
   m.seq = ++bcastSeq;
   m.showId = showId;
   m.at = at;
@@ -3664,6 +3886,64 @@ void serviceBroadcastRepeat() {
   if (bcastRepeatDueMs == 0 || (int32_t)(millis() - bcastRepeatDueMs) < 0) return;
   bcastRepeatDueMs = 0;
   sendBroadcastFrame(bcastPending);
+}
+
+// v45 (T13): staged RF switch. `rfswitch <gen> <ch> <prof> <delayMs>`
+// broadcasts RF_SWITCH about every RF_SWITCH_REPEAT_MS, each copy carrying
+// the time left, so receivers that staged <gen> (rxcfg ... sgen/sch/sprof)
+// switch together. At the deadline the base moves too, saves the new link
+// config and reports {"type":"rf_switch"}. Receivers that don't hear the
+// base on the new settings within RF_SWITCH_PROBATION_MS go back; the host
+// can then return everyone by staging and switching to the old settings.
+#define RF_SWITCH_REPEAT_MS 120
+static bool     rfSwitchActive = false;
+static uint32_t rfSwitchAtMs = 0, rfSwitchNextTxMs = 0;
+static RfSwitchMessage rfSwitchMsg;
+
+static bool startRfSwitch(uint8_t gen, uint8_t ch, uint8_t prof, uint16_t delayMs) {
+  if (!isSx() || gen == RF_STAGE_CLEAR || ch > 125 || prof >= omni_sx::PROFILE_COUNT) return false;
+  if (delayMs < RF_SWITCH_MIN_DELAY_MS || delayMs > RF_SWITCH_MAX_DELAY_MS) return false;
+  rfSwitchMsg.type = RF_SWITCH;
+  rfSwitchMsg.gen = gen;
+  rfSwitchMsg.channel = ch;
+  rfSwitchMsg.profile = prof;
+  rfSwitchAtMs = millis() + delayMs;
+  rfSwitchNextTxMs = millis();
+  rfSwitchActive = true;
+  return true;
+}
+
+static void emitRfSwitch(const char* phase) {
+  JsonDocument d;
+  d["type"] = "rf_switch";
+  d["phase"] = phase;
+  d["gen"] = rfSwitchMsg.gen;
+  d["ch"] = rfSwitchMsg.channel;
+  d["sxp"] = rfSwitchMsg.profile;
+  serializeJson(d, Host);
+  Host.write('\n');
+}
+
+void serviceRfSwitchBroadcast() {
+  if (!rfSwitchActive) return;
+  uint32_t now = millis();
+  int32_t left = (int32_t)(rfSwitchAtMs - now);
+  if (left <= 0) {
+    rfSwitchActive = false;
+    rfChannel = rfSwitchMsg.channel;
+    sxProfileNow = rfSwitchMsg.profile;
+    applyRfConfig();
+    saveLinkConfigToNvs();
+    if (dcfg.hubMode) noteHubNrfChannel();
+    emitRfSwitch("done");
+    return;
+  }
+  if ((int32_t)(now - rfSwitchNextTxMs) < 0) return;
+  rfSwitchNextTxMs = now + RF_SWITCH_REPEAT_MS;
+  // Don't send a copy so late that a receiver would schedule past the base.
+  if (left < 20) return;
+  rfSwitchMsg.delayMs = (uint16_t)left;
+  omni_sx::sendNoReply(SX_NODE_BROADCAST, &rfSwitchMsg, sizeof(rfSwitchMsg));
 }
 
 void processSerialCommandBody(String inStr) {
@@ -3708,6 +3988,25 @@ void processSerialCommandBody(String inStr) {
       cmdResult = CMD_REJECTED;
       Host.println(F("CV bcast"));
     }
+    return;
+  }
+
+  if (cmdStr == "rfswitch") {
+    // rfswitch <gen> <ch> <prof> <delayMs>   |   rfswitch cancel
+    if (otaActive) { cmdResult = CMD_REJECTED; Host.println(F("CV BUSY OTA")); return; }
+    if (args == "cancel") {
+      if (rfSwitchActive) { rfSwitchActive = false; emitRfSwitch("cancelled"); }
+      return;
+    }
+    unsigned gen = 0, ch = 0, prof = 0, delayMs = 0;
+    if (rfSwitchActive || sscanf(args.c_str(), "%u %u %u %u", &gen, &ch, &prof, &delayMs) != 4 ||
+        gen > 255 || delayMs > 65535 ||
+        !startRfSwitch((uint8_t)gen, (uint8_t)ch, (uint8_t)prof, (uint16_t)delayMs)) {
+      cmdResult = CMD_REJECTED;
+      Host.println(F("CV rfswitch"));
+      return;
+    }
+    emitRfSwitch("started");
     return;
   }
 
@@ -3908,6 +4207,10 @@ void processSerialCommandBody(String inStr) {
     // FW v16: receiver config query/set. Grammar:
     //   rxcfg IDENT                  (pure fetch)
     //   rxcfg IDENT fd <ms>          (set fire_duration_ms + fetch)
+    //   rxcfg IDENT txp <dBm>        (v44: set TX power, dBm at the chip)
+    //   rxcfg IDENT rxg <0..31>      (v44: set the RX gain byte)
+    // Keys combine: `rxcfg IDENT txp -10 rxg 16`. The receiver clamps power
+    // to what its radio allows and reports the applied values.
     // Future writable knobs add new tokens after the ident, each as
     // `<key> <value>`. Unknown tokens are rejected so a typoed key
     // doesn't silently no-op (looking like a successful set on the host
@@ -3915,6 +4218,10 @@ void processSerialCommandBody(String inStr) {
     qc.messageType = RECEIVER_CONFIG_QUERY;
     qc.cfg_flags = 0;
     qc.cfg_fire_duration_ms = 0;
+    qc.cfg_stage_gen = RF_STAGE_CLEAR;
+    qc.cfg_stage_ch = 0;
+    qc.cfg_stage_prof = 0;
+    uint8_t stageSeen = 0;
     String rest = paramsStr;
     rest.trim();
     while (rest.length() > 0) {
@@ -3938,11 +4245,55 @@ void processSerialCommandBody(String inStr) {
         }
         qc.cfg_flags |= CFG_FLAG_SET_FIRE_DURATION;
         qc.cfg_fire_duration_ms = (uint16_t)fdv;
+      } else if (key == "txp") {
+        long v = val.toInt();
+        if ((v == 0 && val != "0") || v < -50 || v > 50) {
+          cmdResult = CMD_REJECTED; Host.print(F("CV rxcfg txp out-of-range ")); Host.println(val);
+          return;
+        }
+        qc.cfg_flags |= CFG_FLAG_SET_TX_POWER;
+        qc.cfg_tx_power_dbm = (int8_t)v;
+      } else if (key == "rxg") {
+        long v = val.toInt();
+        if ((v == 0 && val != "0") || v < 0 || v > (RF_RXG_GAIN_MASK | RF_RXG_BOOST)) {
+          cmdResult = CMD_REJECTED; Host.print(F("CV rxcfg rxg out-of-range ")); Host.println(val);
+          return;
+        }
+        qc.cfg_flags |= CFG_FLAG_SET_RX_GAIN;
+        qc.cfg_rx_gain = (uint8_t)v;
+      } else if (key == "pcap") {
+        // v45: SX1280 regional power cap, dBm at the chip. The receiver
+        // clamps it to its hardware limit and reports what it applied.
+        long v = val.toInt();
+        if ((v == 0 && val != "0") || v < -50 || v > 50) {
+          cmdResult = CMD_REJECTED; Host.print(F("CV rxcfg pcap out-of-range ")); Host.println(val);
+          return;
+        }
+        qc.cfg_flags |= CFG_FLAG_SET_POWER_CAP;
+        qc.cfg_power_cap_dbm = (int8_t)v;
+      } else if (key == "sgen" || key == "sch" || key == "sprof") {
+        // v45 (T13): staged RF config. sgen 255 drops a staged config; any
+        // other sgen needs sch and sprof too (checked after the loop).
+        long v = val.toInt();
+        long hi = (key == "sch") ? 125 : (key == "sprof") ? (long)omni_sx::PROFILE_COUNT - 1 : 255;
+        if ((v == 0 && val != "0") || v < 0 || v > hi) {
+          cmdResult = CMD_REJECTED; Host.print(F("CV rxcfg ")); Host.print(key);
+          Host.print(F(" out-of-range ")); Host.println(val);
+          return;
+        }
+        if (key == "sgen") { qc.cfg_flags |= CFG_FLAG_STAGE_RF; qc.cfg_stage_gen = (uint8_t)v; stageSeen |= 1; }
+        else if (key == "sch") { qc.cfg_stage_ch = (uint8_t)v; stageSeen |= 2; }
+        else { qc.cfg_stage_prof = (uint8_t)v; stageSeen |= 4; }
       } else {
         cmdResult = CMD_REJECTED; Host.print(F("CV rxcfg unknown key ")); Host.println(key);
         return;
       }
       rest = tail;
+    }
+    if ((qc.cfg_flags & CFG_FLAG_STAGE_RF) && qc.cfg_stage_gen != RF_STAGE_CLEAR &&
+        (stageSeen & 6) != 6) {
+      cmdResult = CMD_REJECTED; Host.println(F("CV rxcfg sgen needs sch and sprof"));
+      return;
     }
   } else if (cmdStr == "play" || cmdStr == "stop" || cmdStr == "reset" || cmdStr == "pause") {
     if (cmdStr == "play")       qc.messageType = GENERIC_PLAY;
@@ -4162,7 +4513,9 @@ void dispatchOneCommand(uint64_t now) {
         ok = sendGeneric(cmd.targetNodeID, cmd.messageType, now); break;
       case RECEIVER_CONFIG_QUERY:
         ok = sendConfigQuery(cmd.targetNodeID, cmd.cfg_flags,
-                             cmd.cfg_fire_duration_ms, now); break;
+                             cmd.cfg_fire_duration_ms, cmd.cfg_tx_power_dbm,
+                             cmd.cfg_rx_gain, cmd.cfg_power_cap_dbm,
+                             cmd.cfg_stage_gen, cmd.cfg_stage_ch, cmd.cfg_stage_prof, now); break;
       case BEAT_FLASH:
         ok = sendBeatFlash(cmd.targetNodeID, cmd.beat_showId, cmd.beat_firstMs,
                            cmd.beat_intervalMs, cmd.beat_count, now); break;
@@ -4326,6 +4679,9 @@ static void startHub() {
 
 void setup(const OmniDongleConfig& cfg) {
   dcfg = cfg;
+  // v45: start on the stored channel / system ID (the host's last setting).
+  if (cfg.rfChannel <= 125) rfChannel = cfg.rfChannel;
+  rfSystemId = cfg.rfSystemId;
   numPixels = cfg.hostPixelCount;
   if (numPixels < 1) numPixels = 1;
   if (numPixels > MAX_HOST_PIXELS) numPixels = MAX_HOST_PIXELS;
@@ -4363,6 +4719,8 @@ void setup(const OmniDongleConfig& cfg) {
 
   setupLEDs();
 
+  nrfPowerNow = dcfg.nrfPowerDbm;
+  rxGainRaw   = dcfg.rxGainRaw;
   if (isSx()) {
     sxProfileNow  = dcfg.sxProfile;
     sxPowerCapNow = omni_sx::clampPower(dcfg.sxPowerCapDbm, SX_PWR_HARD_MAX_DBM);
@@ -4380,22 +4738,21 @@ void setup(const OmniDongleConfig& cfg) {
     }
     Host.print(F("INFO: SX1280 ch=")); Host.print(omni_sx::appliedChannel());
     Host.print(F(" profile=")); Host.print(sxProfileNow);
-    Host.print(F(" power_dbm=")); Host.println(omni_sx::appliedPowerDbm());
+    Host.print(F(" power_dbm=")); Host.print(omni_sx::appliedPowerDbm());
+    Host.print(F(" rx_gain=0x")); Host.println(omni_sx::appliedRxGain(), HEX);
     Host.println(dcfg.hubMode ? F("M+ (SX1280 Master Hub Online v5: request/reply, WiFi hub)")
                               : F("M+ (SX1280 Master Hub Online v5: request/reply)"));
   } else {
-  // Radio wiring and PA level follow the omni board version, same as the
-  // receiver role.
+  // Radio wiring and the default PA level follow the omni board version,
+  // same as the receiver role.
   if (dcfg.boardVersion < 6) {
     SPI.begin(36, 37, 35);
     rfCePin = RF24_CE_PIN_PRE_V6;
     rfCsnPin = RF24_CSN_PIN_PRE_V6;
-    rfPaLevel = RF24_PA_HIGH;
   } else {
     SPI.begin(35, 33, 34);
     rfCePin = RF24_CE_PIN_V6_PLUS;
     rfCsnPin = RF24_CSN_PIN_V6_PLUS;
-    rfPaLevel = RF24_PA_MAX;
   }
 
   Host.println(F("Initializing Radio..."));
@@ -4410,7 +4767,7 @@ void setup(const OmniDongleConfig& cfg) {
     }
   }
   radio.setDataRate(RF24_250KBPS);
-  radio.setPALevel(rfPaLevel);
+  applyNrfPower();
   radio.setChannel(rfChannel);
   // Retry policy is applied per frame (setRetryPolicy); start with the
   // command policy.
@@ -4494,16 +4851,34 @@ void emitStatusTick(uint64_t now) {
   doc["csim"] = clockSyncIntervalMs;
   // Receivers currently in poll backoff (T08).
   doc["off"] = countBackedOffReceivers();
+  // v45 (T9): RF2 network key fingerprint, null when not provisioned.
+  if (dcfg.rfKeyFingerprint) {
+    int32_t fp = dcfg.rfKeyFingerprint();
+    char kfp[5];
+    if (fp >= 0) { snprintf(kfp, sizeof(kfp), "%04x", (unsigned)fp); doc["kfp"] = kfp; }
+    else doc["kfp"] = nullptr;
+  }
+  doc["xus"] = exchUsAvg;
+  doc["xmx"] = exchUsMax;
+  doc["lgx"] = loopGapMaxUs;
+  exchUsMax = 0;
+  loopGapMaxUs = 0;
   // Capability bits: bit 0 = `#<seq>` command acks (T14).
   doc["caps"] = DONGLE_CAPS_CMD_ACKS | DONGLE_CAPS_TIMED_PAUSE | DONGLE_CAPS_BCAST |
-                DONGLE_CAPS_BEAT_FLASH | (isSx() ? DONGLE_CAPS_SX_OTA : 0);
+                DONGLE_CAPS_BEAT_FLASH | DONGLE_CAPS_RADIO_POWER |
+                DONGLE_CAPS_POWER_CAP |
+                (isSx() ? (DONGLE_CAPS_SX_OTA | DONGLE_CAPS_RF_STAGE) : 0);
+  // v44: radio power. pwr = TX dBm at the chip as applied, pcap = the most
+  // this dongle allows, rxg = RX gain byte (omni_radio_power.h).
+  doc["pwr"]  = isSx() ? omni_sx::appliedPowerDbm() : nrfPowerAppliedDbm();
+  doc["pcap"] = isSx() ? sxPowerCapNow : omniNrfMaxDbm(dcfg.boardVersion);
+  doc["rxg"]  = rxGainNow();
   // v37: radio (0 nRF24, 1 SX1280). The host must only pair receivers of
   // the same radio, and picks the OTA chunk size from `otamax`.
   doc["rd"] = (uint8_t)dcfg.radio;
   if (isSx()) {
     doc["otamax"] = SX_OTA_CHUNK_MAX;
     doc["sxp"]    = omni_sx::config().profile;
-    doc["pwr"]    = omni_sx::appliedPowerDbm();
     doc["ch"]     = omni_sx::appliedChannel();
   }
 
@@ -4533,6 +4908,7 @@ void emitStatusTick(uint64_t now) {
     ro["sp"] = calculateSuccessPercent(&r);
     ro["rt"] = receiverRetryAvgX10(&r);
     if (r.caps & RX_CAP_STATUS_FLAGS) ro["pf"] = r.stateFlags;
+    addLinkQuality(ro, &r);
 
     // FW v16: include the cached receiver-side config when valid.
     // Skipped entirely on receivers we haven't queried yet so the
@@ -4561,6 +4937,12 @@ void emitStatusTick(uint64_t now) {
 
 void loop() {
   uint64_t now = millis() + tsOffset;
+  {
+    static uint32_t lastLoopUs = 0;
+    uint32_t nowUs = micros();
+    if (lastLoopUs && nowUs - lastLoopUs > loopGapMaxUs) loopGapMaxUs = nowUs - lastLoopUs;
+    lastLoopUs = nowUs;
+  }
 
   // Feed the task watchdog. Long inner loops (OTA recovery, radio.write
   // bursts) also feed it inline -- this is the baseline tick.
@@ -4609,6 +4991,7 @@ void loop() {
     serviceOtaRejoin(now);
   } else {
     serviceBroadcastRepeat();
+    serviceRfSwitchBroadcast();
     maybePollNextReceiver(now);
     if (!isQueueEmpty()) dispatchOneCommand(now);
   }

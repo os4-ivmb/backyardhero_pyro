@@ -21,6 +21,14 @@
  *     writes, so the footer's "Check for updates" / "Restart & install"
  *     buttons can drive the updater.
  *
+ * Show safety: nothing here interrupts a show. The install prompt waits
+ * until <dataDir>/byh_show_state has been idle for 30 s, an install request
+ * is refused while a show is loaded, and periodic checks are skipped then.
+ *
+ * macOS without a signing identity: Squirrel.Mac refuses ad-hoc signed
+ * updates, so such builds run in "manual" mode: check only, then offer the
+ * download page (phase "manual").
+ *
  * Everything here is best-effort: the updater only runs in a packaged build
  * (a dev `npm start` has no app-update.yml / feed), and any failure just
  * lands in the status file as phase:"error" rather than disrupting the app.
@@ -28,7 +36,12 @@
 
 const fs = require('fs');
 const path = require('path');
+const https = require('https');
 const { app, dialog } = require('electron');
+const { readShowState } = require('./showstate');
+const { logger } = require('./log');
+
+const ulog = logger.child('[updater]');
 
 let autoUpdater = null;
 try {
@@ -36,7 +49,7 @@ try {
 } catch (err) {
   // Dependency missing (e.g. a dev tree that skipped `npm ci`). Degrade to a
   // no-op rather than crashing the whole app on startup.
-  console.error('electron-updater not available:', err.message);
+  ulog.error('electron-updater not available:', err.message);
 }
 
 // Re-check cadence once the app is up. Mirrors the 6h TTL the firmware-latest
@@ -47,18 +60,37 @@ const PERIODIC_CHECK_MS = 6 * 60 * 60 * 1000;
 const INITIAL_CHECK_MS = 15 * 1000;
 // How often we look for a UI-issued command (check / install).
 const CMD_POLL_MS = 2000;
+// A UI command older than this is stale (the app was busy or restarting).
+const CMD_MAX_AGE_MS = 30 * 1000;
+// How long the show state must have been idle before we prompt to install.
+const PROMPT_IDLE_MS = 30 * 1000;
+// If we are still alive this long after quitAndInstall(), the install did
+// not proceed.
+const INSTALL_WATCHDOG_MS = 20 * 1000;
+const MANIFEST_URL = 'https://backyard-hero.com/download/desktop/manifest.json';
+const DOWNLOAD_PAGE_URL = 'https://backyard-hero.com/download/';
 
+let dataDir = null;
 let statusPath = null;
 let cmdPath = null;
 let cmdTimer = null;
+let initialTimer = null;
+let periodicTimer = null;
+let eventsBound = false;
 let lastStatus = { phase: 'idle' };
-// Set by main.js: gracefully stops the supervised services before we hand off
-// to Squirrel/NSIS. Without this the app's before-quit cleanup races the
-// updater's quit-and-relaunch.
+let manualMode = false;
+// Hooks set by main.js: stop the services before we hand off to
+// Squirrel/NSIS, and bring them back if the install does not happen.
 let beforeInstallHook = null;
+let installFailedHook = null;
+let getWindow = () => null;
 // Guards against re-entrant installs (the prompt + a UI "install" command could
 // both fire).
 let installing = false;
+// Update downloaded while a show was loaded: prompt once it is idle.
+let pendingPrompt = null;
+let idleSince = null;
+let promptOpen = false;
 
 function writeStatus(patch) {
   lastStatus = {
@@ -68,25 +100,67 @@ function writeStatus(patch) {
     checked_at: Date.now(),
   };
   if (!statusPath) return;
+  const tmp = `${statusPath}.tmp`;
   try {
-    const tmp = `${statusPath}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(lastStatus, null, 2));
     fs.renameSync(tmp, statusPath);
   } catch (err) {
-    console.error('updater: could not write status file:', err.message);
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    ulog.error('could not write status file:', err.message);
   }
 }
 
+function showState() {
+  return dataDir ? readShowState(dataDir) : 'idle';
+}
+
+function fetchJson(url, timeoutMs = 10000) {
+  return new Promise((resolve) => {
+    const req = https.get(url, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        resolve(null);
+        return;
+      }
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => {
+        try { resolve(JSON.parse(body)); } catch { resolve(null); }
+      });
+    });
+    req.on('error', () => resolve(null));
+    req.setTimeout(timeoutMs, () => req.destroy());
+  });
+}
+
+async function manualDownloadUrl() {
+  const manifest = await fetchJson(MANIFEST_URL);
+  const key = `mac-${process.arch}`;
+  return manifest?.platforms?.[key]?.link || manifest?.platforms?.['mac-arm64']?.link || DOWNLOAD_PAGE_URL;
+}
+
 function bindEvents() {
+  if (eventsBound) return;
+  eventsBound = true;
   autoUpdater.on('checking-for-update', () => writeStatus({ phase: 'checking', error: null }));
 
-  autoUpdater.on('update-available', (info) => {
-    writeStatus({
-      phase: 'downloading',
-      available_version: info?.version || null,
-      progress_pct: 0,
-      error: null,
-    });
+  autoUpdater.on('update-available', async (info) => {
+    const version = info?.version || null;
+    if (manualMode) {
+      const downloadUrl = await manualDownloadUrl();
+      ulog.info(`v${version} available; manual download (unsigned macOS build): ${downloadUrl}`);
+      writeStatus({
+        phase: 'manual',
+        available_version: version,
+        download_url: downloadUrl,
+        progress_pct: null,
+        error: null,
+        message: 'Download the new version and replace the app in Applications.',
+      });
+      return;
+    }
+    writeStatus({ phase: 'downloading', available_version: version, progress_pct: 0, error: null, message: null });
   });
 
   autoUpdater.on('update-not-available', (info) => {
@@ -95,6 +169,7 @@ function bindEvents() {
       available_version: info?.version || null,
       progress_pct: null,
       error: null,
+      message: null,
     });
   });
 
@@ -103,74 +178,136 @@ function bindEvents() {
   });
 
   autoUpdater.on('update-downloaded', (info) => {
+    ulog.info(`update downloaded: v${info?.version}`);
     writeStatus({
       phase: 'downloaded',
       available_version: info?.version || null,
       progress_pct: 100,
       error: null,
+      message: null,
     });
-    promptInstall(info?.version);
+    pendingPrompt = { version: info?.version || null };
+    maybePrompt();
   });
 
   autoUpdater.on('error', (err) => {
+    ulog.error('update error:', (err && err.stack) || err);
     writeStatus({ phase: 'error', error: (err && err.message) || String(err) });
   });
 }
 
+/** Show the install prompt if one is pending and the show state allows it. */
+function maybePrompt() {
+  if (!pendingPrompt || promptOpen || installing) return;
+  if (showState() !== 'idle') {
+    idleSince = null;
+    return;
+  }
+  if (idleSince == null) idleSince = Date.now();
+  // Fresh download while idle: prompt now. After a show: wait for 30 s idle.
+  if (pendingPrompt.deferred && Date.now() - idleSince < PROMPT_IDLE_MS) return;
+  const { version } = pendingPrompt;
+  pendingPrompt = null;
+  promptInstall(version);
+}
+
 function promptInstall(version) {
-  // Offer an immediate restart, but never force it -- the operator may be
-  // mid-show. If they decline, electron-updater applies the update on the
-  // next quit (autoInstallOnAppQuit) and the footer keeps showing "ready".
-  dialog
-    .showMessageBox({
-      type: 'info',
-      buttons: ['Restart now', 'Later'],
-      defaultId: 0,
-      cancelId: 1,
-      title: 'Update ready',
-      message: `Backyard Hero ${version ? `v${version} ` : ''}is ready to install.`,
-      detail: 'Restart to apply it now, or it will install automatically the next time you quit.',
-    })
+  // Offer an immediate restart, but never force it. If they decline,
+  // electron-updater applies the update on the next quit
+  // (autoInstallOnAppQuit) and the footer keeps showing "ready".
+  promptOpen = true;
+  const win = getWindow();
+  const opts = {
+    type: 'info',
+    buttons: ['Restart now', 'Later'],
+    defaultId: 1,
+    cancelId: 1,
+    title: 'Update ready',
+    message: `Backyard Hero ${version ? `v${version} ` : ''}is ready to install.`,
+    detail: 'Restart to apply it now, or it will install automatically the next time you quit.',
+  };
+  (win && !win.isDestroyed() ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
     .then(({ response }) => {
       if (response === 0) quitAndInstall();
     })
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => { promptOpen = false; });
 }
 
 async function quitAndInstall() {
-  if (!autoUpdater) return;
-  if (installing) return;
+  if (!autoUpdater || installing) return;
+  if (manualMode) {
+    writeStatus({ message: 'This build cannot install updates itself. Use the download link.' });
+    return;
+  }
+  if (lastStatus.phase !== 'downloaded') {
+    ulog.warn(`install refused: no update downloaded (phase ${lastStatus.phase})`);
+    writeStatus({ message: 'No update has been downloaded yet.' });
+    return;
+  }
+  const state = showState();
+  if (state !== 'idle') {
+    ulog.warn(`install refused: show state is ${state}`);
+    writeStatus({ message: 'Unload the show before installing the update.' });
+    return;
+  }
   installing = true;
+  ulog.info('installing update: stopping services');
 
   // Stop the supervised services first. This both frees the ports the
   // relaunched (updated) app needs to rebind, and -- crucially -- means the
   // app's before-quit handler sees an already-shutting-down supervisor and
-  // lets the quit proceed instead of calling app.exit(0), which would
-  // hard-kill the process and skip Squirrel's install + relaunch entirely.
+  // lets the quit proceed.
   try {
     if (typeof beforeInstallHook === 'function') await beforeInstallHook();
   } catch (err) {
-    console.error('updater: pre-install cleanup failed:', err.message);
+    ulog.error('pre-install cleanup failed:', err.message);
   }
 
-  try {
-    // isSilent=false (show the installer UI on Windows), isForceRunAfter=true
-    // (relaunch the app once the update lands).
-    autoUpdater.quitAndInstall(false, true);
-  } catch (err) {
+  const watchdog = setTimeout(async () => {
+    ulog.error('install did not proceed within 20 s; restarting services');
     installing = false;
+    writeStatus({ phase: 'error', error: 'The update did not start. Try again, or quit the app to install it.' });
+    try {
+      if (typeof installFailedHook === 'function') await installFailedHook();
+    } catch (err) {
+      ulog.error('could not restart services:', err.message);
+    }
+  }, INSTALL_WATCHDOG_MS);
+
+  try {
+    // isSilent=true: on Windows the NSIS installer runs without its wizard
+    // and reuses the existing install folder (the folder choice is only
+    // offered on the first install). isForceRunAfter=true relaunches the
+    // app once the update lands. Ignored on macOS.
+    autoUpdater.quitAndInstall(true, true);
+  } catch (err) {
+    clearTimeout(watchdog);
+    installing = false;
+    ulog.error('quitAndInstall threw:', err.message);
     writeStatus({ phase: 'error', error: `install failed: ${err.message}` });
+    try {
+      if (typeof installFailedHook === 'function') await installFailedHook();
+    } catch { /* ignore */ }
   }
 }
 
-function checkForUpdates() {
-  if (!autoUpdater) return;
+function checkForUpdates({ periodic = false } = {}) {
+  if (!autoUpdater || !app.isPackaged) return;
+  if (periodic && showState() !== 'idle') {
+    ulog.info('periodic update check skipped: show loaded');
+    return;
+  }
   autoUpdater.checkForUpdates().catch((err) => {
     writeStatus({ phase: 'error', error: (err && err.message) || String(err) });
   });
 }
 
 function pollCommands() {
+  // Gate a pending install prompt on the show state.
+  if (pendingPrompt && showState() !== 'idle') pendingPrompt.deferred = true;
+  maybePrompt();
+
   if (!cmdPath) return;
   let cmd = null;
   try {
@@ -188,25 +325,55 @@ function pollCommands() {
     }
   }
   if (!cmd) return;
+  const age = Date.now() - Number(cmd.ts);
+  if (!Number.isFinite(age) || age > CMD_MAX_AGE_MS) {
+    ulog.warn(`ignoring stale update command ${cmd.action} (ts ${cmd.ts})`);
+    return;
+  }
+  ulog.info(`update command from UI: ${cmd.action}`);
   if (cmd.action === 'check') checkForUpdates();
   else if (cmd.action === 'install') quitAndInstall();
+}
+
+function cleanMacPendingDownloads() {
+  // Leftovers of earlier failed Squirrel.Mac attempts. Only ever inside the
+  // updater's own cache directory.
+  try {
+    const dir = path.join(app.getPath('cache'), 'backyardhero-desktop-updater', 'pending');
+    if (!fs.existsSync(dir)) return;
+    for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f), { recursive: true, force: true });
+    ulog.info(`cleared ${dir}`);
+  } catch (err) {
+    ulog.warn('could not clear pending update cache:', err.message);
+  }
 }
 
 /**
  * Wire up auto-updates. `dirs` is the supervisor's resolved per-user dirs
  * ({ dataDir, runDir, ... }) so the status/command files land where the Next
- * server (same BYH_DATA_DIR / BYH_RUN_DIR) can read/write them.
+ * server (same BYH_DATA_DIR / BYH_RUN_DIR) can read/write them. Idempotent.
+ *
+ * opts.beforeInstall   async, stop the services before installing
+ * opts.installFailed   async, bring them back if the install did not happen
+ * opts.getWindow       returns the main window (dialog parent) or null
+ * opts.runtimeConfig   resources/runtime-config.json contents
  */
 function initAutoUpdates(dirs, opts = {}) {
+  dataDir = dirs.dataDir;
   statusPath = path.join(dirs.dataDir, 'host_update.json');
   cmdPath = path.join(dirs.runDir, 'host_update_cmd.json');
   beforeInstallHook = typeof opts.beforeInstall === 'function' ? opts.beforeInstall : null;
+  installFailedHook = typeof opts.installFailed === 'function' ? opts.installFailed : null;
+  if (typeof opts.getWindow === 'function') getWindow = opts.getWindow;
+  manualMode = process.platform === 'darwin' && opts.runtimeConfig?.macSelfUpdate !== true;
 
   // Command polling works even when the updater itself can't run (so the UI
   // button gives feedback rather than hanging), but the actual check is gated
   // on a packaged build below.
   if (cmdTimer) clearInterval(cmdTimer);
   cmdTimer = setInterval(pollCommands, CMD_POLL_MS);
+  if (initialTimer) clearTimeout(initialTimer);
+  if (periodicTimer) clearInterval(periodicTimer);
 
   if (!autoUpdater) {
     writeStatus({ phase: 'unsupported', error: 'electron-updater unavailable' });
@@ -218,15 +385,19 @@ function initAutoUpdates(dirs, opts = {}) {
     return;
   }
 
-  autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
-  autoUpdater.logger = console;
+  autoUpdater.autoDownload = !manualMode;
+  autoUpdater.autoInstallOnAppQuit = !manualMode;
+  autoUpdater.logger = ulog;
+  if (manualMode) {
+    ulog.info('macOS build without a signing identity: manual update mode');
+    cleanMacPendingDownloads();
+  }
 
   bindEvents();
-  writeStatus({ phase: 'idle', error: null });
+  writeStatus({ phase: 'idle', error: null, message: null });
 
-  setTimeout(checkForUpdates, INITIAL_CHECK_MS);
-  setInterval(checkForUpdates, PERIODIC_CHECK_MS);
+  initialTimer = setTimeout(() => checkForUpdates(), INITIAL_CHECK_MS);
+  periodicTimer = setInterval(() => checkForUpdates({ periodic: true }), PERIODIC_CHECK_MS);
 }
 
 module.exports = { initAutoUpdates, checkForUpdates, quitAndInstall };

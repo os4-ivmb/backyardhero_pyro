@@ -31,6 +31,12 @@
 #   REMOTE_PORT         default 22
 #   REMOTE_SSH_KEY      default $HOME/.ssh/id_ed25519
 #   DRY_RUN             1 to rsync --dry-run (no changes pushed)
+#   OMNI_NRF24_LINE     omni only, fallback: an already-published version that
+#                       still drives the nRF24 (byh_omni_v<N>.bin). Used for
+#                       latest.json's by_radio.nrf24 only when no dual-radio
+#                       image (byh_omni_v<VERSION>-dual.bin, build_omni.sh
+#                       --dual) was built. With neither, the publish fails
+#                       rather than point nRF24 omnis at a missing file.
 set -euo pipefail
 
 DEVICE="${DEVICE:?set DEVICE=receiver|dongle|omni}"
@@ -68,19 +74,73 @@ for suffix in .bin .bootloader.bin .partitions.bin .boot_app0.bin; do
 done
 
 # Per-device latest.json -- the contract the app reads (matches write_latest_manifest).
+if [[ "${DEVICE}" == "omni" ]]; then
+  # byh_omni v45+: say which radios this image drives (from the build's
+  # app-descriptor string, devices/byh_omni/omni_build.h) and, per radio, the
+  # newest image for it. Older hosts read only version / link.
+  # grep the image itself (no pipe: under pipefail, `strings | grep -q`
+  # can fail on strings' SIGPIPE even when it matched).
+  radios="sx1280"
+  if grep -aqF "byh-omni ${VERSION} nrf24,sx1280" "${BIN_DIR}/${prefix}_v${VERSION}.bin"; then
+    radios="nrf24,sx1280"
+  fi
+  # nRF24 omnis: this version's dual-radio image when it was built (publish
+  # it next to the default one), else an older published version named in
+  # OMNI_NRF24_LINE.
+  nrf_line="${VERSION}"
+  nrf_link="${link}"
+  top_link="${link}"
+  top_radios="${radios}"
+  if [[ "${radios}" != *nrf24* ]]; then
+    if [[ -f "${BIN_DIR}/${prefix}_v${VERSION}-dual.bin" ]]; then
+      for suffix in .bin .bootloader.bin .partitions.bin .boot_app0.bin; do
+        f="${BIN_DIR}/${prefix}_v${VERSION}-dual${suffix}"
+        [[ -f "${f}" ]] || err "missing dual-radio artifact: ${f}"
+        cp "${f}" "${fwdir}/"
+      done
+      nrf_link="${base}/${DEVICE}/${prefix}_v${VERSION}-dual.bin"
+      # The top-level link (all that hosts before v45 read, and what they
+      # flash onto boards that don't report a radio) is the dual image: it
+      # runs on either radio. SX1280 boards get the SX-only one by_radio.
+      top_link="${nrf_link}"
+      top_radios="nrf24,sx1280"
+    elif [[ -n "${OMNI_NRF24_LINE:-}" ]]; then
+      nrf_line="${OMNI_NRF24_LINE}"
+      nrf_link="${base}/${DEVICE}/${prefix}_v${nrf_line}.bin"
+      curl -fsSI "${nrf_link}" >/dev/null \
+        || err "OMNI_NRF24_LINE=${nrf_line}: ${nrf_link} is not published"
+    else
+      err "SX1280-only omni image and no ${prefix}_v${VERSION}-dual.bin: run build_omni.sh --dual or set OMNI_NRF24_LINE"
+    fi
+  fi
+  python3 - "${VERSION}" "${link}" "${radios}" "${nrf_line}" \
+      "${nrf_link}" "${top_link}" "${top_radios}" > "${fwdir}/latest.json" <<'PY'
+import json, sys
+version, link, radios, nrf_line, nrf_link, top_link, top_radios = sys.argv[1:8]
+this = {"version": version, "link": link}
+by_radio = {r: this for r in radios.split(",")}
+if "nrf24" not in by_radio:
+    by_radio["nrf24"] = {"version": nrf_line, "link": nrf_link}
+top = {"version": version, "link": top_link, "radios": top_radios.split(",")}
+print(json.dumps({**top, "by_radio": by_radio}, indent=4))
+PY
+  info "omni radios: ${radios}; nRF24 line: v$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["by_radio"]["nrf24"]["version"])' "${fwdir}/latest.json")"
+else
 cat > "${fwdir}/latest.json" <<JSON
 {
     "version": "${VERSION}",
     "link": "${link}"
 }
 JSON
+fi
 
 # Aggregate manifest.json kept in the firmware root. Merge into whatever is
 # currently published so we don't clobber the sibling device.
 curl -fsS "${base}/manifest.json" -o "${work}/current.json" 2>/dev/null \
   || echo '{}' > "${work}/current.json"
 
-python3 - "${DEVICE}" "${VERSION}" "${link}" \
+# The omni entry points at the same image as latest.json's top-level link.
+python3 - "${DEVICE}" "${VERSION}" "${top_link:-${link}}" \
   "${work}/current.json" "${pub}/firmware/manifest.json" <<'PY'
 import json
 import sys

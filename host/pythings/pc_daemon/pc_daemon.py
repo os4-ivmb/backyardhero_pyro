@@ -4,7 +4,7 @@ import sqlite3
 import threading
 import tempfile
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from led_control import ARM_STATE, ERR_STATE, LOAD_STATE, RUN_STATE, TX_ACTIVE_STATE
 import socket
@@ -12,6 +12,7 @@ import select
 import errno
 import signal
 import struct
+import zlib
 from contextlib import closing
 from collections import deque
 
@@ -20,6 +21,8 @@ from protocol_handler.BYHProtocolHandler import (
     BYHProtocolHandler, START_SEQUENCE_STEPS, RF433_REPEAT_DEFAULT, clamp_rf433_repeat,
 )
 from protocol_handler.CommandWindow import CommandWindow
+from protocol_handler import rf_key
+from protocol_handler.rf_stage import RfStage, RfStageError
 
 # Configuration
 #
@@ -45,6 +48,11 @@ SLOW_LANE_COMMANDS = {
     'ota_flash_start', 'dongle_flash_start',
 }
 CURSOR_FILE = os.path.join(_RUN_DIR, "fw_cursor")
+FIRING_FILE = os.path.join(_RUN_DIR, "fw_firing")
+# Prefixes of the temp files this code and ws_server create next to their
+# targets. A process killed between create and rename leaves one behind.
+TEMP_FILE_PREFIXES = (".byh.", ".state.", ".byh_show_state.", ".last_scan.", ".webact.")
+TEMP_FILE_MAX_AGE_S = 60
 SERIAL_PORT = os.environ.get("SERIAL_PORT", "/dev/ttyACM0")
 BAUD_RATE = int(os.environ.get("SERIAL_BAUD", "115200"))
 # Collapse bursts of bridge "serial reopened" events (a flapping USB link can
@@ -72,6 +80,16 @@ STATE_FILE_PATH = os.path.join(_DATA_DIR, "state")
 STATE_FILE_MIN_INTERVAL_S = 1.5
 STATE_PUBLISH_MIN_INTERVAL_S = 0.05
 STATE_UDP_PORT = int(os.environ.get("BYH_STATE_UDP_PORT", "8091"))
+# Windows has no AF_UNIX datagrams, so the state push is UDP on loopback,
+# which caps one datagram at ~64 KB. Snapshots above STATE_UDP_MAX_BYTES are
+# zlib-compressed behind a one-byte marker (ws_server decodes it).
+STATE_UDP_MAX_BYTES = 60000
+STATE_ZLIB_MARKER = 0x01
+# While the live channel is down the state file is the only path to the UI;
+# write it at most this often, and tell the operator after
+# STATE_FALLBACK_WARN_S of continuous fallback.
+STATE_FALLBACK_FILE_INTERVAL_S = 1.0
+STATE_FALLBACK_WARN_S = 10.0
 # One-line marker file the daemon stamps on every show-state transition.
 # Contents are exactly one of: "idle" | "loaded" | "running". A
 # systemd .path unit on the host (byh-timesync-guard.path, installed by
@@ -111,6 +129,15 @@ SEQUENCE_RUN_TTL_S = 5.0
 
 BAD_TX_THRESHOLD = 10 #its broken then
 
+# Worker-thread watchdog (see _check_worker_health). A main-loop iteration
+# that takes longer than WATCHDOG_SUSPEND_GAP_S by either clock means the
+# process was suspended (host sleep or dark-wake), so heartbeat ages are
+# reset and the watchdog waits WATCHDOG_RESUME_GRACE_S. A stall must be seen
+# on two checks WATCHDOG_CONFIRM_S apart before the daemon acts on it.
+WATCHDOG_SUSPEND_GAP_S = 3.0
+WATCHDOG_RESUME_GRACE_S = 10.0
+WATCHDOG_CONFIRM_S = 2.0
+
 FUCKED_UP_SERIAL_TOKEN = "invalid start byte"
 
 
@@ -130,16 +157,50 @@ def get_handler_cls_for_msg(line_token):
         print(f"Cannot find a handler for '{line_token}'")
         return 
 
+REPLACE_RETRY_ATTEMPTS = 5
+REPLACE_RETRY_DELAY_S = 0.01
+
+
+def replace_with_retry(src, dst, attempts=REPLACE_RETRY_ATTEMPTS, delay_s=None,
+                       discard_src_on_failure=True):
+    """os.replace that survives a short-lived lock on the destination.
+
+    On Windows os.replace raises PermissionError while any other process
+    (the WS server reading the file, antivirus, the search indexer) has the
+    destination open without delete sharing. Retry briefly; on the final
+    failure remove `src` (unless discard_src_on_failure is False) and
+    re-raise. On POSIX the first call succeeds.
+    """
+    if delay_s is None:
+        delay_s = REPLACE_RETRY_DELAY_S
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                if discard_src_on_failure:
+                    try:
+                        os.unlink(src)
+                    except OSError:
+                        pass
+                raise
+            time.sleep(delay_s)
+
+
 def atomic_write(path, text):
     """Replace a small runtime file without exposing partial contents."""
     fd, temporary = tempfile.mkstemp(prefix=".byh.", suffix=".tmp", dir=os.path.dirname(path) or ".")
     try:
-        with os.fdopen(fd, "w") as stream:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(text)
-        os.replace(temporary, path)
+        replace_with_retry(temporary, path)
     finally:
         if os.path.exists(temporary):
-            os.unlink(temporary)
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 class LEDHandler:
@@ -169,7 +230,7 @@ class LEDHandler:
     def _load_persisted_states(self):
         try:
             if os.path.exists(LED_DATA_PATH):
-                with open(LED_DATA_PATH, 'r') as f:
+                with open(LED_DATA_PATH, 'r', encoding='utf-8') as f:
                     loaded_states = json.load(f)
                     # Merge loaded states with defaults, ensuring all default keys are present
                     # and loaded states don't overwrite with unexpected types if possible
@@ -464,6 +525,31 @@ class FireworkDaemon:
         # and its OTA chunk size (`otamax`, SX1280 dongles only).
         self.dongle_radio = None
         self.dongle_ota_max = None
+        # byh_omni v44: the dongle's TX power (dBm at the chip), the most it
+        # allows, and its RX gain byte, from the status tick. None until a
+        # dongle that reports them is heard.
+        self.dongle_tx_power_dbm = None
+        self.dongle_tx_power_cap_dbm = None
+        self.dongle_rx_gain = None
+        # byh_omni v45 (T8) link timing from the status tick, us (None on
+        # older firmware): see BYHProtocolHandler's status handling.
+        self.dongle_exch_us = None
+        # byh_omni v45 (T9): RF2 network key. The host's key lives in
+        # $BYH_CONFIG_DIR/rf_network_key (created on first start); only
+        # fingerprints are compared or shown. dongle_key_fp: the base's, from
+        # its status tick ('none' = not provisioned, None = not reported).
+        self.dongle_key_fp = None
+        try:
+            self.rf_key_fp = rf_key.fingerprint(rf_key.load_or_create())
+        except OSError as e:
+            print(f"RF key: can't create {rf_key.key_path()}: {e}")
+            self.rf_key_fp = None
+        self.dongle_exch_max_us = None
+        self.dongle_loop_gap_max_us = None
+        # byh_omni v45 (T13): staged RF change (channel / link profile),
+        # created with the first stage_rf_settings command.
+        self.rf_stage = None
+        self.dongle_sx_profile = None
         # When set, /data/last_scan.json holds the full per-channel result
         # from the most recent scan_result we've received from the dongle.
         self.rf_scan_pending_since_ms = None
@@ -490,6 +576,8 @@ class FireworkDaemon:
         self._state_pub_sock = None
         self._state_pub_warned = False
         self._state_oversize_warned = False
+        self._state_fallback_since = None
+        self._state_fallback_warned = False
         self._last_state_size_log = 0.0
         # monitor_switch only marks state dirty when one of the values it
         # derives changes (T18); the flusher's 1s timeout is the heartbeat.
@@ -521,16 +609,46 @@ class FireworkDaemon:
     def _beat(self, name):
         self._beats[name] = time.monotonic()
 
+    def _reset_worker_beats(self, grace_s=WATCHDOG_RESUME_GRACE_S):
+        """Forget heartbeat ages and suspend the watchdog for `grace_s`.
+
+        Called when the main loop notices the process was suspended (host
+        sleep, dark-wake slices, a debugger): heartbeat ages measured across
+        a suspension say nothing about whether a worker is stuck."""
+        now = time.monotonic()
+        for name in list(self._beats):
+            self._beats[name] = now
+        self._stall_strikes = {}
+        self._watchdog_grace_until = now + grace_s
+
     def _check_worker_health(self):
         now = time.monotonic()
+        if now < getattr(self, "_watchdog_grace_until", 0.0):
+            return
+        strikes = getattr(self, "_stall_strikes", None)
+        if strikes is None:
+            strikes = self._stall_strikes = {}
         limits = {"poll_command_dir": 10, "monitor_switch": 5, "state_flusher": 5, "read_from_tcp": 15}
         for name, limit in limits.items():
             if now - self._beats.get(name, now) <= limit:
+                strikes.pop(name, None)
                 continue
+            # One late beat is not a stall: require two failed checks at
+            # least WATCHDOG_CONFIRM_S apart before acting.
+            first = strikes.setdefault(name, now)
+            if now - first < WATCHDOG_CONFIRM_S:
+                continue
+            show_loaded = bool(self.protocol_handler and getattr(self.protocol_handler, "show_loaded", False))
+            show_thread = any(t.is_alive() for t in self.command_timer_threads)
             if now - self._watchdog_errors.get(name, float("-inf")) >= 30:
-                self.write_error(f"Daemon thread '{name}' stalled; restarting daemon.")
+                if show_loaded or show_thread:
+                    self.write_error(f"Daemon thread '{name}' stalled. A show is loaded, so the daemon keeps running; restart it from the tray once the show is unloaded.")
+                else:
+                    self.write_error(f"Daemon thread '{name}' stalled; restarting daemon.")
                 self._watchdog_errors[name] = now
-            if not any(t.is_alive() for t in self.command_timer_threads):
+            # Losing a loaded show to a watchdog restart is worse than a
+            # degraded daemon the operator can see.
+            if not (show_loaded or show_thread):
                 os._exit(70)
 
     def mark_state_dirty(self):
@@ -567,8 +685,17 @@ class FireworkDaemon:
                 except OSError:
                     pass
                 self._state_pub_sock.setblocking(False)
-            if not (os.name != "nt" and hasattr(socket, "AF_UNIX")) and len(state_json_bytes) > 60000:
-                return False
+            if not (os.name != "nt" and hasattr(socket, "AF_UNIX")) and len(state_json_bytes) > STATE_UDP_MAX_BYTES:
+                packed = bytes([STATE_ZLIB_MARKER]) + zlib.compress(state_json_bytes, 6)
+                if len(packed) > STATE_UDP_MAX_BYTES:
+                    if not self._state_oversize_warned:
+                        self._state_oversize_warned = True
+                        self.write_error(
+                            "State snapshot too large for the live channel even compressed "
+                            f"({len(state_json_bytes)} bytes); UI updates fall back to the state file."
+                        )
+                    return False
+                state_json_bytes = packed
             destination = STATE_SOCKET_PATH if (os.name != "nt" and hasattr(socket, "AF_UNIX")) else ("127.0.0.1", STATE_UDP_PORT)
             self._state_pub_sock.sendto(state_json_bytes, destination)
             self._state_pub_warned = False
@@ -633,9 +760,9 @@ class FireworkDaemon:
             prefix=".byh_show_state.", suffix=".tmp", dir=marker_dir
         )
         try:
-            with os.fdopen(tmp_fd, "w") as f:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
                 f.write(new_state + "\n")
-            os.replace(tmp_path, SHOW_STATE_MARKER_PATH)
+            replace_with_retry(tmp_path, SHOW_STATE_MARKER_PATH)
             tmp_path = None
             self._last_show_state_written = new_state
         finally:
@@ -699,7 +826,7 @@ class FireworkDaemon:
         self._webact_mtime = mtime
         try:
             # Try to open and read the file
-            with open(LED_FILE_PATH_WEB, 'r') as file:
+            with open(LED_FILE_PATH_WEB, 'r', encoding='utf-8') as file:
                 content = file.read().strip()
                 try:
                     state = int(content)
@@ -718,7 +845,7 @@ class FireworkDaemon:
 
     def setup_settings(self):
         try:
-            with open(STATE_FILE_PATH, 'r') as file:
+            with open(STATE_FILE_PATH, 'r', encoding='utf-8') as file:
                 data = json.load(file)
 
                 cfg_file = data.get('settings')
@@ -734,8 +861,8 @@ class FireworkDaemon:
 
 
             
-        except (FileNotFoundError, json.JSONDecodeError):
-            print("Oh noooo")
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+            print("No usable saved settings in the state file; using defaults.")
 
     def setup_serial(self):
         """Set up the TCP connection to the serial bridge.
@@ -1081,7 +1208,8 @@ class FireworkDaemon:
                     # log driver) backpressures the daemon's read loop
                     # enough to wedge serial flow control. The OTA
                     # driver already emits structured progress events.
-                    if not data.startswith("flash_data "):
+                    # Never echo the RF2 network key (SETKEY).
+                    if not data.startswith(("flash_data ", "SETKEY ")):
                         print(f"Sent to serial via TCP: '{wd}'")
                 self.last_serial_sent = datetime.now()
                 self.led_handler.update("tx_active", TX_ACTIVE_STATE.TRANSMITTING.value)
@@ -1242,20 +1370,47 @@ class FireworkDaemon:
             if switch_state == LOW and man_fire_state == LOW:
                 self.led_handler.update("show_run_state", RUN_STATE.MANUAL_FIRE.value)
 
+    def _claim_command_file(self, file_path):
+        """Take ownership of a command file by renaming it to a dot-name the
+        poll loop skips. Only a successful claim may dispatch, so a command
+        can never run twice; a claim that fails (Windows: the file is still
+        open in the writer or an antivirus scanner) leaves the file for the
+        next poll. Returns the claimed path or None."""
+        directory, name = os.path.split(file_path)
+        claimed = os.path.join(directory, f".claimed.{name}")
+        try:
+            replace_with_retry(file_path, claimed, attempts=3, discard_src_on_failure=False)
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            # Still locked: leave it in place for the next poll. The age
+            # check after a later claim decides whether it is too stale.
+            return None
+        except OSError as exc:
+            print(f"Could not claim command file {name}: {exc}")
+            return None
+        return claimed
+
     def _consume_command_file(self, file_path):
         command = {}
         error = None
         try:
             age = time.time() - os.stat(file_path).st_mtime
-            with open(file_path) as stream:
+        except FileNotFoundError:
+            return
+        claimed = self._claim_command_file(file_path)
+        if claimed is None:
+            return
+        try:
+            # Read after claiming so the file can't change under us.
+            with open(claimed, encoding="utf-8") as stream:
                 command = json.load(stream)
             if not isinstance(command, dict):
                 command = {}
                 raise ValueError("Command JSON must be an object")
-            # Remove before dispatch: a failed handler must never replay a command.
-            os.unlink(file_path)
             if age > COMMAND_MAX_AGE_S and command.get("type") not in AGE_EXEMPT_COMMANDS:
                 raise ValueError(f"Discarded stale command '{command.get('type')}' ({age:.1f}s old).")
+            # Claimed above, so a failed handler can never replay it.
             self.handle_command(command)
         except Exception as exc:
             error = str(exc)
@@ -1263,8 +1418,9 @@ class FireworkDaemon:
             self.write_error(f"Command {command.get('type', 'unknown')} failed: {error}")
         finally:
             try:
-                os.unlink(file_path)
-            except FileNotFoundError:
+                os.unlink(claimed)
+            except OSError:
+                # Swept later by _sweep_stale_claims / the startup purge.
                 pass
             self.last_command_ack = {
                 "cmd_id": command.get("cmd_id"), "type": command.get("type"),
@@ -1272,6 +1428,22 @@ class FireworkDaemon:
                 **({"error": error} if error is not None else {}),
             }
             self.mark_state_dirty()
+
+    def _sweep_stale_claims(self):
+        """Remove claimed command files a failed delete left behind."""
+        now = time.time()
+        try:
+            entries = list(os.scandir(COMMAND_DIR))
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.name.startswith(".claimed."):
+                continue
+            try:
+                if now - entry.stat().st_mtime > 60:
+                    os.unlink(entry.path)
+            except OSError:
+                pass
 
     def poll_command_dir(self):
         """Attempt each atomically published inbox file exactly once."""
@@ -1290,6 +1462,9 @@ class FireworkDaemon:
                             self.write_error(f"Cannot consume command file {filename}: {exc}")
             except OSError as exc:
                 self.write_error(f"Cannot read command directory: {exc}")
+            if time.monotonic() - getattr(self, "_last_claim_sweep", 0.0) >= 30:
+                self._last_claim_sweep = time.monotonic()
+                self._sweep_stale_claims()
             self._cmd_wake.wait(COMMAND_POLL_INTERVAL_S)
             self._cmd_wake.clear()
 
@@ -1364,15 +1539,81 @@ class FireworkDaemon:
                     self._slow_running_type = None
                 self.mark_state_dirty()
 
+    def _handle_rf_stage_command(self, command):
+        """byh_omni v45 (T13): staged channel / link-profile change for the
+        base and every connected SX1280 receiver (protocol_handler/rf_stage.py).
+        stage_rf_settings {channel, profile} -> receivers report staged;
+        commit_rf_switch {delay_ms?, force?} -> everyone moves together;
+        cancel_rf_stage -> drops it. Refused while armed or a show is loaded."""
+        kind = command['type']
+        if kind != 'cancel_rf_stage':
+            if not (int(self.dongle_caps or 0) & 0x80):
+                self.write_error(f"{kind} refused: the base firmware can't stage RF changes (needs byh_omni v45+ SX1280).")
+                return
+            if self.is_armed:
+                self.write_error(f"{kind} refused: system is armed. Disarm first.")
+                return
+            if self.protocol_handler and getattr(self.protocol_handler, 'show_loaded', False):
+                self.write_error(f"{kind} refused: a show is currently loaded. Unload first.")
+                return
+        if not self.protocol_handler or not hasattr(self.protocol_handler, 'receivers'):
+            self.write_error(f"{kind}: protocol handler not ready.")
+            return
+        if self.rf_stage is None or self.rf_stage.handler is not self.protocol_handler:
+            self.rf_stage = RfStage(self.protocol_handler)
+        try:
+            if kind == 'stage_rf_settings':
+                st = self.rf_stage.start(command.get('channel'), command.get('profile'))
+                print(f"stage_rf_settings: gen {st['gen']} ch {st['channel']} profile {st['profile']} "
+                      f"-> {len(st['targets'])} receivers")
+            elif kind == 'commit_rf_switch':
+                st = self.rf_stage.commit(command.get('delay_ms', 2500), bool(command.get('force')))
+                print(f"commit_rf_switch: gen {st['gen']}")
+            else:
+                self.rf_stage.cancel()
+                print("cancel_rf_stage: sent")
+        except RfStageError as e:
+            self.write_error(f"{kind} refused: {e}")
+        self.mark_state_dirty()
+
+    def on_rf_switch(self, msg_obj):
+        """The base's rf_switch line. Once it has moved, read every staged
+        receiver's config back twice: receivers commit (rfGen) only after
+        hearing the base on the new settings, and revert after 8 s."""
+        if self.rf_stage is None:
+            return
+        if 'ch' in msg_obj and msg_obj.get('phase') == 'done':
+            self.current_rf_channel = msg_obj.get('ch')
+        if self.rf_stage.on_switch_event(msg_obj):
+            targets = list(self.rf_stage.stage['targets'])
+            handler = self.protocol_handler
+
+            def readback():
+                for ident in targets:
+                    try:
+                        handler.fetch_receiver_config(ident)
+                    except Exception as e:
+                        print(f"rf_switch readback {ident}: {e}")
+                self.mark_state_dirty()
+            for delay in (2.0, 9.5):
+                t = threading.Timer(delay, readback)
+                t.daemon = True
+                t.start()
+
     def write_error(self, err_msg):
         """Append an operator error, keeping at most two 1 MB log files."""
         try:
             with self._error_log_lock:
                 os.makedirs(os.path.dirname(ERR_LOG_PATH), exist_ok=True)
                 if os.path.exists(ERR_LOG_PATH) and os.path.getsize(ERR_LOG_PATH) >= 1024 * 1024:
-                    os.replace(ERR_LOG_PATH, ERR_LOG_PATH + ".1")
-                line = f"{datetime.now().strftime('[%Y-%m-%d %H:%M:%SZ]')} {err_msg}"
-                with open(ERR_LOG_PATH, "a") as stream:
+                    try:
+                        replace_with_retry(ERR_LOG_PATH, ERR_LOG_PATH + ".1")
+                    except OSError:
+                        # Rotation can wait; never lose the error itself.
+                        pass
+                # UTC, so the trailing Z is true.
+                line = f"{datetime.now(timezone.utc).strftime('[%Y-%m-%d %H:%M:%SZ]')} {err_msg}"
+                with open(ERR_LOG_PATH, "a", encoding="utf-8") as stream:
                     stream.write(line + "\n")
             print(f"Wrote Error: {line}")
         except OSError as exc:
@@ -1491,6 +1732,13 @@ class FireworkDaemon:
                     link=command.get('link'),
                     hub_host=command.get('host'),
                 )
+            elif command['type'] == 'resync_dongle':
+                # Sent by the desktop app after the computer wakes from
+                # sleep: re-sync the dongle clock and re-register receivers
+                # on the current link, as after a serial reopen. No
+                # reconnect, nothing fires.
+                self._last_dongle_resync_ts = 0.0
+                self._handle_serial_reopened({'port': command.get('reason') or 'resume'})
             elif command['type'] == 'reboot_dongle':
                 # Host-requested soft reboot of the ESP32-S2 itself. First
                 # send the `reboot` serial command; the firmware acks (C+
@@ -1588,7 +1836,12 @@ class FireworkDaemon:
                 # automatically by process_rxcfg_msg.
                 ident = command.get('ident')  # None / "" => all
                 fdv   = command.get('fire_duration_ms')
-                if not (self.protocol_handler and hasattr(
+                # byh_omni v44 radio power (optional).
+                txp   = command.get('tx_power_dbm')
+                rxg   = command.get('rx_gain')
+                if (txp is not None or rxg is not None) and self.is_armed:
+                    self.write_error("Radio power change refused: system is armed. Disarm first.")
+                elif not (self.protocol_handler and hasattr(
                     self.protocol_handler, 'fetch_receiver_config'
                 )):
                     print("fetch_receiver_config: protocol handler not ready.")
@@ -1597,6 +1850,7 @@ class FireworkDaemon:
                         if ident:
                             ok = self.protocol_handler.fetch_receiver_config(
                                 ident, fire_duration_ms=fdv,
+                                tx_power_dbm=txp, rx_gain=rxg,
                             )
                             if not ok:
                                 self.write_error(
@@ -1606,6 +1860,7 @@ class FireworkDaemon:
                         else:
                             results = self.protocol_handler.fetch_all_receiver_configs(
                                 fire_duration_ms=fdv,
+                                tx_power_dbm=txp, rx_gain=rxg,
                             )
                             failed = [k for k, v in results.items() if not v]
                             if failed:
@@ -1617,6 +1872,75 @@ class FireworkDaemon:
                         self.write_error(
                             f"fetch_receiver_config failed: {e}"
                         )
+            elif command['type'] == 'set_dongle_radio_power':
+                # byh_omni v44: the base's own TX power (dBm at the chip) and
+                # RX gain byte via the dongle's JSON keys rf_pwr / rf_rxg.
+                # The dongle clamps, applies at once and persists in NVS;
+                # its next status tick reports the applied values.
+                txp = command.get('tx_power_dbm')
+                rxg = command.get('rx_gain')
+                payload = {}
+                try:
+                    if txp is not None:
+                        payload['rf_pwr'] = int(txp)
+                    if rxg is not None:
+                        payload['rf_rxg'] = int(rxg)
+                except (TypeError, ValueError):
+                    payload = None
+                if not payload:
+                    self.write_error("set_dongle_radio_power refused: give tx_power_dbm and/or rx_gain as integers.")
+                elif not (int(self.dongle_caps or 0) & 0x20):
+                    self.write_error("set_dongle_radio_power refused: the base firmware can't set radio power (needs byh_omni v44+).")
+                elif self.is_armed:
+                    self.write_error("set_dongle_radio_power refused: system is armed. Disarm first.")
+                elif not (-18 <= payload.get('rf_pwr', -18) <= 0) or not (0 <= payload.get('rf_rxg', 0) <= 0x1F):
+                    self.write_error("set_dongle_radio_power refused: tx_power_dbm must be -18..0 and rx_gain 0..31.")
+                else:
+                    self.send_serial_command(json.dumps(payload))
+                    print(f"set_dongle_radio_power: {payload}")
+            elif command['type'] == 'provision_dongle_key':
+                # byh_omni v45 (T9): store the host's RF2 network key in the
+                # base (SETKEY). USB only: the dongle takes provisioning
+                # lines from USB serial, and the key shouldn't cross WiFi.
+                key = rf_key.load()
+                if self.dongle_link == 'wireless':
+                    self.write_error("provision_dongle_key refused: connect the base over USB to give it the network key.")
+                elif self.is_armed:
+                    self.write_error("provision_dongle_key refused: system is armed. Disarm first.")
+                elif not key:
+                    self.write_error(f"provision_dongle_key refused: no network key at {rf_key.key_path()}.")
+                else:
+                    self.send_serial_command(f"SETKEY {key}")
+                    print(f"provision_dongle_key: sent key {rf_key.fingerprint(key)} to the base")
+            elif command['type'] == 'set_radio_power_cap':
+                # byh_omni v45: the TX power cap (dBm at the SX1280,
+                # before the RFX2401C) for the whole system: the base via its
+                # persisted JSON key rf_pwr_cap, then every connected SX1280
+                # receiver via `rxcfg IDENT pcap`. Each side lowers its TX
+                # power to the cap if needed and reports what it applied.
+                try:
+                    cap = int(command.get('cap_dbm'))
+                except (TypeError, ValueError):
+                    cap = None
+                if cap is None or not (-18 <= cap <= -3):
+                    self.write_error("set_radio_power_cap refused: cap_dbm must be an integer -18..-3.")
+                elif not (int(self.dongle_caps or 0) & 0x40):
+                    self.write_error("set_radio_power_cap refused: the base firmware can't set a power cap (needs byh_omni v45+).")
+                elif self.is_armed:
+                    self.write_error("set_radio_power_cap refused: system is armed. Disarm first.")
+                else:
+                    self.send_serial_command(json.dumps({"rf_pwr_cap": cap}))
+                    print(f"set_radio_power_cap: base cap {cap} dBm")
+                    if self.protocol_handler and hasattr(self.protocol_handler, 'fetch_all_receiver_configs'):
+                        try:
+                            results = self.protocol_handler.fetch_all_receiver_configs(power_cap_dbm=cap)
+                            failed = [k for k, v in results.items() if not v]
+                            if failed:
+                                print(f"set_radio_power_cap: skipped (offline / 433 / older FW): {failed}")
+                        except Exception as e:
+                            self.write_error(f"set_radio_power_cap failed for receivers: {e}")
+            elif command['type'] in ('stage_rf_settings', 'commit_rf_switch', 'cancel_rf_stage'):
+                self._handle_rf_stage_command(command)
             elif command['type'] == 'set_rf_channel':
                 # Apply a new RF channel to the dongle. The dongle's
                 # parseLedJSON path accepts `rf_channel` and calls
@@ -1768,8 +2092,17 @@ class FireworkDaemon:
 
 
     def write_time_cursor(self, tc):
+        """Publish the show cursor for the UI. Never raises: the cursor is a
+        display convenience and must not be able to abort a running show
+        (on Windows the file can be briefly locked by its readers)."""
         self.time_cursor = tc
-        atomic_write(CURSOR_FILE, f"{tc:.6f}")
+        try:
+            atomic_write(CURSOR_FILE, f"{tc:.6f}")
+        except Exception as e:
+            now = time.monotonic()
+            if now - getattr(self, "_cursor_err_ts", float("-inf")) >= 5:
+                self._cursor_err_ts = now
+                print(f"time cursor write failed (ignored): {e}")
 
     def refresh_check_errors(self):
         errors = []
@@ -2246,6 +2579,25 @@ class FireworkDaemon:
                     # Live channel from the dongle's per-second status.
                     # None until the first dongle status arrives.
                     "current_channel": self.current_rf_channel,
+                    # byh_omni v44 radio power of the base itself (None
+                    # until a dongle that reports it is heard).
+                    "radio_power_supported": bool(int(self.dongle_caps or 0) & 0x20),
+                    # byh_omni v45: system-wide power cap (set_radio_power_cap).
+                    "power_cap_supported": bool(int(self.dongle_caps or 0) & 0x40),
+                    "tx_power_dbm": self.dongle_tx_power_dbm,
+                    "tx_power_cap_dbm": self.dongle_tx_power_cap_dbm,
+                    "rx_gain": self.dongle_rx_gain,
+                    "exch_us": self.dongle_exch_us,
+                    "exch_max_us": self.dongle_exch_max_us,
+                    "loop_gap_max_us": self.dongle_loop_gap_max_us,
+                    # byh_omni v45 (T9) network key fingerprints.
+                    "key_fp": self.rf_key_fp,
+                    "base_key_fp": self.dongle_key_fp,
+                    "base_key_status": rf_key.status(self.rf_key_fp, self.dongle_key_fp),
+                    # byh_omni v45 (T13): staged channel / profile change.
+                    "rf_stage_supported": bool(int(self.dongle_caps or 0) & 0x80),
+                    "sx_profile": self.dongle_sx_profile,
+                    "rf_stage": self.rf_stage.snapshot() if self.rf_stage else None,
                     # Truthy while a scan is in flight (used for UI
                     # spinner). Cleared by the scan_result handler.
                     "scan_pending_since_ms": self.rf_scan_pending_since_ms,
@@ -2289,7 +2641,17 @@ class FireworkDaemon:
         # robust fallback. Order matters because the file write does
         # disk I/O which can take milliseconds on a busy SD card.
         if not self._publish_state_to_socket(state_bytes):
-            force_file = force_file or time.monotonic() - self._last_state_file_write_ts >= 0.25
+            now_fb = time.monotonic()
+            if self._state_fallback_since is None:
+                self._state_fallback_since = now_fb
+            elif (not self._state_fallback_warned
+                  and now_fb - self._state_fallback_since >= STATE_FALLBACK_WARN_S):
+                self._state_fallback_warned = True
+                self.write_error("Live state channel unavailable; UI updates are delayed.")
+            force_file = force_file or now_fb - self._last_state_file_write_ts >= STATE_FALLBACK_FILE_INTERVAL_S
+        else:
+            self._state_fallback_since = None
+            self._state_fallback_warned = False
 
         # Stamp the show-state marker for the host NTP guard. We pull
         # the booleans straight out of the snapshot we just built so
@@ -2342,7 +2704,7 @@ class FireworkDaemon:
                 state_file.write(state_bytes)
                 # No fsync: we publish via os.replace below, which is
                 # atomic on POSIX, and the data is regenerated each tick.
-            os.replace(tmp_path, STATE_FILE_PATH)
+            replace_with_retry(tmp_path, STATE_FILE_PATH)
             tmp_path = None  # successfully published, nothing to clean up
         except Exception as e:
             print(f"Error updating state file: {e}")
@@ -2358,6 +2720,24 @@ class FireworkDaemon:
                 try:
                     os.remove(tmp_path)
                 except Exception:
+                    pass
+
+    def _sweep_temp_files(self):
+        """Delete leftover temp files older than TEMP_FILE_MAX_AGE_S in the
+        data and run dirs. Never raises."""
+        now = time.time()
+        for directory in {_DATA_DIR, _RUN_DIR}:
+            try:
+                entries = list(os.scandir(directory))
+            except OSError:
+                continue
+            for entry in entries:
+                if not (entry.name.startswith(TEMP_FILE_PREFIXES) and entry.name.endswith(".tmp")):
+                    continue
+                try:
+                    if now - entry.stat().st_mtime > TEMP_FILE_MAX_AGE_S:
+                        os.unlink(entry.path)
+                except OSError:
                     pass
 
     def stop(self):
@@ -2389,13 +2769,22 @@ class FireworkDaemon:
         os.makedirs(COMMAND_DIR, exist_ok=True)
         purged = 0
         for entry in os.scandir(COMMAND_DIR):
-            if entry.is_file():
-                os.unlink(entry.path)
-                purged += 1
+            try:
+                if entry.is_file():
+                    os.unlink(entry.path)
+                    purged += 1
+            except OSError as e:
+                print(f"Could not purge startup command file {entry.name}: {e}")
         print(f"Purged {purged} startup command files.")
-        for entry in os.scandir(_DATA_DIR):
-            if entry.name.startswith((".state.", ".byh_show_state.")) and entry.name.endswith(".tmp") and time.time() - entry.stat().st_mtime > 60:
-                os.unlink(entry.path)
+        self._sweep_temp_files()
+        # Cursor / firing markers describe a show that is no longer running.
+        # On the desktop the run dir persists across restarts (it is not
+        # /tmp), so clear them rather than show stale "firing" data.
+        for stale in (CURSOR_FILE, FIRING_FILE):
+            try:
+                os.unlink(stale)
+            except OSError:
+                pass
         self.setup_serial()
         self.setup_gpio()
         self.setup_settings()
@@ -2422,8 +2811,16 @@ class FireworkDaemon:
 
         try:
             last_check = 0.0
+            last_mono, last_wall = time.monotonic(), time.time()
             while self.running:
                 time.sleep(0.1)
+                now_mono, now_wall = time.monotonic(), time.time()
+                if (now_mono - last_mono > WATCHDOG_SUSPEND_GAP_S
+                        or now_wall - last_wall > WATCHDOG_SUSPEND_GAP_S):
+                    print(f"Daemon was suspended for ~{max(now_mono - last_mono, now_wall - last_wall):.0f}s "
+                          "(host sleep?); resetting the thread watchdog.")
+                    self._reset_worker_beats()
+                last_mono, last_wall = now_mono, now_wall
                 if time.monotonic() - last_check >= 1:
                     self._check_worker_health()
                     last_check = time.monotonic()

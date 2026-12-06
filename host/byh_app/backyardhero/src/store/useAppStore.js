@@ -562,12 +562,15 @@ const useAppStore = create(persist((set, get) => ({
    * Receivers table; UI consumers should refresh via fetchReceivers()
    * after a short delay (~500-1000ms) to pick up the new values.
    */
-  fetchReceiverConfig: async (id, { fire_duration_ms } = {}) => {
+  fetchReceiverConfig: async (id, { fire_duration_ms, tx_power_dbm, rx_gain } = {}) => {
     try {
       const body = {};
       if (fire_duration_ms !== undefined && fire_duration_ms !== null) {
         body.fire_duration_ms = fire_duration_ms;
       }
+      // byh_omni v44 radio power.
+      if (tx_power_dbm !== undefined && tx_power_dbm !== null) body.tx_power_dbm = tx_power_dbm;
+      if (rx_gain !== undefined && rx_gain !== null) body.rx_gain = rx_gain;
       const url = id ? `/api/receivers/${id}/rxcfg` : '/api/receivers/rxcfg';
       await axios.post(url, body);
     } catch (error) {

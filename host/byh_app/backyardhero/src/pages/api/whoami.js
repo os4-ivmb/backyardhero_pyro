@@ -14,7 +14,15 @@ export default async function handler(req, res) {
   if (!caps.multiUser) {
     return res
       .status(200)
-      .json({ profile: 'local', authenticated: true, userId: 'local', email: null });
+      .json({
+        profile: 'local',
+        authenticated: true,
+        userId: 'local',
+        email: null,
+        // Desktop: lets the Electron supervisor confirm port 1776 is its own
+        // server and not a leftover or unrelated one.
+        instance: process.env.BYH_INSTANCE_TOKEN || null,
+      });
   }
 
   const { createServerSupabase } = await import('@/util/supabase/server');

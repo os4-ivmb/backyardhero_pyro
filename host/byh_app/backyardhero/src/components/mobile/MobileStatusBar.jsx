@@ -191,6 +191,7 @@ export default function MobileStatusBar() {
   const dongleFwVersion = stateData.fw_state?.dongle_fw_version ?? null;
   const latestDongleVersion = latestForBoard(
     latestFirmware, stateData.fw_state?.dongle_board_type, "dongle",
+    stateData.fw_state?.dongle_radio,
   )?.version ?? null;
   const dongleFwStale = fwOutOfDate(dongleFwVersion, latestDongleVersion);
 

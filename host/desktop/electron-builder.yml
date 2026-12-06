@@ -87,6 +87,10 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: Backyard Hero
+  # Stops leftover service processes running from the install folder before
+  # an update or uninstall replaces its files. In-app updates run this
+  # installer silently (updater.js), reusing the folder chosen at first install.
+  include: build/installer.nsh
 
 linux:
   target:

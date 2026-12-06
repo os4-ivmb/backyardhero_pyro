@@ -17,6 +17,7 @@ import {
   totalShowAudioDuration,
 } from "@/utils/audioTracks";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
+import useHostAudioPlayerMissing, { missingPlayerText } from "@/util/useHostAudioPlayerMissing";
 import { asyncPrompt, asyncAlert } from "@/components/common/AsyncPrompt";
 
 // Per-press magnitude of the live audio sync scrubber.
@@ -542,6 +543,12 @@ export default function ShowControl({
   // sst-driven live flag from ConsolePanel.
   const hostAudioActive = !!systemConfig?.system?.hostAudio?.enabled;
   const liveMuted = hostAudioActive && !!audioIsPlaying;
+  // Host audio is on but this box can't play it (no ffplay/ffmpeg, T24):
+  // say so before the show instead of firing it silently.
+  const hostPlayer = useHostAudioPlayerMissing(
+    hostAudioActive && hasAnyAudio,
+    systemConfig?.system?.hostAudio?.deviceId,
+  );
 
   const nudgeSync = (deltaMs) => {
     onLiveAudioOffsetMsChange?.(workingOffsetMs + deltaMs);
@@ -891,6 +898,16 @@ export default function ShowControl({
         <div className="flex items-start gap-2 rounded-sm border border-danger/40 bg-danger-bg/60 px-3 py-2 text-xs text-danger-fg">
           <FaTriangleExclamation className="mt-0.5 shrink-0" aria-hidden />
           <div>{cmdError}</div>
+        </div>
+      ) : null}
+
+      {hostPlayer.missing ? (
+        <div className="flex items-start gap-2 rounded-sm border border-warn/40 bg-warn-bg/60 px-3 py-2 text-xs text-warn-fg">
+          <FaTriangleExclamation className="mt-0.5 shrink-0" aria-hidden />
+          <div>
+            {missingPlayerText(hostPlayer.missing, hostPlayer.isDesktop)} Or turn off
+            &ldquo;Play show audio on this device&rdquo; in Settings to play it from this console.
+          </div>
         </div>
       ) : null}
 

@@ -23,6 +23,7 @@ import RFScanPanel from "./RFScanPanel";
 import OtaFlashPanel from "./OtaFlashPanel";
 import DongleFlashPanel from "./DongleFlashPanel";
 import ReceiverConfigSettings from "./ReceiverConfigSettings";
+import RadioPowerSettings from "./RadioPowerSettings";
 import HostAudioSettings from "./HostAudioSettings";
 import DefaultLocationSettings from "./DefaultLocationSettings";
 import AccessPointSettings from "./AccessPointSettings";
@@ -65,7 +66,7 @@ const TABS = [
 
 const SUBTITLES = {
   dongle: "Brightness, USB or wireless hub connection, retransmit count, debug mode.",
-  receivers: "Fleet-wide receiver runtime knobs (fire pulse width, etc.).",
+  receivers: "Fleet-wide receiver runtime knobs (fire pulse width, radio power, etc.).",
   network: "WiFi access point + system update.",
   data: "Export or import your Backyard Hero database.",
   cloud: "Push inventory, receivers, and shows to your cloud editor.",
@@ -185,6 +186,12 @@ function ReceiversTab() {
         eyebrow="Broadcast to all"
       >
         <ReceiverConfigSettings />
+      </SettingCard>
+      <SettingCard
+        title="Radio power"
+        eyebrow="Base and receivers"
+      >
+        <RadioPowerSettings />
       </SettingCard>
     </div>
   );

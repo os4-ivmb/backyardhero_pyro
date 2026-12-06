@@ -33,6 +33,12 @@ Building needs the libraries RF24, Adafruit NeoPixel, ArduinoJson and RadioLib 7
 - Run `devices/utils/build_omni.sh` to compile `devices/byh_omni/byh_omni.ino`
   into `devices/byh_omni/bin/byh_omni_v<N>.*` artifacts.
 - Run `devices/utils/flash_omni.py` for command-line flashing.
+- From v45 the default image is SX1280-only (`byh-omni 45 sx1280`). nRF24
+  boards get the dual-radio image of the same version
+  (`byh_omni_v<N>-dual.*`, built by `build_omni.sh --dual` and published
+  next to the default one), which the host's **Flash latest** picks for them. An SX1280-only image started on an nRF24 board
+  blinks red/blue, does nothing but USB provisioning, and rolls back on the
+  next OTA reboot.
 
 **Troubleshooting:**
 If the board does not show up as a serial device, force boot flash mode by:
@@ -43,12 +49,16 @@ If the board does not show up as a serial device, force boot flash mode by:
 
 
 ### Board v11 (SX1280 radio)
-Board v11 replaces the nRF24L01+ with an SX1280 behind the RFX2401C PA/LNA. The same `byh_omni` image (v37 or newer) runs both; older images have no SX1280 driver, and the flash tools refuse them for a v11 board.
+Board v11 replaces the nRF24L01+ with an SX1280 behind the RFX2401C PA/LNA. Images v37 to v44, and the `-dual` images from v45 on, run both radios; older images have no SX1280 driver, and the flash tools refuse them for a v11 board. From v45 the default image is SX1280-only (see above).
 
 - **Provisioning:** set the board version to 11 (`flash_omni.py --set-board --board-version 11`, or `SETBOARD 11` over serial). A v11 board left at the default 10 is still detected at boot by an SX1280 probe, and the boot log says `Radio: SX1280 (probe found SX1280)`. `WIPEID` keeps the board version.
 - **One radio per system:** SX1280 receivers only talk to an SX1280 base, and nRF24 receivers to an nRF24 base. The status JSON, `rxcfg` and the host UI show the radio (`rd`: 0 nRF24, 1 SX1280).
-- **Channel:** the stored `rf_ch` / host `rf_channel` uses the same numbering (2400 + ch MHz). The SX1280 uses the stored channel as given (0..100 = 2400..2500 MHz) and defaults to 85 (2485 MHz) like the nRF24 fleet. Channel 85 is above the 2483.5 MHz ISM band edge, so use it only in a closed setting.
+- **Channel:** the stored `rf_ch` / host `rf_channel` uses the same numbering (2400 + ch MHz). The SX1280 uses the stored channel as given (0..100 = 2400..2500 MHz) and defaults to 85 (2485 MHz) like the nRF24 fleet.
 - **Link settings:** `SETSX <profile> <power_dbm> [cap_dbm]` over serial. Profile 0 = FLRC 1.3M, 1 = FLRC 650k (default), 2 = FLRC 325k, 3 = LoRa SF7/BW800; it must match the base's (host JSON `rf_profile`). Power at the SX1280 pin defaults to -10 dBm (about +15 dBm after the PA) and is capped at -3 dBm, or lower with `cap_dbm` (EU: -7). `GETRF` prints the values in use.
+- **Radio power from the host (v44+, both radios):** Settings → Receivers → Radio power sets TX power and RX gain for the base and for receivers (all, or one), over the air for receivers. Each board applies it at once and keeps it in NVS; `SETSX` and the UI share the same SX1280 power setting. TX power is dBm at the chip: nRF24 Min/Low/High/Max = -18/-12/-6/0 (pre-v6 boards stop at High), SX1280 -18 to -3 (under the cap above). RX gain on the SX1280 is automatic or manual 1-13, plus high-sensitivity mode; on the nRF24 it is the LNA boost bit, which only clone chips (Si24R1) act on.
+- **Power cap (v45):** Settings → Receivers → Radio power → Power cap sets the most TX power any SX1280 in the system may use (dBm at the chip; the RFX2401C adds about 25 dB). It goes to the base and every connected receiver, is kept in NVS, and lowers any TX power above it. Set it to what your region allows.
+- **Changing channel or profile (v45):** Settings → Receivers → Radio power → Channel and link profile moves the base and every connected SX1280 receiver together: *Prepare*, wait for every receiver to show ready, then *Switch now*. A receiver that loses the base afterwards returns to the old settings within 8 s. Refused while armed or with a show loaded. A receiver that was off during the change keeps the old settings until moved.
+- **Network key (v45):** the host makes a 128-bit key on first start (`$BYH_CONFIG_DIR/rf_network_key`, mode 0600). `flash_omni.py --rf-key auto` (or `--set-key`) stores it in a board over USB (`SETKEY`); Settings → Receivers → Radio power → *Give base the key* does the same for the base. Boards and the UI only ever show its 4-digit fingerprint (`GETID` ` KEYFP=`). It is groundwork for authenticated RF2 frames, which are not on air yet.
 - **Bench override:** `SETRADIO 0|1|2` (auto / nRF24 / SX1280) skips detection.
 
 ### Status Lights

@@ -9,6 +9,9 @@
 #include "omni_sx.h"
 #include "omni_version.h"
 #include "omni_dongle.h"
+#include "omni_radio_power.h"
+#include "omni_proto_ext.h"  // v45 wire additions shared with omni_dongle.cpp
+#include "omni_rf2.h"        // v45: RF2 network key (T9)
 
 // BYH Omni firmware.
 //
@@ -25,6 +28,49 @@
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
 //
+// v45: 2026-12-05 - SX1280 groundwork for RF2 (docs/SX_RF2_PLAN.md).
+//   * Image: SX1280-only by default (omni_build.h OMNI_FW_NRF24=0, ~8 KB
+//     smaller); build_omni.sh --dual builds the old dual-radio image. The
+//     app descriptor names the radios ("byh-omni 45 sx1280"). An SX-only
+//     image on an nRF24 board enters wrong-radio safe mode (red/blue LEDs,
+//     provisioning only, never marked valid so OTA rolls back).
+//   * Broadcast control seqs expire after 2 s; the dongle seeds its seq at
+//     random (T1).
+//   * Link quality (T2): smoothed RSSI both directions, SNR on LoRa;
+//     rxupd / status keys rsd / rsu / snd / snu.
+//   * Scan (T3): SX1280 reports dBm per channel, clamped to tunable channels.
+//   * Power cap (T4): rxcfg `pcap`, config flag 0x08, persisted on
+//     both sides; config response extension (RX_CAP_CONFIG_EXT 0x80, 8 more
+//     bytes: cap, profile, rf gen, pending gen). Dongle persists JSON
+//     rf_channel / rf_system_id / rf_profile / rf_pwr_cap; caps bit 0x40.
+//   * Fast SX path (T8, SX_FAST_PATH): direct buffer / TX / RX opcodes and
+//     continuous RX; status tick xus / xmx / lgx timing. Bench A/B pending.
+//   * RF2 network key (T9): `SETKEY <32 hex>` / `SETKEY -` over USB, NVS
+//     rf_key; GETID ` KEYFP=xxxx|none`; dongle status `kfp`. omni_rf2.*
+//     (frames, CMAC, replay, beacon, time sync) is built and unit tested
+//     but not yet used on air.
+//   * Staged RF switch (T13): config flag 0x10 stages channel + profile
+//     under a generation; RF_SWITCH (23) broadcast switches everyone at
+//     once; a receiver that doesn't hear the dongle within 8 s goes back.
+//     Dongle `rfswitch <gen> <ch> <prof> <delayMs>` / `rfswitch cancel`,
+//     JSON event rf_switch, rxcfg rg / rpg, caps bit 0x80.
+//   * Hub: a staged RF switch also records the new channel for the next
+//     boot's AP placement and runs the hub_warn overlap check.
+// v44: 2026-12-04 - Radio TX power / RX gain set from the host (both radios,
+//   both roles; omni_radio_power.h). TX power is dBm at the chip: nRF24
+//   PA levels -18 / -12 / -6 / 0 (pre-v6 boards stop at -6), SX1280
+//   -18..-3 under the existing cap. RX gain byte: bits 0-3 SX1280 LNA gain
+//   (0 AGC, 1..13 manual), bit 4 boost (SX1280 high-sensitivity mode,
+//   nRF24 LNA_HCURR). Defaults are unchanged; values persist in NVS
+//   (sx_pwr, new nrf_pwr / rf_rxg).
+//   * Receiver: RECEIVER_CONFIG_QUERY flags 0x02 / 0x04 with a 6-byte frame
+//     (tx_power_dbm, rx_gain) apply and persist them; the config response
+//     reports the applied values in reserved[2] / [7], capability bit 0x40.
+//   * Dongle: `rxcfg IDENT txp <dBm> rxg <byte>` forwards them. JSON
+//     `rf_pwr` now covers the nRF24 too, `rf_rxg` is new, and both persist.
+//     Status tick `pwr` / `pcap` / `rxg` on both radios, caps bit 0x20;
+//     rxcfg `txp` / `rxg`.
+//   * GETRF prints TX_POWER_DBM and RX_GAIN.
 // v43: 2026-12-05 - SX1280 replies still never reached the dongle: in FLRC
 //   variable-length mode the chip rejects frames longer than the last
 //   SetPacketParams length, which RadioLib leaves at the last TX length.
@@ -246,6 +292,7 @@ static const char* CONFIG_KEY_RADIO     = "radio";
 static const char* CONFIG_KEY_SX_PROF   = "sx_prof";
 static const char* CONFIG_KEY_SX_PWR    = "sx_pwr";
 static const char* CONFIG_KEY_SX_PCAP   = "sx_pcap";
+static const char* CONFIG_KEY_RF_KEY    = "rf_key";   // v45: RF2 network key (16 bytes)
 
 // Default fire-pulse width if NVS is empty (matches the legacy
 // FIRE_MS_DURATION #define so unflashed-config receivers behave
@@ -383,6 +430,9 @@ enum MessageType {
 // CONFIG_RESPONSE on the next ACK. New knobs go here as new bit slots so
 // the host can update an arbitrary subset in one frame.
 #define CFG_FLAG_SET_FIRE_DURATION 0x01
+// v44: radio power (ReceiverConfigSetMessageV44 fields).
+#define CFG_FLAG_SET_TX_POWER      0x02
+#define CFG_FLAG_SET_RX_GAIN       0x04
 
 // ---------------------------------------------------------------------------
 // OTA flash protocol structs. All wire payloads sit comfortably under the
@@ -569,6 +619,7 @@ struct ReceiverStatusMessage {
 #define RX_CAP_RADIO_KIND   0x08   // reserved[6] = radio (0 nRF24, 1 SX1280)
 #define RX_CAP_BIG_FRAMES   0x10   // SHOW_LOADN up to 24 cues, OTA_DATA2 / OTA_QUERY
 #define RX_CAP_BEAT_FLASH   0x20   // v38: handles BEAT_FLASH (0x08 on main's nRF24 omni)
+#define RX_CAP_RADIO_POWER  0x40   // v44: settable TX power / RX gain; reserved[2] / [7]
 
 static_assert(sizeof(ReceiverStatusMessage) == 32, "receiver status must fit one nRF24 payload");
 
@@ -581,6 +632,14 @@ struct ReceiverConfigSetMessage {
   uint8_t  type;              // RECEIVER_CONFIG_QUERY
   uint8_t  flags;             // bit 0: SET_FIRE_DURATION (apply fire_duration_ms)
   uint16_t fire_duration_ms;  // applied when flags & CFG_FLAG_SET_FIRE_DURATION
+} __attribute__((packed));
+
+// v44: the same, plus radio power. Dongles send it only when a power flag is
+// set, so older dongles' 4-byte queries still work.
+struct ReceiverConfigSetMessageV44 {
+  ReceiverConfigSetMessage base;
+  int8_t   tx_power_dbm;      // CFG_FLAG_SET_TX_POWER: dBm at the chip (omni_radio_power.h)
+  uint8_t  rx_gain;           // CFG_FLAG_SET_RX_GAIN: RX gain byte (omni_radio_power.h)
 } __attribute__((packed));
 
 // receiver -> dongle: piggybacks in the same ACK FIFO as RECEIVER_STATUS.
@@ -598,9 +657,11 @@ struct ReceiverConfigResponseMessage {
   uint16_t fireDurationMs;    // currently-effective fire pulse width (ms)
   uint8_t  reserved[8];       // reserved[0] = v30 nodeID high byte
                               // reserved[1] = v35 board type (BOARD_TYPE)
+                              // reserved[2] = v44 TX power, int8 dBm at the chip
                               // reserved[3] = capability bits (RX_CAP_*)
                               // reserved[4] / [5] = RF channel / system ID
                               // reserved[6] = v37 radio (OmniRadioKind)
+                              // reserved[7] = v44 RX gain byte
 } __attribute__((packed));
 
 // v37 OTA_DATA2 (SX1280): firmware bytes at an absolute offset. Sent in
@@ -664,13 +725,33 @@ bool lastAckPayloadValid = false;
 RF24 radio;
 // v37: which radio this board has (from omniSelectHardware()).
 OmniRadioKind radioKind = OMNI_RADIO_NRF24;
+#if OMNI_FW_NRF24
 static inline bool isSx() { return radioKind == OMNI_RADIO_SX1280; }
+#else
+// SX1280-only image (omni_version.h): setup() stops early on any other board.
+static inline bool isSx() { return true; }
+#endif
+// v45: set on an SX1280-only image booted on a board without an SX1280.
+bool radioUnsupported = false;
+// v45 (T13) staged RF switch state; see serviceRfSwitch().
+uint8_t  rfGen = 0;
+uint8_t  rfPendingGen = RF_STAGE_CLEAR, rfPendingCh = 0, rfPendingProf = 0;
+bool     rfSwitchScheduled = false;
+uint32_t rfSwitchAtMs = 0;
+bool     rfProbation = false;
+uint32_t rfProbationStartMs = 0;
+uint8_t  rfPrevCh = 0, rfPrevProf = 0;
 uint8_t radioOverride = 0;     // NVS "radio": 0 auto, 1 nRF24, 2 SX1280
 bool    radioProbeRan = false;
 bool    radioProbeFound = false;
 uint8_t sxProfile     = SX_PROFILE_DEFAULT;
 int8_t  sxPowerDbm    = SX_PWR_DEFAULT_DBM;
 int8_t  sxPowerCapDbm = SX_PWR_HARD_MAX_DBM;
+// v44: nRF24 TX power (dBm at the chip, NRF_PWR_UNSET = board default) and
+// the RX gain byte (RF_RXG_UNSET = the radio's default), as stored in NVS.
+// See omni_radio_power.h.
+int8_t  nrfPowerDbm   = NRF_PWR_UNSET;
+uint8_t rfRxGainRaw   = RF_RXG_UNSET;
 
 // Must match the dongle scheme. v10 fixed a long-standing bug where
 // RECEIVER_BASE was bitwise-OR'd with NODE_ID instead of arithmetically
@@ -980,12 +1061,23 @@ void handleShowLoadN(ShowLoadNMessage* msg, uint8_t msgSize) {
 // ACK is sent for these frames.
 uint8_t lastBroadcastSeq = 0;
 bool    haveBroadcastSeq = false;
+// A repeat is the same seq inside this window. Past it the seq is taken as a
+// new command: the dongle's counter restarts on reboot and wraps at 256, and
+// without the window a STOP that reused the last seq was dropped (T1).
+#define BCAST_DEDUP_WINDOW_MS 2000UL
+uint32_t lastBroadcastMs = 0;
 
 void handleBroadcast(const uint8_t* buf, uint8_t msgSize) {
   if (msgSize < sizeof(BroadcastControlMessage)) return;
   const BroadcastControlMessage* m = (const BroadcastControlMessage*)buf;
-  if (haveBroadcastSeq && m->seq == lastBroadcastSeq) return;   // a repeat
+  uint32_t nowMs = millis();
+  if (haveBroadcastSeq && m->seq == lastBroadcastSeq &&
+      nowMs - lastBroadcastMs < BCAST_DEDUP_WINDOW_MS) {
+    lastBroadcastMs = nowMs;   // a repeat; the burst is still going
+    return;
+  }
   lastBroadcastSeq = m->seq;
+  lastBroadcastMs = nowMs;
   haveBroadcastSeq = true;
   if (m->showId != 0 && m->showId != currentShowId) return;
   GenericTimedMessage g;
@@ -1897,7 +1989,7 @@ void buildConfigResponse(ReceiverConfigResponseMessage* msg) {
   msg->reserved[0]      = (uint8_t)(NODE_ID >> 8);
   msg->reserved[1]      = BOARD_TYPE;
   msg->reserved[3]      = RX_CAP_STATUS_FLAGS | RX_CAP_TIMED_PAUSE | RX_CAP_RF_CONFIG |
-                          RX_CAP_RADIO_KIND | RX_CAP_BEAT_FLASH |
+                          RX_CAP_RADIO_KIND | RX_CAP_BEAT_FLASH | RX_CAP_RADIO_POWER |
                           (isSx() ? RX_CAP_BIG_FRAMES : 0);
   // reserved[1] is the board type, so channel / system ID use [4] / [5].
   // On the SX1280 the channel is the one actually in use (values it can't
@@ -1905,6 +1997,23 @@ void buildConfigResponse(ReceiverConfigResponseMessage* msg) {
   msg->reserved[4]      = isSx() ? omni_sx::effectiveChannel(rfChannel) : rfChannel;
   msg->reserved[5]      = rfSystemId;
   msg->reserved[6]      = (uint8_t)radioKind;
+  // v44: radio power as applied (RX_CAP_RADIO_POWER).
+  msg->reserved[2]      = (uint8_t)txPowerAppliedDbm();
+  msg->reserved[7]      = rfRxGainNow();
+  msg->reserved[3]     |= RX_CAP_CONFIG_EXT;
+}
+
+// v45: the extension block that follows the 17-byte response
+// (RX_CAP_CONFIG_EXT). RF2 fields stay at their "none" values until those
+// features land.
+void buildConfigExt(ReceiverConfigExt* ext) {
+  memset(ext, 0, sizeof(*ext));
+  ext->ver           = CONFIG_EXT_VERSION;
+  ext->powerCapDbm   = isSx() ? sxPowerCapDbm : 127;
+  ext->profile       = isSx() ? sxProfile : CONFIG_EXT_NONE;
+  ext->backupChannel = CONFIG_EXT_NONE;
+  ext->rfConfigGen   = rfGen;
+  ext->rfPendingGen  = rfPendingGen;
 }
 
 // FW v22: load the CONFIG_RESPONSE into the ACK TX FIFO so the dongle's
@@ -1913,9 +2022,10 @@ void buildConfigResponse(ReceiverConfigResponseMessage* msg) {
 // configResponsePending so refreshAckPayload() / the periodic 250ms
 // refresh won't clobber it before the dongle pulls it.
 void loadConfigResponseIntoAck() {
-  ReceiverConfigResponseMessage msg;
-  buildConfigResponse(&msg);
-  radioLoadReply(&msg, sizeof(msg));
+  uint8_t buf[RECEIVER_CONFIG_RESPONSE_EXT_LEN];
+  buildConfigResponse((ReceiverConfigResponseMessage*)buf);
+  buildConfigExt((ReceiverConfigExt*)(buf + RECEIVER_CONFIG_RESPONSE_LEN));
+  radioLoadReply(buf, sizeof(buf));
   lastAckPayloadValid = false;
   configResponsePending = true;
   lastAckPayloadRefresh = millis();
@@ -1928,11 +2038,78 @@ void loadConfigResponseIntoAck() {
 // [FIRE_DURATION_MS_MIN, FIRE_DURATION_MS_MAX] before persisting, so
 // the response always reports the actually-applied (clamped) value
 // rather than what the host requested.
-void handleConfigQuery(ReceiverConfigSetMessage* m) {
+//
+// v44: CFG_FLAG_SET_TX_POWER / CFG_FLAG_SET_RX_GAIN (in the longer
+// ReceiverConfigSetMessageV44) set the radio power, applied at once and
+// persisted. A duplicate query (dongle retry) re-applies the same values.
+// The response reports what was applied after clamping.
+void handleConfigQuery(const uint8_t* buf, uint8_t len) {
+  const ReceiverConfigSetMessage* m = (const ReceiverConfigSetMessage*)buf;
   if (m->flags & CFG_FLAG_SET_FIRE_DURATION) {
     saveFireDurationToNVS(m->fire_duration_ms);
     Serial.print(F("Config: fire_duration_ms set to "));
     Serial.println(fireDurationMs);
+  }
+  if (len >= sizeof(ReceiverConfigSetMessageV44) &&
+      (m->flags & (CFG_FLAG_SET_TX_POWER | CFG_FLAG_SET_RX_GAIN))) {
+    const ReceiverConfigSetMessageV44* p = (const ReceiverConfigSetMessageV44*)buf;
+    bool setTx = (m->flags & CFG_FLAG_SET_TX_POWER) != 0;
+    bool setRx = (m->flags & CFG_FLAG_SET_RX_GAIN) != 0;
+    int8_t txStore = 0;
+    if (setTx) {
+      if (isSx()) {
+        sxPowerDbm = omni_sx::clampPower(p->tx_power_dbm, sxPowerCapDbm);
+        txStore = sxPowerDbm;
+      } else {
+        nrfPowerDbm = omniNrfLevelDbm(omniNrfLevel(p->tx_power_dbm, boardVersion));
+        txStore = nrfPowerDbm;
+      }
+    }
+    if (setRx) rfRxGainRaw = omniSanitizeRxGain(p->rx_gain, isSx());
+    if (isSx()) {
+      omni_sx::Config sc;
+      fillSxConfig(sc);
+      omni_sx::reconfigure(sc);
+    } else {
+      applyNrfRadioPower(true);
+    }
+    saveRadioPowerToNVS(setTx, txStore, setRx, rfRxGainRaw);
+    Serial.print(F("Config: tx_power_dbm="));
+    Serial.print(txPowerAppliedDbm());
+    Serial.print(F(" rx_gain=0x"));
+    Serial.println(rfRxGainNow(), HEX);
+  }
+  // v45: SX1280 regional power cap (CFG_FLAG_SET_POWER_CAP). The cap is
+  // clamped to the hardware limit, the TX power to the new cap, and both are
+  // persisted. nRF24 receivers ignore it.
+  // v45 (T13): stage (or drop) an RF config for a later RF_SWITCH. Not
+  // during probation: the staged generation is what gets committed then.
+  if (len >= CFG_V45_STAGE_LEN && (m->flags & CFG_FLAG_STAGE_RF) && isSx() && !rfProbation) {
+    const ReceiverConfigSetMessageV45* p = (const ReceiverConfigSetMessageV45*)buf;
+    if (p->stage_gen == RF_STAGE_CLEAR) {
+      rfStageClear();
+      Serial.println(F("Config: staged RF config dropped"));
+    } else if (p->stage_channel <= 125 && p->stage_profile < omni_sx::PROFILE_COUNT) {
+      rfPendingGen = p->stage_gen;
+      rfPendingCh = p->stage_channel;
+      rfPendingProf = p->stage_profile;
+      Serial.printf("Config: staged RF gen %u ch %u profile %u\n",
+                    rfPendingGen, rfPendingCh, rfPendingProf);
+    }
+  }
+  if (len >= CFG_V45_PCAP_LEN &&
+      (m->flags & CFG_FLAG_SET_POWER_CAP) && isSx()) {
+    const ReceiverConfigSetMessageV45* p = (const ReceiverConfigSetMessageV45*)buf;
+    sxPowerCapDbm = omni_sx::clampPower(p->power_cap_dbm, SX_PWR_HARD_MAX_DBM);
+    sxPowerDbm    = omni_sx::clampPower(sxPowerDbm, sxPowerCapDbm);
+    omni_sx::Config sc;
+    fillSxConfig(sc);
+    omni_sx::reconfigure(sc);
+    saveSxConfigToNVS(sxProfile, sxPowerDbm, sxPowerCapDbm);
+    Serial.print(F("Config: power_cap_dbm="));
+    Serial.print(sxPowerCapDbm);
+    Serial.print(F(" tx_power_dbm="));
+    Serial.println(sxPowerDbm);
   }
   loadConfigResponseIntoAck();
 }
@@ -2079,6 +2256,90 @@ void loadFireDurationFromNVS() {
   }
 }
 
+// v45 (T13): staged RF switch (omni_proto_ext.h). rfGen is the generation
+// of the RF config in force (NVS rf_gen); the pending one waits for
+// RF_SWITCH; after a switch the old settings are kept until the dongle is
+// heard on the new ones (probation), and restored if it isn't.
+static const char* CONFIG_KEY_RF_GEN = "rf_gen";
+
+void rfStageClear() {
+  rfPendingGen = RF_STAGE_CLEAR;
+  rfSwitchScheduled = false;
+}
+
+void applyRadioChannelProfile(uint8_t ch, uint8_t prof) {
+  rfChannel = ch;
+  sxProfile = prof;
+  omni_sx::Config sc;
+  fillSxConfig(sc);
+  omni_sx::reconfigure(sc);
+}
+
+// RF_SWITCH broadcast: schedule the switch if it names what we hold.
+void handleRfSwitch(const uint8_t* buf, uint8_t len, uint32_t rxMs) {
+  if (len < sizeof(RfSwitchMessage) || !isSx()) return;
+  const RfSwitchMessage* m = (const RfSwitchMessage*)buf;
+  if (m->gen != rfPendingGen || m->channel != rfPendingCh || m->profile != rfPendingProf) return;
+  if (m->delayMs > RF_SWITCH_MAX_DELAY_MS) return;
+  if (rfSwitchScheduled) return;   // the first copy we heard sets the time
+  rfSwitchScheduled = true;
+  rfSwitchAtMs = rxMs + m->delayMs;
+  Serial.printf("RF switch to gen %u scheduled in %u ms\n", m->gen, m->delayMs);
+}
+
+// Called every receiver loop pass.
+void serviceRfSwitch() {
+  uint32_t now = millis();
+  if (rfSwitchScheduled && (int32_t)(now - rfSwitchAtMs) >= 0) {
+    rfSwitchScheduled = false;
+    rfPrevCh = rfChannel;
+    rfPrevProf = sxProfile;
+    applyRadioChannelProfile(rfPendingCh, rfPendingProf);
+    rfProbation = true;
+    rfProbationStartMs = now;
+    Serial.printf("RF switched to ch %u profile %u (probation)\n", rfChannel, sxProfile);
+    return;
+  }
+  if (!rfProbation) return;
+  if (lastMessageReceivedTime != 0 &&
+      (int32_t)((uint32_t)lastMessageReceivedTime - rfProbationStartMs) > 0) {
+    // Heard the dongle on the new settings: keep them.
+    rfProbation = false;
+    rfGen = rfPendingGen;
+    saveRfConfigToNVS(rfChannel, rfSystemId);
+    saveSxConfigToNVS(sxProfile, sxPowerDbm, sxPowerCapDbm);
+    identityPrefs.begin(IDENTITY_NS, false);
+    identityPrefs.putUChar(CONFIG_KEY_RF_GEN, rfGen);
+    identityPrefs.end();
+    rfStageClear();
+    Serial.printf("RF gen %u committed\n", rfGen);
+  } else if (now - rfProbationStartMs > RF_SWITCH_PROBATION_MS) {
+    rfProbation = false;
+    applyRadioChannelProfile(rfPrevCh, rfPrevProf);
+    rfStageClear();
+    Serial.println(F("RF switch: dongle not heard on the new settings; reverted"));
+  }
+}
+
+void loadRfGenFromNVS() {
+  identityPrefs.begin(IDENTITY_NS, true);
+  rfGen = identityPrefs.getUChar(CONFIG_KEY_RF_GEN, 0);
+  identityPrefs.end();
+}
+
+// v45 (T9): RF2 network key (SETKEY).
+rf2::Key rfKey;
+bool haveRfKey = false;
+void loadRfKeyFromNVS() {
+  identityPrefs.begin(IDENTITY_NS, true);
+  haveRfKey = identityPrefs.getBytes(CONFIG_KEY_RF_KEY, rfKey.b, sizeof(rfKey.b)) == sizeof(rfKey.b);
+  identityPrefs.end();
+}
+// For the dongle role's status tick: fingerprint, or -1 without a key.
+int32_t rfKeyFingerprintOrNone() {
+  return haveRfKey ? (int32_t)rf2::keyFingerprint(rfKey) : -1;
+}
+
 void loadRfConfigFromNVS() {
   identityPrefs.begin(IDENTITY_NS, true);  // read-only
   uint8_t ch  = identityPrefs.getUChar(CONFIG_KEY_RF_CH, DEFAULT_RF_CHANNEL);
@@ -2095,6 +2356,8 @@ void loadRadioConfigFromNVS() {
   sxProfile     = identityPrefs.getUChar(CONFIG_KEY_SX_PROF, SX_PROFILE_DEFAULT);
   sxPowerDbm    = identityPrefs.getChar(CONFIG_KEY_SX_PWR, SX_PWR_DEFAULT_DBM);
   sxPowerCapDbm = identityPrefs.getChar(CONFIG_KEY_SX_PCAP, SX_PWR_HARD_MAX_DBM);
+  nrfPowerDbm   = identityPrefs.getChar(OMNI_NVS_KEY_NRF_PWR, NRF_PWR_UNSET);
+  rfRxGainRaw   = identityPrefs.getUChar(OMNI_NVS_KEY_RF_RXG, RF_RXG_UNSET);
   identityPrefs.end();
   if (radioOverride > 2) radioOverride = 0;
   if (sxProfile >= omni_sx::PROFILE_COUNT) sxProfile = SX_PROFILE_DEFAULT;
@@ -2105,6 +2368,45 @@ void loadRadioConfigFromNVS() {
 bool saveRadioOverrideToNVS(uint8_t v) {
   identityPrefs.begin(IDENTITY_NS, false);
   bool ok = identityPrefs.putUChar(CONFIG_KEY_RADIO, v) > 0;
+  identityPrefs.end();
+  return ok;
+}
+
+// v44: TX power / RX gain as applied now (omni_radio_power.h).
+uint8_t rfRxGainNow() { return omniSanitizeRxGain(rfRxGainRaw, isSx()); }
+
+int8_t txPowerAppliedDbm() {
+  if (isSx()) return omni_sx::appliedPowerDbm();
+  return omniNrfLevelDbm(omniNrfLevel(nrfPowerDbm, boardVersion));
+}
+
+void fillSxConfig(omni_sx::Config& sc) {
+  sc.channel     = rfChannel;
+  sc.systemId    = rfSystemId;
+  sc.profile     = sxProfile;
+  sc.powerDbm    = sxPowerDbm;
+  sc.powerCapDbm = sxPowerCapDbm;
+  sc.rxGain      = rfRxGainNow();
+}
+
+// nRF24 only. The nRF24 takes register writes only in standby or power
+// down, so leave RX around the write. startListening() flushes the ACK
+// FIFO; callers load the next ACK payload afterwards.
+void applyNrfRadioPower(bool listening) {
+  if (listening) radio.stopListening();
+  radio.setPALevel(omniNrfLevel(nrfPowerDbm, boardVersion),
+                   (rfRxGainNow() & RF_RXG_BOOST) != 0);
+  if (listening) radio.startListening();
+}
+
+bool saveRadioPowerToNVS(bool setTx, int8_t txDbm, bool setRx, uint8_t rxGain) {
+  identityPrefs.begin(IDENTITY_NS, false);
+  bool ok = true;
+  if (setTx) {
+    const char* key = isSx() ? OMNI_NVS_KEY_SX_PWR : OMNI_NVS_KEY_NRF_PWR;
+    ok = (identityPrefs.putChar(key, txDbm) > 0) && ok;
+  }
+  if (setRx) ok = (identityPrefs.putUChar(OMNI_NVS_KEY_RF_RXG, rxGain) > 0) && ok;
   identityPrefs.end();
   return ok;
 }
@@ -2176,9 +2478,48 @@ bool handleProvisioningLine(const char* line) {
     Serial.print(boardVersion);
     // v37: flash_omni.py reads RADIO= to pick / guard the image.
     Serial.print(F(" RADIO="));
-    Serial.print(isSx() ? F("sx1280") : F("nrf24"));
+    // The fitted radio, not isSx(): an SX1280-only image on an nRF24
+    // board (wrong-radio state) must still say nrf24.
+    Serial.print(radioKind == OMNI_RADIO_SX1280 ? F("sx1280") : F("nrf24"));
     Serial.print(F(" FW="));
-    Serial.println(FW_VERSION);
+    Serial.print(FW_VERSION);
+    // v45: RF2 network key fingerprint (none = not provisioned).
+    Serial.print(F(" KEYFP="));
+    if (haveRfKey) Serial.printf("%04x", rf2::keyFingerprint(rfKey));
+    else Serial.print(F("none"));
+    Serial.println();
+    return true;
+  }
+
+  // v45 (T9): RF2 network key, 32 hex digits, generated by the host and
+  // stored in NVS. `SETKEY -` clears it. Only the fingerprint is ever
+  // printed back.
+  if (strncmp(line, "SETKEY ", 7) == 0) {
+    const char* arg = line + 7;
+    while (*arg == ' ') arg++;
+    if (strcmp(arg, "-") == 0) {
+      identityPrefs.begin(IDENTITY_NS, false);
+      identityPrefs.remove(CONFIG_KEY_RF_KEY);
+      identityPrefs.end();
+      haveRfKey = false;
+      Serial.println(F("OK SETKEY KEYFP=none"));
+      return true;
+    }
+    rf2::Key k;
+    if (!rf2::parseKeyHex(arg, &k)) {
+      Serial.println(F("ERR SETKEY -- usage: SETKEY <32 hex digits> | SETKEY -"));
+      return true;
+    }
+    identityPrefs.begin(IDENTITY_NS, false);
+    bool ok = identityPrefs.putBytes(CONFIG_KEY_RF_KEY, k.b, sizeof(k.b)) == sizeof(k.b);
+    identityPrefs.end();
+    if (!ok) {
+      Serial.println(F("ERR SETKEY -- save failed"));
+      return true;
+    }
+    rfKey = k;
+    haveRfKey = true;
+    Serial.printf("OK SETKEY KEYFP=%04x\n", rf2::keyFingerprint(rfKey));
     return true;
   }
 
@@ -2189,7 +2530,9 @@ bool handleProvisioningLine(const char* line) {
     Serial.print(F(" RF_SYSTEM_ID="));
     Serial.print(rfSystemId);
     Serial.print(F(" RADIO="));
-    Serial.print(isSx() ? F("sx1280") : F("nrf24"));
+    // The fitted radio, not isSx(): an SX1280-only image on an nRF24
+    // board (wrong-radio state) must still say nrf24.
+    Serial.print(radioKind == OMNI_RADIO_SX1280 ? F("sx1280") : F("nrf24"));
     if (isSx()) {
       Serial.print(F(" SX_CHANNEL="));
       Serial.print(omni_sx::effectiveChannel(rfChannel));
@@ -2199,7 +2542,16 @@ bool handleProvisioningLine(const char* line) {
       Serial.print(sxPowerDbm);
       Serial.print(F(" SX_POWER_CAP_DBM="));
       Serial.print(sxPowerCapDbm);
+      // v45: link quality of the last frame heard from the dongle.
+      if (omni_sx::lastRxRssi() != SX_LQ_NONE) {
+        Serial.print(F(" LAST_RSSI_DBM="));
+        Serial.print(omni_sx::lastRxRssi());
+      }
     }
+    Serial.print(F(" TX_POWER_DBM="));
+    Serial.print(txPowerAppliedDbm());
+    Serial.print(F(" RX_GAIN=0x"));
+    Serial.print(rfRxGainNow(), HEX);
     Serial.println();
     return true;
   }
@@ -2895,6 +3247,23 @@ void setup() {
   loadIdentityFromNVS();
   loadFireDurationFromNVS();
   loadRfConfigFromNVS();
+  loadRfKeyFromNVS();
+  loadRfGenFromNVS();
+
+#if !OMNI_FW_NRF24
+  // v45: this image drives only the SX1280. On any other board, stay up on
+  // USB serial (GETID / SETRADIO / reflash all work) with a distinct LED
+  // pattern, and never mark an OTA image valid, so the bootloader rolls an
+  // OTA install back at the next reset.
+  if (omniPins->radio != OMNI_RADIO_SX1280) {
+    radioUnsupported = true;
+    statusStrip.begin();
+    Serial.println(F("ERROR: this firmware drives only the SX1280 radio and this board "
+                     "has none (or SETRADIO 1 forces nRF24). Flash the dual-radio "
+                     "image (byh_omni_v<N>-dual) or send SETRADIO 0."));
+    return;
+  }
+#endif
 
   pinMode(SHIFT_IN_CLOCK, OUTPUT);
   pinMode(SHIFT_IN_LATCH, OUTPUT);
@@ -2942,6 +3311,11 @@ void setup() {
     cfg.sxProfile          = sxProfile;
     cfg.sxPowerDbm         = sxPowerDbm;
     cfg.sxPowerCapDbm      = sxPowerCapDbm;
+    cfg.nrfPowerDbm        = nrfPowerDbm;
+    cfg.rxGainRaw          = rfRxGainRaw;
+    cfg.rfChannel          = rfChannel;
+    cfg.rfSystemId         = rfSystemId;
+    cfg.rfKeyFingerprint   = rfKeyFingerprintOrNone;
     cfg.fwVersion          = FW_VERSION;
     cfg.ident              = RECEIVER_IDENT;
     cfg.hubMode            = (omniRole == OMNI_ROLE_HUB_DONGLE);
@@ -2977,11 +3351,7 @@ void setup() {
 
   if (isSx()) {
     omni_sx::Config sc;
-    sc.channel     = rfChannel;
-    sc.systemId    = rfSystemId;
-    sc.profile     = sxProfile;
-    sc.powerDbm    = sxPowerDbm;
-    sc.powerCapDbm = sxPowerCapDbm;
+    fillSxConfig(sc);
     while (!omni_sx::begin(sc, NODE_ID, true)) {
       Serial.println(F("ERROR: SX1280 not responding!"));
       delay(5000);
@@ -2991,7 +3361,9 @@ void setup() {
     Serial.print(F(" profile="));
     Serial.print(sxProfile);
     Serial.print(F(" power_dbm="));
-    Serial.println(omni_sx::appliedPowerDbm());
+    Serial.print(omni_sx::appliedPowerDbm());
+    Serial.print(F(" rx_gain=0x"));
+    Serial.println(omni_sx::appliedRxGain(), HEX);
   } else {
   if (boardVersion < 6) SPI.begin(36, 37, 35);
   else                  SPI.begin(35, 33, 34);
@@ -3008,8 +3380,8 @@ void setup() {
     delay(5000);
   }
   radio.setDataRate(RF24_250KBPS);
-  if (boardVersion < 6) radio.setPALevel(RF24_PA_HIGH);
-  else                   radio.setPALevel(RF24_PA_MAX);
+  // v44: board default (pre-v6 HIGH, else MAX) unless the host set a level.
+  applyNrfRadioPower(false);
   radio.setChannel(rfChannel);
   radio.setRetries(15, 5);
   radio.setCRCLength(RF24_CRC_16);
@@ -3055,7 +3427,24 @@ void setup() {
   otaMarkAppValidIfPending();
 }
 
+// v45: wrong-radio state (SX1280-only image, no SX1280): status LEDs
+// alternate red / blue once a second.
+void updateWrongRadioStatusLEDs() {
+  bool phase = (millis() / 500) & 1;
+  for (int i = 0; i < STATUS_LED_COUNT; i++) {
+    bool red = ((i & 1) == 0) == phase;
+    statusStrip.setPixelColor(i, red ? statusStrip.Color(160, 0, 0) : statusStrip.Color(0, 0, 160));
+  }
+  statusStrip.show();
+}
+
 void loop() {
+  if (radioUnsupported) {
+    serviceSerialProvisioning();
+    updateWrongRadioStatusLEDs();
+    delay(10);
+    return;
+  }
   if (omniRole != OMNI_ROLE_RECEIVER) {
     omni_dongle::loop();
     return;
@@ -3071,6 +3460,8 @@ void loop() {
     delay(10);
     return;
   }
+
+  serviceRfSwitch();   // v45 (T13)
 
   // While we're in OTA flash mode, run a tight inner loop dedicated to
   // ingesting OTA frames + repainting the OTA status LEDs. Skip the
@@ -3123,6 +3514,7 @@ void loop() {
       // Broadcast control (T27): no ACK went out, so the ACK payload and
       // the poll-contact bookkeeping are left alone.
       if (mType == BCAST_CONTROL) handleBroadcast(buf, msgSize);
+      else if (mType == RF_SWITCH) handleRfSwitch(buf, msgSize, rxMs);
       continue;
     }
     gotCommand = true;
@@ -3187,7 +3579,7 @@ void loop() {
         break;
       case RECEIVER_CONFIG_QUERY:
         if (msgSize >= sizeof(ReceiverConfigSetMessage)) {
-          handleConfigQuery((ReceiverConfigSetMessage*)buf);
+          handleConfigQuery(buf, msgSize);
           // Skip the normal post-command refreshAckPayload() below --
           // it would no-op anyway thanks to configResponsePending, but
           // bail explicitly so the intent is obvious. The response is

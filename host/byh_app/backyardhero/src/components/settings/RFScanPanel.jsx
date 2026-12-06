@@ -14,6 +14,10 @@ const WIFI_CHANNELS = [
 
 const NRF_BASE_MHZ = 2400;
 
+// byh_omni v45 SX1280 scans report RSSI (dBm at the chip) per channel as
+// `avg` / `pk` (scan.unit === "dbm"). Bars show height above this floor.
+const DBM_FLOOR = -110;
+
 // Map an nRF24 channel to its center frequency in MHz.
 const nrfFreq = (ch) => NRF_BASE_MHZ + ch;
 
@@ -119,20 +123,26 @@ export default function RFScanPanel() {
     }
   }, [scan?.recommended_ch, blockedReason]);
 
-  // Pre-compute max hit count so the bar widths are scaled within the chart.
+  // Bar value per channel: hit count (nRF24 RPD) or dBm above DBM_FLOOR
+  // (SX1280 RSSI). maxHits scales the bars.
+  const isDbm = scan?.unit === "dbm";
   const { results, maxHits } = useMemo(() => {
-    const r = scan?.results || [];
+    const r = (scan?.results || []).map((row) => ({
+      ...row,
+      v: isDbm ? Math.max(0, (row.avg ?? DBM_FLOOR) - DBM_FLOOR) : row.hits,
+    }));
     let m = 0;
-    for (const row of r) if (row.hits > m) m = row.hits;
+    for (const row of r) if (row.v > m) m = row.v;
     return { results: r, maxHits: m || 1 };
-  }, [scan]);
+  }, [scan, isDbm]);
 
   return (
     <div className="flex flex-col gap-3">
       <p className="text-xs text-fg-muted leading-snug">
-        Sample every nRF24 channel using the base's RPD register to find
-        the least congested band. Picks up Wi-Fi, BLE, microwaves — anything
-        radiating &gt; -64 dBm during the sweep.
+        Sample every channel from the base to find the least congested band.
+        Picks up Wi-Fi, BLE, microwaves. An nRF24 base counts readings above
+        about -64 dBm; an SX1280 omni base measures the signal level on each
+        channel and only recommends channels inside the 2.4 GHz band.
       </p>
 
       <div className="flex items-center gap-3 text-sm">
@@ -173,6 +183,7 @@ export default function RFScanPanel() {
           currentChannel={currentChannel}
           results={results}
           maxHits={maxHits}
+          isDbm={isDbm}
         />
       )}
     </div>
@@ -193,8 +204,10 @@ function ScanModal({
   currentChannel,
   results,
   maxHits,
+  isDbm,
 }) {
   const recommended = scan?.recommended_ch;
+  const backup = scan?.backup_ch;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
@@ -281,6 +294,7 @@ function ScanModal({
                 <div className="text-xs text-ok-fg/70 mt-1">
                   {recommended != null &&
                     `${(NRF_BASE_MHZ + recommended) / 1000} GHz`}
+                  {backup != null && ` · backup ch ${backup}`}
                 </div>
                 {recommended != null && recommended !== currentChannel && (
                   <Button
@@ -307,9 +321,11 @@ function ScanModal({
                   <Badge
                     key={t.ch}
                     tone={i === 0 ? "ok" : "neutral"}
-                    title={`hits=${t.hits}, score=${t.score}`}
+                    title={isDbm ? `interference ≈ ${t.score} dBm` : `hits=${t.hits}, score=${t.score}`}
                   >
-                    <span className="font-mono">ch {t.ch} · {t.hits}h</span>
+                    <span className="font-mono">
+                      ch {t.ch} · {isDbm ? `${Math.round(t.score)} dBm` : `${t.hits}h`}
+                    </span>
                   </Badge>
                 ))}
               </div>
@@ -322,6 +338,7 @@ function ScanModal({
               maxHits={maxHits}
               currentChannel={currentChannel}
               recommended={recommended}
+              isDbm={isDbm}
             />
           )}
 
@@ -337,7 +354,7 @@ function ScanModal({
   );
 }
 
-function ScanChart({ results, maxHits, currentChannel, recommended }) {
+function ScanChart({ results, maxHits, currentChannel, recommended, isDbm }) {
   // Render a horizontal-channel chart: x-axis is nRF channel 0..125, y-axis
   // is hit count. We draw thin colored bars + Wi-Fi-band background swatches
   // so the operator can see at a glance where the dominant Wi-Fi APs sit.
@@ -346,8 +363,11 @@ function ScanChart({ results, maxHits, currentChannel, recommended }) {
   const padL = 28, padR = 8, padT = 8, padB = 22;
   const innerW = W - padL - padR;
   const innerH = H - padT - padB;
-  const xs = (ch) => padL + ((ch / 125) * innerW);
-  const barW = innerW / 126 * 0.9;
+  // SX1280 scans cover 0..100 (2400..2500 MHz), nRF24 0..125.
+  const maxCh = isDbm ? 100 : 125;
+  const xs = (ch) => padL + ((ch / maxCh) * innerW);
+  const barW = innerW / (maxCh + 1) * 0.9;
+  const yLabel = (v) => (isDbm ? `${Math.round(v + DBM_FLOOR)}` : `${Math.round(v)}`);
 
   return (
     <div className="bg-gray-800/40 border border-gray-700 rounded p-2">
@@ -356,7 +376,7 @@ function ScanChart({ results, maxHits, currentChannel, recommended }) {
         {WIFI_CHANNELS.map((w) => {
           // freq bounds: w.freq ± 11 MHz, mapped to nRF channels
           const lo = Math.max(0, w.freq - 11 - NRF_BASE_MHZ);
-          const hi = Math.min(125, w.freq + 11 - NRF_BASE_MHZ);
+          const hi = Math.min(maxCh, w.freq + 11 - NRF_BASE_MHZ);
           const x = xs(lo);
           const width = xs(hi) - xs(lo);
           return (
@@ -400,24 +420,24 @@ function ScanChart({ results, maxHits, currentChannel, recommended }) {
             strokeWidth="1"
           />
           <text x={4} y={padT + 6} fontSize="9" fill="#94a3b8">
-            {maxHits}
+            {yLabel(maxHits)}
           </text>
           <text x={4} y={padT + innerH / 2 + 3} fontSize="9" fill="#94a3b8">
-            {Math.round(maxHits / 2)}
+            {yLabel(maxHits / 2)}
           </text>
           <text x={4} y={padT + innerH + 4} fontSize="9" fill="#94a3b8">
-            0
+            {yLabel(0)}
           </text>
         </g>
 
         {/* Channel bars */}
         {results.map((r) => {
-          const h = (r.hits / maxHits) * innerH;
+          const h = (r.v / maxHits) * innerH;
           const x = xs(r.ch) - barW / 2;
           const y = padT + (innerH - h);
           let fill = "#10b981"; // emerald — quiet
-          if (r.hits > maxHits * 0.66) fill = "#ef4444";   // red — loud
-          else if (r.hits > maxHits * 0.33) fill = "#f59e0b"; // amber
+          if (r.v > maxHits * 0.66) fill = "#ef4444";   // red — loud
+          else if (r.v > maxHits * 0.33) fill = "#f59e0b"; // amber
           return (
             <rect
               key={r.ch}
@@ -427,7 +447,9 @@ function ScanChart({ results, maxHits, currentChannel, recommended }) {
               height={h}
               fill={fill}
             >
-              <title>{`ch ${r.ch} · ${r.hits} hits · ${(NRF_BASE_MHZ + r.ch) / 1000} GHz`}</title>
+              <title>{isDbm
+                ? `ch ${r.ch} · avg ${r.avg} dBm · peak ${r.pk} dBm · ${(NRF_BASE_MHZ + r.ch) / 1000} GHz`
+                : `ch ${r.ch} · ${r.hits} hits · ${(NRF_BASE_MHZ + r.ch) / 1000} GHz`}</title>
             </rect>
           );
         })}

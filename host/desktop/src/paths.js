@@ -57,6 +57,11 @@ const resources = {
   // committed -- resources/ is gitignored). Holds the shared bug-report
   // signing secret + cloud gateway URL the in-app support ticket uses.
   runtimeConfig: path.join(resourcesRoot, 'runtime-config.json'),
+  // Desktop-only launchers: stop each service when the main process goes
+  // away (crash, force quit). Copied out of desktop/launcher by
+  // build-resources; in `npm start` dev they are read from the source tree.
+  pyLauncher: path.join(isPackaged ? path.join(resourcesRoot, 'launcher') : path.join(__dirname, '..', 'launcher'), 'byh_launch.py'),
+  nextLauncher: path.join(isPackaged ? path.join(resourcesRoot, 'launcher') : path.join(__dirname, '..', 'launcher'), 'next_launch.js'),
   // ffmpeg is optional (only the firing-profile audio feature needs it).
   ffmpeg: path.join(resourcesRoot, 'ffmpeg', isWin ? 'ffmpeg.exe' : 'ffmpeg'),
 };

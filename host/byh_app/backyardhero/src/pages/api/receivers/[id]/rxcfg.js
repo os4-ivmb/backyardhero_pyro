@@ -3,6 +3,7 @@ import path from 'path';
 import { ensureHardware } from '@/util/apiGuards';
 import { COMMAND_DIR } from '@/util/paths';
 import { writeCommandFile } from '@/util/commandFile';
+import { applyRadioPower } from '@/util/radioPower';
 
 /**
  * POST /api/receivers/:id/rxcfg
@@ -18,6 +19,9 @@ import { writeCommandFile } from '@/util/commandFile';
  *   { fire_duration_ms?: number }
  * If provided, the receiver also persists this fire pulse width to its
  * NVS before responding (clamped to 50..5000ms on the receiver side).
+ *
+ *   { tx_power_dbm?: number, rx_gain?: number }   (byh_omni v44+)
+ * Radio TX power / RX gain, applied and persisted by the receiver.
  */
 export default function handler(req, res) {
   if (!ensureHardware(res)) return;
@@ -42,6 +46,9 @@ export default function handler(req, res) {
     }
     cmd.fire_duration_ms = fdv;
   }
+  // byh_omni v44 radio power: TX dBm at the radio chip, RX gain byte.
+  const powerErr = applyRadioPower(body, cmd);
+  if (powerErr) return res.status(400).json({ error: powerErr });
 
   try {
     const folderPath = COMMAND_DIR;

@@ -1,4 +1,5 @@
 import asyncio
+import os
 import json
 import time
 
@@ -86,7 +87,10 @@ def test_udp_fallback_round_trip(modules, monkeypatch):
             assert daemon._publish_state_to_socket(b'{"daemon_lup":123,"udp":true}')
             await asyncio.sleep(.05)
             assert ws.LATEST_FW_STATE['udp'] is True
-            assert daemon._publish_state_to_socket(b'x' * 60001) is False
+            # Compressible oversize snapshots now go through (zlib); only
+            # ones that stay too large after compression fall back.
+            assert daemon._publish_state_to_socket(b'x' * 60001) is True
+            assert daemon._publish_state_to_socket(os.urandom(70000)) is False
         finally:
             consumer.cancel()
             await asyncio.gather(consumer, return_exceptions=True)

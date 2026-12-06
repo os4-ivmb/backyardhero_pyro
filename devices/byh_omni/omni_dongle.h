@@ -13,6 +13,17 @@ struct OmniDongleConfig {
   uint8_t  sxProfile;
   int8_t   sxPowerDbm;
   int8_t   sxPowerCapDbm;
+  // v44: nRF24 TX power and RX gain byte as stored in NVS (NRF_PWR_UNSET /
+  // RF_RXG_UNSET when never set). See omni_radio_power.h.
+  int8_t   nrfPowerDbm;
+  uint8_t  rxGainRaw;
+  // v45: RF channel / system ID as stored in NVS (rf_ch / rf_sid). The hub
+  // role still prefers its own hub_rfch.
+  uint8_t  rfChannel;
+  uint8_t  rfSystemId;
+  // v45 (T9): fingerprint of the RF2 network key in NVS (SETKEY), -1 if none.
+  // A function because SETKEY can change it while running.
+  int32_t (*rfKeyFingerprint)();
   uint16_t fwVersion;
   const char* ident;
   // true: WiFi AP + WebSocket host link. false: USB serial host link.

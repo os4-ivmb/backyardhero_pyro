@@ -87,7 +87,7 @@ function fmtElapsed(startMs, endMs) {
 // ---------------------------------------------------------------------------
 
 export default function DongleFlashPanel() {
-  const stateData = useStateFields(["fw_state.device_is_armed", "fw_state.dongle_board_type", "fw_state.dongle_board_type_reported", "fw_state.dongle_fw_version", "fw_state.dongle_ota", "fw_state.ota", "fw_state.show_loaded"]);
+  const stateData = useStateFields(["fw_state.device_is_armed", "fw_state.dongle_board_type", "fw_state.dongle_board_type_reported", "fw_state.dongle_fw_version", "fw_state.dongle_radio", "fw_state.dongle_ota", "fw_state.ota", "fw_state.show_loaded"]);
   const { latestFirmware, fetchLatestFirmware } = useAppStore();
   const [open, setOpen] = useState(false);
   const [latestBusy, setLatestBusy] = useState(false);
@@ -151,7 +151,7 @@ export default function DongleFlashPanel() {
   // Latest published firmware for this dongle's product (os4_dongle or
   // byh_omni). null when offline / not fetched / board type unknown -- in
   // that case we just don't show the buttons' version info.
-  const latestDongle = latestForBoard(latestFirmware, dongleBoardType, "dongle");
+  const latestDongle = latestForBoard(latestFirmware, dongleBoardType, "dongle", stateData?.fw_state?.dongle_radio);
   const latestDongleVersion = latestDongle?.version ?? null;
   const outOfDate = fwOutOfDate(dongleFw, latestDongleVersion);
 
