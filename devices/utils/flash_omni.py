@@ -35,6 +35,13 @@ Four modes:
 
 `--node N`, `--ident NAME`, and `--board-version N` skip the prompts.
 
+Two images (v45+): build_omni.sh makes the SX1280-only image
+(byh_omni_v<N>.bin, the default) and, with --dual, the dual-radio image
+(byh_omni_v<N>-dual.bin) that nRF24 omnis (board v10 and older) need.
+`flash_omni.py --dual` flashes the dual image. Without it, an omni that
+reports an nRF24 radio gets the dual image automatically when one of the
+same version has been built.
+
 Radio guard (v37): omni v11 boards carry an SX1280 instead of the nRF24 and
 need byh_omni v37 or newer (the app descriptor's version lists the radios,
 e.g. "byh-omni 37 nrf24,sx1280"). Before flashing, the script asks the
@@ -150,7 +157,8 @@ BIN_DIR = SKETCH_DIR / "bin"
 #   byh_omni_v<N>.bootloader.bin  -- chip bootloader, flashed at 0x1000
 #   byh_omni_v<N>.partitions.bin  -- partition table, flashed at 0x8000
 #   byh_omni_v<N>.boot_app0.bin   -- OTA next-app pointer, flashed at 0xe000
-APP_BIN_RE = re.compile(r"^byh_omni_v(\d+)\.bin$")
+APP_BIN_RE = re.compile(r"^byh_omni_v(\d+)(-dual)?\.bin$")
+DUAL_SUFFIX = "-dual"
 
 # Standard arduino-esp32 layout for lolin_s2_mini (default partition
 # table). NVS lives at 0x9000-0xdfff, in the gap between PARTITIONS and
@@ -174,8 +182,9 @@ def err(msg: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _latest_app_bin() -> tuple[int, Path]:
-    """Return (version, path) of the highest-versioned app binary."""
+def _latest_app_bin(dual: bool = False) -> tuple[int, Path]:
+    """Return (version, path) of the highest-versioned app binary: the
+    SX1280-only image, or the dual-radio (-dual) image when `dual`."""
     if not BIN_DIR.is_dir():
         raise SystemExit(
             f"[flash_omni] no bin dir at {BIN_DIR} -- run build_omni.sh first."
@@ -184,11 +193,16 @@ def _latest_app_bin() -> tuple[int, Path]:
     candidates: list[tuple[int, float, Path]] = []
     for p in BIN_DIR.iterdir():
         m = APP_BIN_RE.match(p.name)
-        if not m:
+        if not m or bool(m.group(2)) != dual:
             continue
         candidates.append((int(m.group(1)), p.stat().st_mtime, p))
 
     if not candidates:
+        if dual:
+            raise SystemExit(
+                f"[flash_omni] no dual-radio byh_omni_v*-dual.bin found in {BIN_DIR}.\n"
+                "  Build it with: devices/utils/build_omni.sh --dual"
+            )
         raise SystemExit(
             f"[flash_omni] no byh_omni_v*.bin found in {BIN_DIR}.\n"
             "  Run devices/utils/build_omni.sh first."
@@ -199,9 +213,18 @@ def _latest_app_bin() -> tuple[int, Path]:
     return v, p
 
 
-def find_latest_app_bin() -> Path:
-    """Path to the newest app binary."""
-    return _latest_app_bin()[1]
+def find_latest_app_bin(dual: bool = False) -> Path:
+    """Path to the newest app binary (dual-radio image when `dual`)."""
+    return _latest_app_bin(dual)[1]
+
+
+def dual_sibling(app_bin: Path) -> Path | None:
+    """The dual-radio image of the same version as `app_bin`, if built."""
+    m = APP_BIN_RE.match(app_bin.name)
+    if not m or m.group(2):
+        return None
+    p = app_bin.parent / f"byh_omni_v{m.group(1)}{DUAL_SUFFIX}.bin"
+    return p if p.is_file() else None
 
 
 def find_boot_app0_for(app_bin: Path) -> Path | None:
@@ -222,7 +245,7 @@ def find_boot_app0_for(app_bin: Path) -> Path | None:
     """
     m = APP_BIN_RE.match(app_bin.name)
     if m:
-        sibling = app_bin.parent / f"byh_omni_v{m.group(1)}.boot_app0.bin"
+        sibling = app_bin.parent / f"byh_omni_v{m.group(1)}{m.group(2) or ''}.boot_app0.bin"
         if sibling.is_file():
             return sibling
 
@@ -233,13 +256,14 @@ def find_boot_app0_for(app_bin: Path) -> Path | None:
     return None
 
 
-def find_latest_full_set() -> dict[str, Path]:
+def find_latest_full_set(dual: bool = False) -> dict[str, Path]:
     """Locate the four files needed for a first-time / full flash, all
-    matching the same FW_VERSION. Returns {offset: path}."""
-    version, app = _latest_app_bin()
-    bl = BIN_DIR / f"byh_omni_v{version}.bootloader.bin"
-    pt = BIN_DIR / f"byh_omni_v{version}.partitions.bin"
-    ba = BIN_DIR / f"byh_omni_v{version}.boot_app0.bin"
+    matching the same FW_VERSION (and image). Returns {offset: path}."""
+    version, app = _latest_app_bin(dual)
+    sfx = DUAL_SUFFIX if dual else ""
+    bl = BIN_DIR / f"byh_omni_v{version}{sfx}.bootloader.bin"
+    pt = BIN_DIR / f"byh_omni_v{version}{sfx}.partitions.bin"
+    ba = BIN_DIR / f"byh_omni_v{version}{sfx}.boot_app0.bin"
     missing = [p for p in (bl, pt, ba) if not p.is_file()]
     if missing:
         raise SystemExit(
@@ -815,6 +839,11 @@ def parse_args() -> argparse.Namespace:
              f"a file holding them, or 'auto' for {DEFAULT_RF_KEY_FILE}. Only its fingerprint is shown.",
     )
     p.add_argument(
+        "--dual", action="store_true",
+        help="flash the dual-radio image (byh_omni_v<N>-dual.bin, build it with "
+             "build_omni.sh --dual) that nRF24 omnis (board v10 and older) need.",
+    )
+    p.add_argument(
         "--force", action="store_true",
         help="flash even if the image doesn't drive the omni's radio (SX1280 on v11).",
     )
@@ -876,21 +905,38 @@ def board_radio(port: str, board_version: int | None) -> str | None:
 
 
 def check_image_radio(args: argparse.Namespace, port: str, app_bin: Path,
-                      board_version: int | None) -> None:
+                      board_version: int | None) -> Path:
+    """Check the image against the omni's radio. Returns the app image to
+    flash: `app_bin`, or its dual-radio sibling for an nRF24 omni when the
+    SX1280-only image was picked automatically."""
     radio = board_radio(port, board_version)
     if radio is None:
         log("radio unknown (omni didn't answer, no board version given); not checking.")
-        return
+        return app_bin
     have = image_radios(app_bin)
     if radio in have:
         log(f"radio {radio}: image drives {', '.join(sorted(have))} -- OK")
-        return
+        return app_bin
+    if radio == "nrf24" and args.bin is None and not args.force:
+        dual = dual_sibling(app_bin)
+        if dual is not None and radio in image_radios(dual):
+            log(f"nRF24 omni: flashing the dual-radio image {_format_bin_label(dual)} instead")
+            return dual
     msg = (f"this omni has an {radio} radio but {app_bin.name} only drives "
-           f"{', '.join(sorted(have)) or 'unknown'} (v11 boards need byh_omni v37+)")
+           f"{', '.join(sorted(have)) or 'unknown'}")
+    if radio == "nrf24":
+        msg += (" -- nRF24 omnis need the dual-radio image: build it with "
+                "`build_omni.sh --dual`, then flash with `flash_omni.py --dual`")
+    else:
+        msg += " (v11 boards need byh_omni v37+)"
     if args.force:
         log(f"WARNING: {msg}; flashing anyway (--force).")
-        return
+        return app_bin
     raise SystemExit(f"[flash_omni] refusing to flash: {msg}. Use --force to override.")
+
+
+def _swap_app(flash_pairs: list[tuple[str, Path]], app: Path) -> list[tuple[str, Path]]:
+    return [(off, app if off == OFFSET_APP else p) for off, p in flash_pairs]
 
 
 def _format_bin_label(p: Path) -> str:
@@ -940,7 +986,7 @@ def _main(args: argparse.Namespace) -> int:
     if args.full:
         if args.bin is not None:
             log("WARNING: --bin is ignored in --full mode (uses the full v<N>.* set).")
-        flash_pairs_dict = find_latest_full_set()
+        flash_pairs_dict = find_latest_full_set(args.dual)
         flash_pairs = [
             (OFFSET_BOOTLOADER, flash_pairs_dict[OFFSET_BOOTLOADER]),
             (OFFSET_PARTITIONS, flash_pairs_dict[OFFSET_PARTITIONS]),
@@ -951,7 +997,7 @@ def _main(args: argparse.Namespace) -> int:
         for off, p in flash_pairs:
             log(f"  {off}  {_format_bin_label(p)}")
     else:
-        app_bin = args.bin if args.bin else find_latest_app_bin()
+        app_bin = args.bin if args.bin else find_latest_app_bin(args.dual)
         app_bin = app_bin.resolve()
         if not app_bin.is_file():
             err(f"binary not found: {app_bin}")
@@ -987,7 +1033,7 @@ def _main(args: argparse.Namespace) -> int:
 
     if args.full:
         node_id, ident, board_version = collect_identity_prompts(args)
-        check_image_radio(args, port, app_image, board_version)
+        flash_pairs = _swap_app(flash_pairs, check_image_radio(args, port, app_image, board_version))
         run_esptool_flash(port, flash_pairs)
         # Send SETID with the hardware board version in one
         # transaction/restart once the omni answers GETID.
@@ -996,14 +1042,14 @@ def _main(args: argparse.Namespace) -> int:
 
     if args.set_id:
         node_id, ident, board_version = collect_identity_prompts(args)
-        check_image_radio(args, port, app_image, board_version)
+        flash_pairs = _swap_app(flash_pairs, check_image_radio(args, port, app_image, board_version))
         run_esptool_flash(port, flash_pairs)
         post_flash_provision(port, node_id, ident, board_version)
         return 0
 
     # Default: app-only flash, no provisioning. Confirm post-flash that
     # the chip's preserved identity is intact.
-    check_image_radio(args, port, app_image, args.board_version)
+    flash_pairs = _swap_app(flash_pairs, check_image_radio(args, port, app_image, args.board_version))
     run_esptool_flash(port, flash_pairs)
     seen_id, seen_ident, seen_board_version = post_flash_confirm_identity(port)
 

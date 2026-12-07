@@ -11,7 +11,8 @@ import { buildShowReceiverCueMap } from "@/util/showReceivers";
 import { audioFieldFromShow } from "@/utils/audioTracks";
 import { asyncAlert } from "@/components/common/AsyncPrompt";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { MdDownload, MdPrint, MdArrowBack, MdSave } from 'react-icons/md';
+import { MdDownload, MdPrint, MdArrowBack, MdSave, MdLabel } from 'react-icons/md';
+import { buildWireLabelsHtml, describeCueItem } from "@/util/wireLabels";
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
 import SpatialLayoutMap from '../builder/SpatialLayoutMap';
@@ -762,6 +763,37 @@ function ShowLoadout({ setCurrentTab }) {
     window.print();
   };
 
+  // One fold-over wire label per assigned cue, receivers in loadout order,
+  // cues ascending. Uses the same first-zone mapping as the cue grid above.
+  const printWireLabels = async () => {
+    const labels = [];
+    Object.keys(receivers).forEach((rcvKey) => {
+      const receiver = receivers[rcvKey];
+      const firstZone = Object.keys(receiver.cues || {})[0];
+      const cues = [...(receiver.cues?.[firstZone] || [])].sort((a, b) => parseInt(a) - parseInt(b));
+      cues.forEach((target) => {
+        const item = targetRcvMap[rcvKey]?.[firstZone]?.[target];
+        if (!item) return;
+        const seg = cueSegmentNotation(item, inventoryMap[item.itemId]);
+        labels.push({ rx: rcvKey, cue: target, desc: describeCueItem(item, seg?.text) });
+      });
+    });
+
+    if (labels.length === 0) {
+      await asyncAlert("No cues have items assigned, so there are no wire labels to print.");
+      return;
+    }
+
+    const win = window.open('', '_blank');
+    if (!win) {
+      await asyncAlert("Couldn't open the label sheet. Allow pop-ups for this site and try again.");
+      return;
+    }
+    win.document.open();
+    win.document.write(buildWireLabelsHtml(labels, `${stagedShow?.name || 'Show'} - Wire Labels`));
+    win.document.close();
+  };
+
   if (!stagedShow) {
     return (
       <div className="w-full p-8 text-center">
@@ -795,6 +827,13 @@ function ShowLoadout({ setCurrentTab }) {
           >
             <MdPrint />
             Print
+          </button>
+          <button
+            onClick={printWireLabels}
+            className="flex items-center gap-2 px-4 py-2 bg-amber-600 text-white rounded-lg hover:bg-amber-700 transition-colors"
+          >
+            <MdLabel />
+            Wire Labels
           </button>
           <button
             onClick={exportToPDF}
