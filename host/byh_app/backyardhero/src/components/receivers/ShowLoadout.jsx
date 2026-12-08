@@ -784,14 +784,23 @@ function ShowLoadout({ setCurrentTab }) {
       return;
     }
 
-    const win = window.open('', '_blank');
-    if (!win) {
-      await asyncAlert("Couldn't open the label sheet. Allow pop-ups for this site and try again.");
-      return;
-    }
-    win.document.open();
-    win.document.write(buildWireLabelsHtml(labels, `${stagedShow?.name || 'Show'} - Wire Labels`));
-    win.document.close();
+    // Print from an offscreen iframe rather than window.open: the macOS
+    // (Electron) build denies about:blank pop-ups, and browsers may block them.
+    // The sheet's own script calls print() on load, printing only the iframe.
+    document.getElementById('wire-labels-print-frame')?.remove();
+    const frame = document.createElement('iframe');
+    frame.id = 'wire-labels-print-frame';
+    frame.setAttribute('aria-hidden', 'true');
+    // Real page-sized box (offscreen, not display:none) so the fit-to-width
+    // script can measure text before printing.
+    Object.assign(frame.style, {
+      position: 'fixed', left: '-10000px', top: '0', width: '8.5in', height: '11in', border: '0',
+    });
+    frame.srcdoc = buildWireLabelsHtml(labels, `${stagedShow?.name || 'Show'} - Wire Labels`);
+    frame.addEventListener('load', () => {
+      frame.contentWindow?.addEventListener('afterprint', () => setTimeout(() => frame.remove(), 0));
+    });
+    document.body.appendChild(frame);
   };
 
   if (!stagedShow) {
