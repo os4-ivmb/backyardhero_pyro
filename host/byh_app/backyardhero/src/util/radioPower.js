@@ -114,8 +114,28 @@ export function linkQualityTone(rssi) {
 
 export function formatLinkQuality(status) {
   const fmt = (v) => (typeof v === "number" ? `${v}` : "—");
-  const snr = (v) => (typeof v === "number" ? ` (${v.toFixed(1)} dB SNR)` : "");
-  return `↓${fmt(status?.rssiDown)}${snr(status?.snrDown)} ↑${fmt(status?.rssiUp)}${snr(status?.snrUp)} dBm`;
+  return `↓${fmt(status?.rssiDown)} ↑${fmt(status?.rssiUp)} dBm`;
+}
+
+// Continuous colour for an RSSI reading: green at -20 dBm or better, yellow
+// at -60, red at -80 or worse, hue interpolated between. null -> undefined
+// (caller falls back to its own tone).
+const LINK_COLOR_STOPS = [
+  { dbm: -20, hue: 120 },
+  { dbm: -60, hue: 50 },
+  { dbm: -80, hue: 0 },
+];
+export function linkRssiColor(rssi) {
+  if (typeof rssi !== "number") return undefined;
+  const [g, y, r] = LINK_COLOR_STOPS;
+  let hue;
+  if (rssi >= g.dbm) hue = g.hue;
+  else if (rssi <= r.dbm) hue = r.hue;
+  else {
+    const [hi, lo] = rssi >= y.dbm ? [g, y] : [y, r];
+    hue = lo.hue + ((rssi - lo.dbm) / (hi.dbm - lo.dbm)) * (hi.hue - lo.hue);
+  }
+  return `hsl(${Math.round(hue)} 80% 55%)`;
 }
 
 // byh_omni v45 (T13 / T15): SX1280 link profiles (omni_sx.h Profile).

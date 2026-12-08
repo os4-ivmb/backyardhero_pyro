@@ -34,7 +34,7 @@ import {
 } from "@/util/showReceivers";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
 import { fwOutOfDate, latestForBoard, RADIO_LABEL } from "@/util/firmwareVersion";
-import { formatTxPower, formatLinkQuality, linkQualityTone, linkWorstRssi } from "@/util/radioPower";
+import { formatTxPower, formatLinkQuality, linkRssiColor, linkWorstRssi, sxProfileLabel, RADIO_SX1280 } from "@/util/radioPower";
 
 // FW_VERSION: Frontend version tracking for ReceiverDisplay component
 // v1.0.0: Initial version - Basic receiver display with battery, connectivity, and cue status
@@ -298,6 +298,20 @@ function SingleReceiver({
         : MdBatteryAlert
       : MdBatteryUnknown;
 
+  // SX1280 link RSSI (dBm), when the receiver reports it. Drives the signal
+  // icon's colour (worst direction) and the compact ↓/↑ readout beside it.
+  const rssiDown = typeof receiver.status?.rssiDown === 'number' ? receiver.status.rssiDown : null;
+  const rssiUp = typeof receiver.status?.rssiUp === 'number' ? receiver.status.rssiUp : null;
+  const linkWorst = linkWorstRssi(receiver.status);
+
+  // RF protocol: radio chip, plus the link profile for SX1280.
+  const radio = receiver.status?.radio ?? receiver.radio ?? null;
+  const radioLabel = radio != null ? (RADIO_LABEL[radio] || `radio ${radio}`) : null;
+  const sxProfile = receiver.status?.sxProfile;
+  const rfProtocol = radioLabel
+    ? (radio === RADIO_SX1280 && sxProfile != null ? `${radioLabel} · ${sxProfileLabel(sxProfile)}` : radioLabel)
+    : null;
+
   const firstZone = Object.keys(receiver.cues || {})[0]
   // Disabled receivers (DB row enabled=false) render at lower opacity even if
   // they happen to have stale status data; they're not being polled.
@@ -396,21 +410,42 @@ function SingleReceiver({
         </h2>
 
         {isConnectionGood ? (
-        <div className="flex items-center gap-2">
-            
-          <BatteryIcon className={batteryClass} />
-          <span className="text-sm text-gray-400">
-            {typeof batteryLevel === 'number' ? batteryLevel : "N/A"}%
+        <div className="flex items-center gap-2.5">
+          <span className="flex items-center gap-0.5">
+            <BatteryIcon className={batteryClass} />
+            <span className="text-xs text-gray-400 tabular-nums">
+              {typeof batteryLevel === 'number' ? `${batteryLevel}%` : "N/A"}
+            </span>
           </span>
 
-          {/* Connectivity indicator. Tone-coloured by freshness so the
-              card-level icon mirrors the segmented strip up top: green
-              <=4s, orange <=8s, red beyond that or no link at all. */}
+          {/* Connectivity indicator. With SX1280 link RSSI, coloured by the
+              weaker direction (green -20 dBm, yellow -60, red -80) with a
+              compact ↓/↑ dBm readout beside it; otherwise tone-coloured by
+              freshness like the segmented strip up top. */}
           {isConnectionGood ? (
-            <MdSignalWifi4Bar
-              className={TONE_TEXT[tone]}
-              title={`Last seen ${lfx}s ago`}
-            />
+            <span
+              className="flex items-center gap-0.5"
+              title={
+                linkWorst != null
+                  ? `Link RSSI at the radio chip: ↓ ${rssiDown ?? '—'} dBm (receiver → dongle), ↑ ${rssiUp ?? '—'} dBm (dongle → receiver). Last seen ${lfx}s ago`
+                  : `Last seen ${lfx}s ago`
+              }
+            >
+              <MdSignalWifi4Bar
+                className={linkWorst != null ? undefined : TONE_TEXT[tone]}
+                style={linkWorst != null ? { color: linkRssiColor(linkWorst) } : undefined}
+              />
+              {linkWorst != null && (
+                <span className="flex flex-col text-[10px] leading-[1.1] tabular-nums">
+                  <span style={{ color: linkRssiColor(rssiDown) }} className={rssiDown == null ? 'text-gray-500' : undefined}>
+                    ↓{rssiDown ?? '—'}
+                  </span>
+                  <span style={{ color: linkRssiColor(rssiUp) }} className={rssiUp == null ? 'text-gray-500' : undefined}>
+                    ↑{rssiUp ?? '—'}
+                  </span>
+                </span>
+              )}
+            </span>
           ) : (
             <MdSignalWifiOff className="text-red-400" />
           )}
@@ -519,9 +554,11 @@ function SingleReceiver({
             <span>
               Board <span className="text-gray-200">v{receiver.board_version}</span>
               {receiver.board_type === 1 && <span className="text-gray-200"> (omni)</span>}
-              {receiver.radio != null && RADIO_LABEL[receiver.radio] && (
-                <span className="text-gray-200"> · {RADIO_LABEL[receiver.radio]}</span>
-              )}
+            </span>
+          )}
+          {rfProtocol && (
+            <span>
+              Radio <span className="text-gray-200">{rfProtocol}</span>
             </span>
           )}
           {receiver.config_data?.fire_duration_ms != null && (
@@ -544,9 +581,9 @@ function SingleReceiver({
               </span>
             </span>
           )}
-          {linkWorstRssi(receiver.status) != null && (
+          {linkWorst != null && (
             <span title="SX1280 signal at the radio chip: ↓ receiver to dongle (as the dongle hears it), ↑ dongle to receiver (as the receiver hears it, receiver FW v45+). Smoothed.">
-              Link <span className={linkQualityTone(linkWorstRssi(receiver.status))}>
+              Link <span className="text-gray-200">
                 {formatLinkQuality(receiver.status)}
               </span>
             </span>
