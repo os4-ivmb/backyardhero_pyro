@@ -775,7 +775,12 @@ function ShowLoadout({ setCurrentTab }) {
         const item = targetRcvMap[rcvKey]?.[firstZone]?.[target];
         if (!item) return;
         const seg = cueSegmentNotation(item, inventoryMap[item.itemId]);
-        labels.push({ rx: rcvKey, cue: target, desc: describeCueItem(item, seg?.text) });
+        labels.push({
+          rx: rcvKey,
+          cue: target,
+          rxLabel: receiverNames[rcvKey] || '',
+          desc: describeCueItem(item, seg?.text),
+        });
       });
     });
 

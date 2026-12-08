@@ -27,7 +27,8 @@ export function describeCueItem(item, segText) {
 }
 
 /**
- * @param {Array<{rx: string, cue: string|number, desc: string}>} labels
+ * @param {Array<{rx: string, cue: string|number, desc: string, rxLabel?: string}>} labels
+ *   rxLabel: the receiver's friendly name, printed small under receiver:cue
  * @param {string} title  shown only in the browser tab / print header
  */
 export function buildWireLabelsHtml(labels, title = "Wire Labels") {
@@ -39,7 +40,7 @@ export function buildWireLabelsHtml(labels, title = "Wire Labels") {
 
   const cell = (l) =>
     l
-      ? `<td><div class="lbl"><div class="id">${escapeHtml(l.rx)}<span class="sep">:</span>${escapeHtml(l.cue)}</div><div class="desc"><span>${escapeHtml(l.desc)}</span></div></div></td>`
+      ? `<td><div class="lbl"><div class="id"><span class="rc">${escapeHtml(l.rx)}<span class="sep">:</span>${escapeHtml(l.cue)}</span>${l.rxLabel ? `<span class="rname">${escapeHtml(l.rxLabel)}</span>` : ""}</div><div class="desc"><span>${escapeHtml(l.desc)}</span></div></div></td>`
       : `<td class="empty"></td>`;
 
   const pageHtml = pages
@@ -91,13 +92,18 @@ export function buildWireLabelsHtml(labels, title = "Wire Labels") {
   /* Fold line: where the label wraps around the wire. */
   .id {
     border-right: 1px dashed #000;
+    flex-direction: column;
+  }
+  .id > span { display: block; width: 100%; overflow: hidden; white-space: nowrap; }
+  .rc {
     font-family: ui-monospace, Menlo, Consolas, monospace;
     font-weight: 700;
     font-size: 10pt;
-    white-space: nowrap;
+    line-height: 1.1;
     letter-spacing: -0.02em;
   }
-  .id .sep { margin: 0 0.01in; }
+  .rc .sep { margin: 0 0.01in; }
+  .rname { font-size: 5.5pt; line-height: 1.1; text-overflow: ellipsis; }
   .desc { font-size: 6.5pt; line-height: 1.15; }
   .desc span {
     display: -webkit-box;
@@ -111,7 +117,7 @@ export function buildWireLabelsHtml(labels, title = "Wire Labels") {
 ${pageHtml}
 <script>
   // Shrink receiver:cue text until it fits its half.
-  document.querySelectorAll('.id').forEach(function (el) {
+  document.querySelectorAll('.rc').forEach(function (el) {
     var size = 10;
     while (el.scrollWidth > el.clientWidth && size > 5) { size -= 0.5; el.style.fontSize = size + 'pt'; }
   });
