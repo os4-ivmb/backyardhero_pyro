@@ -348,6 +348,7 @@ export default function StatusBar() {
         liveReceivers: stateData.fw_state?.receivers || {},
         configReceivers: systemConfig?.receivers || {},
         scope: stateData.fw_state?.settings?.receiver_scope,
+        ignored: stateData.fw_state?.settings?.receiver_ignored,
         isOnline: (_id, live) => isLmtOnline(live?.status?.lmt),
       }),
     [stateData, systemConfig?.receivers]

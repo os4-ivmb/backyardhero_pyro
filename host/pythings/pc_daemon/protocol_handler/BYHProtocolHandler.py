@@ -366,6 +366,9 @@ class BYHProtocolHandler:
         dongle's RF protocol."""
         if rcv_cfg.get("type") == "BILUSOCN_433_TX_ONLY":
             return False
+        if self.is_receiver_ignored(rcv_ident):
+            print(f"Not registering {rcv_ident}: receiver is ignored")
+            return False
         try:
             self.parent.send_serial_command(f"sync {rcv_ident} 0 1")
             return True
@@ -397,6 +400,36 @@ class BYHProtocolHandler:
         scope = getattr(self.parent, 'receiver_scope', None)
         return None if scope is None else set(scope)
 
+    # ------------------------------------------------------------------
+    # Ignored receivers. The operator can mark a receiver "ignored" from
+    # the Receivers page while no show is staged; the daemon then sends it
+    # nothing at all (no registration, polls, status / config requests,
+    # stops or fires) and drops any late status for it. Persisted by the
+    # daemon (settings.receiver_ignored) so it survives restarts. Applies
+    # on top of the scope: an ignored receiver is out of every poll table.
+    # ------------------------------------------------------------------
+    def _ignored_receivers(self):
+        return set(getattr(self.parent, 'receiver_ignored', None) or ())
+
+    def is_receiver_ignored(self, ident):
+        return ident in self._ignored_receivers()
+
+    # Commands that may still name an ignored receiver: `forget` is what
+    # takes it off the dongle's poll table.
+    _IGNORE_ALLOWED_VERBS = frozenset(('forget',))
+
+    def _cmd_targets_ignored(self, cmd, ignored=None):
+        """True if the command line addresses an ignored receiver (the
+        receiver ident is the second token of every addressed command)."""
+        ignored = self._ignored_receivers() if ignored is None else ignored
+        if not ignored or not isinstance(cmd, str):
+            return False
+        parts = cmd.split()
+        if parts and parts[0].startswith('#'):
+            parts = parts[1:]
+        return (len(parts) >= 2 and parts[1] in ignored
+                and parts[0] not in self._IGNORE_ALLOWED_VERBS)
+
     def _scoped_receiver_idents(self):
         """nRF24 receivers (not 433MHz TX-only, not ephemeral) the dongle
         should be polling: those in the scope plus any the loaded show
@@ -404,9 +437,12 @@ class BYHProtocolHandler:
         scope = self._receiver_scope()
         if scope is not None:
             scope |= set(self.async_load_targets or ())
+        ignored = self._ignored_receivers()
         out = []
         for ident, cfg in list(self.receivers.items()):
             if cfg.get("type") == "BILUSOCN_433_TX_ONLY" or cfg.get("__ephemeral"):
+                continue
+            if ident in ignored:
                 continue
             if scope is None or ident in scope:
                 out.append(ident)
@@ -442,6 +478,14 @@ class BYHProtocolHandler:
         """Send command lines in order. Returns [(cmd, result)] for the ones
         that failed after `retry` retries (always [] without acks or when
         not waiting)."""
+        ignored = self._ignored_receivers()
+        if ignored:
+            kept = [c for c in cmds if not self._cmd_targets_ignored(c, ignored)]
+            if len(kept) != len(cmds):
+                print(f"Skipping {len(cmds) - len(kept)} command(s) to ignored receiver(s)")
+            cmds = kept
+            if not cmds:
+                return []
         window = self._window()
         if window is None:
             for cmd in cmds:
@@ -621,6 +665,8 @@ class BYHProtocolHandler:
             # show that uses them is staged.
             scope |= set(self.async_load_targets or ())
             registered = [ident for ident in registered if ident in scope]
+        ignored = self._ignored_receivers()
+        registered = [ident for ident in registered if ident not in ignored]
         self._send_batch([f"sync {ident} 0 1" for ident in registered], retry=0, wait=False)
 
         # Drop dropped latency sample buffers so memory doesn't grow forever
@@ -850,6 +896,9 @@ class BYHProtocolHandler:
             return False
         if rcv.get('type') == 'BILUSOCN_433_TX_ONLY':
             print(f"retry_receiver: '{ident}' is a one-way TX device; nothing to do.")
+            return False
+        if self.is_receiver_ignored(ident):
+            print(f"retry_receiver: '{ident}' is ignored; un-ignore it first.")
             return False
         ok = self._register_receiver_with_dongle(ident, rcv)
         if ok:
@@ -1201,6 +1250,10 @@ class BYHProtocolHandler:
         ident = abbr_dict.get('i')
         if ident not in self.receivers:
             return False
+        if self.is_receiver_ignored(ident):
+            # A status already in flight when the receiver was ignored.
+            # Dropping it keeps the ignored card from looking connected.
+            return True
 
         full_receiver = dict(self.receivers[ident].get('status') or {})
         for abbr_key, full_key in self._ABBR_KEY_MAP.items():
@@ -1952,6 +2005,8 @@ class BYHProtocolHandler:
         return True
 
     def receiver_is_connected(self, receiver_id):
+        if self.is_receiver_ignored(receiver_id):
+            return False
         rcv = self.receivers.get(receiver_id, None)
         if(rcv):
             status = rcv.get('status', None)
@@ -2038,7 +2093,9 @@ class BYHProtocolHandler:
             fire_target['type'] = self.receivers[dev_id]['type']
             fire_target['device_id'] = dev_id
             fire_target['async_fire'] = not fire_target['type'] == "BILUSOCN_433_TX_ONLY"
-            if( fire_target['async_fire'] and not self.receiver_is_connected(dev_id)):
+            if fire_target['async_fire'] and self.is_receiver_ignored(dev_id):
+                self.errors.append(f"Load: Resolved cue {fire_target['zone']}:{fire_target['target']} to {dev_id}, but it is ignored. Unstage the show and un-ignore it on the Receivers page.")
+            elif( fire_target['async_fire'] and not self.receiver_is_connected(dev_id)):
                 self.errors.append(f"Load: Resolved cue {fire_target['zone']}:{fire_target['target']} to {dev_id}, but its not connected.")
             else:
                 return fire_target
@@ -2335,7 +2392,8 @@ class BYHProtocolHandler:
         for this show, and each stop to an unpowered one costs the dongle a
         full retry cycle."""
         order = []
-        seen = set()
+        # Ignored receivers get nothing, not even a stop.
+        seen = set(self._ignored_receivers())
         receivers = dict(self.receivers)
         scope = self._receiver_scope()
         if scope is not None:

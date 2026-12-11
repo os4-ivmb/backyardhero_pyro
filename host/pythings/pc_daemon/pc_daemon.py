@@ -460,6 +460,11 @@ class FireworkDaemon:
         # BYHProtocolHandler._scoped_receiver_idents.
         self.receiver_scope = None
         self.receiver_scope_show_id = None
+        # Receivers the operator set to "ignore" on the Receivers page: the
+        # daemon sends them nothing until un-ignored (see
+        # BYHProtocolHandler._ignored_receivers). Persisted in the state
+        # file's settings so a restart doesn't start polling them again.
+        self.receiver_ignored = []
         self.time_cursor = None
         self.protocol_handler = None
         self.delegate_start_to_client = True
@@ -858,6 +863,8 @@ class FireworkDaemon:
                     if scope is not None:
                         self.receiver_scope = scope
                         self.receiver_scope_show_id = cfg_file.get("receiver_scope_show_id")
+                    self.receiver_ignored = self._clean_receiver_scope(
+                        cfg_file.get("receiver_ignored")) or []
 
 
             
@@ -1195,6 +1202,14 @@ class FireworkDaemon:
     # Replace send_serial_command as well:
     def send_serial_command(self, data):
         """Send a command over the TCP connection."""
+        handler = getattr(self, 'protocol_handler', None)
+        if (getattr(self, 'receiver_ignored', None) and handler is not None
+                and hasattr(handler, '_cmd_targets_ignored')
+                and handler._cmd_targets_ignored(data)):
+            # Backstop: every addressed path already skips ignored
+            # receivers; anything that slips through stops here.
+            print(f"Not sending to an ignored receiver: {data.split(' ', 3)[:2]}")
+            return
         sock = getattr(self, 'tcp_socket', None)
         if sock:
             try:
@@ -1816,6 +1831,9 @@ class FireworkDaemon:
                 # Sent by the UI when a show is staged (its receivers) or
                 # unstaged (null = every enabled receiver).
                 self.set_receiver_scope(command.get('idents'), command.get('show_id'))
+            elif command['type'] == 'set_receiver_ignored':
+                # Receivers page "Ignore" toggle (only while nothing is staged).
+                self.set_receiver_ignored(command.get('ident'), command.get('ignored'))
             elif command['type'] == 'retry_receiver':
                 ident = command.get('ident')
                 if not ident:
@@ -2156,6 +2174,59 @@ class FireworkDaemon:
             except Exception as e:
                 self.write_error(f"Applying receiver scope failed: {e}")
         self.mark_state_dirty()
+
+    def receiver_ignore_locked_reason(self):
+        """Why the ignore set can't change right now, or None. It is locked
+        while a show is staged (the daemon holds a show's receiver scope) or
+        loaded / loading, so a show's receiver set can't shift under it."""
+        if self.receiver_scope is not None:
+            return "a show is staged"
+        if self.loaded_show_id is not None:
+            return "a show is loaded"
+        handler = self.protocol_handler
+        if handler is not None and getattr(handler, 'load_waiting', False):
+            return "a show is loading"
+        return None
+
+    def set_receiver_ignored(self, ident, ignored):
+        """Ignore (stop all traffic to) or un-ignore one receiver. Ignoring
+        `forget`s it on the dongle; un-ignoring re-registers it (`sync`), the
+        same refresh the Retry button does. Returns True if applied."""
+        if not isinstance(ident, str) or not ident:
+            print("set_receiver_ignored: missing 'ident'.")
+            return False
+        ignored = bool(ignored)
+        reason = self.receiver_ignore_locked_reason()
+        if reason:
+            self.write_error(f"Can't change ignore on {ident}: {reason}. Unstage the show first.")
+            return False
+        current = list(self.receiver_ignored or [])
+        if (ident in current) == ignored:
+            return True
+        handler = self.protocol_handler
+        before = (handler._scoped_receiver_idents()
+                  if handler is not None and hasattr(handler, '_scoped_receiver_idents') else None)
+        if ignored:
+            current.append(ident)
+        else:
+            current = [i for i in current if i != ident]
+        self.receiver_ignored = current
+        if handler is not None:
+            rcv = (getattr(handler, 'receivers', None) or {}).get(ident)
+            if ignored and rcv is not None:
+                # Drop the live status so the card and the online counts
+                # don't keep showing the last thing it said.
+                rcv.pop('status', None)
+                rcv.pop('drift', None)
+            if before is not None and hasattr(handler, 'apply_receiver_scope'):
+                try:
+                    handler.apply_receiver_scope(before)
+                except Exception as e:
+                    self.write_error(f"Applying receiver ignore failed: {e}")
+        print(f"Receiver {ident} {'ignored' if ignored else 'un-ignored'}; "
+              f"ignored now: {self.receiver_ignored}")
+        self.mark_state_dirty()
+        return True
 
     @staticmethod
     def _show_receiver_idents(show_receivers):
@@ -2566,6 +2637,7 @@ class FireworkDaemon:
                 "rf433_repeat_ct": self.rf433_repetition,
                 "receiver_scope": self.receiver_scope,
                 "receiver_scope_show_id": self.receiver_scope_show_id,
+                "receiver_ignored": list(self.receiver_ignored or []),
                 "receiver_timeout_ms": self.led_handler.led_states.get("receiver_timeout_ms", 30000),
                 "command_response_timeout_ms": self.led_handler.led_states.get("command_response_timeout_ms", 100),
                 "clock_sync_interval_ms": self.led_handler.led_states.get("clock_sync_interval_ms", 2000),

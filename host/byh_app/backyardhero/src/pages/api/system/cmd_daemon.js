@@ -106,6 +106,14 @@ const VALIDATORS = {
     return null;
   },
 
+  // Receivers page "Ignore" toggle. The daemon refuses it while a show is
+  // staged or loaded.
+  set_receiver_ignored: (b) => {
+    if (!isStr(b.ident)) return 'set_receiver_ignored requires string "ident"';
+    if (!isBool(b.ignored)) return 'set_receiver_ignored requires boolean "ignored"';
+    return null;
+  },
+
   fetch_receiver_config: (b) => {
     if (b.ident !== undefined && b.ident !== null && b.ident !== '' && !isStr(b.ident)) {
       return 'fetch_receiver_config "ident" must be a string when present';

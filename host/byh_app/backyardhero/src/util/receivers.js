@@ -43,13 +43,17 @@ export function isPollableReceiver(receiver) {
 // rest. `isOnline(id, liveReceiver)` decides freshness (the caller owns the
 // server-clock math). Prefers the live daemon view of each receiver and
 // falls back to the config so offline-but-enabled receivers still count.
-export function summarizeReceivers({ liveReceivers = {}, configReceivers = {}, scope = null, isOnline }) {
+// `ignored` (fw_state.settings.receiver_ignored) lists receivers the
+// operator told the daemon to leave alone; they don't count either.
+export function summarizeReceivers({ liveReceivers = {}, configReceivers = {}, scope = null, ignored = null, isOnline }) {
   const inScope = Array.isArray(scope) ? new Set(scope) : null;
+  const isIgnored = new Set(Array.isArray(ignored) ? ignored : []);
   const ids = new Set([...Object.keys(liveReceivers), ...Object.keys(configReceivers)]);
   let total = 0;
   let online = 0;
   for (const id of ids) {
     if (inScope && !inScope.has(id)) continue;
+    if (isIgnored.has(id)) continue;
     const r = liveReceivers[id] || configReceivers[id];
     if (!isPollableReceiver(r)) continue;
     total += 1;

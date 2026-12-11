@@ -19,6 +19,7 @@ import {
   MdClose,
   MdSettingsBackupRestore,
   MdDelete,
+  MdBlock,
 } from 'react-icons/md';
 import { FaSpinner } from 'react-icons/fa';
 import { FaCircleQuestion, FaTriangleExclamation } from 'react-icons/fa6';
@@ -56,7 +57,12 @@ import { formatTxPower, formatLinkQuality, linkRssiColor, linkWorstRssi, sxProfi
 //   config_data.force_cues_available; the daemon ignores subsequent
 //   NUM_BOARDS reads for the cues_data sync, and the UI displays the
 //   forced count with a "(forced)" suffix.
-const FW_VERSION = "1.7.0";
+// v1.8.0: Per-receiver "Ignore" toggle on the card action row. An ignored
+//   receiver gets no daemon traffic (forgotten on the dongle, skipped by
+//   every send path); un-ignoring re-registers it. Locked while a show is
+//   staged or loaded. Ignored receivers drop out of the freshness strip,
+//   the offline count and the status-bar receiver totals.
+const FW_VERSION = "1.8.0";
 
 // Selectable values for the "Force zones" override on non-Bilusocn
 // receivers. 0 means "no override" -- read the receiver's NUM_BOARDS
@@ -210,6 +216,13 @@ function SingleReceiver({
   // Latest published receiver firmware version (from latest.json). Null when
   // unknown (offline / not fetched). Drives the "update available" badge.
   latestFirmware = null,
+  // "Ignore" toggle: an ignored receiver gets no traffic from the daemon.
+  // `ignoreLockedReason` is set (and the toggle disabled) while a show is
+  // staged or loaded.
+  ignored = false,
+  onToggleIgnore, // (id, nextIgnored) => void
+  ignoreBusy = false,
+  ignoreLockedReason = null,
 }) {
   const [popup, setPopup] = useState(null);
   const receiverRef = useRef(null);
@@ -316,7 +329,7 @@ function SingleReceiver({
   // Disabled receivers (DB row enabled=false) render at lower opacity even if
   // they happen to have stale status data; they're not being polled.
   const isEnabled = receiver.enabled !== false;
-  const dimmed = !isEnabled || !isConnectionGood;
+  const dimmed = !isEnabled || ignored || !isConnectionGood;
   const bgColor = "bg-gray-800" + (dimmed ? " opacity-50" : " opacity-100")
 
   // Pending edit values (fall back to current values on the row).
@@ -351,7 +364,9 @@ function SingleReceiver({
 
   // The retry button is visible whenever the receiver is enabled — it's the
   // only way to recover a pruned receiver without restarting the daemon.
-  const showRetry = isEnabled && typeof onRetry === 'function';
+  const showRetry = isEnabled && !ignored && typeof onRetry === 'function';
+  const showIgnore = isEnabled && typeof onToggleIgnore === 'function'
+    && receiver.type !== 'BILUSOCN_433_TX_ONLY';
 
   // Firmware freshness. receiver.fw_version is null until a CONFIG_QUERY
   // ("Fetch cfg") lands, so this stays false (no badge) for receivers we
@@ -474,7 +489,9 @@ function SingleReceiver({
         </div>
         ):(
           <div className="text-red-400 text-sm flex items-center gap-2 ">
-            {receiver.type && receiver.type[0] == 'B' ? '' : (isEnabled ? 'Not Connected' : 'Disabled')}
+            {receiver.type && receiver.type[0] == 'B'
+              ? ''
+              : (!isEnabled ? 'Disabled' : ignored ? <span className="text-amber-400">Ignored</span> : 'Not Connected')}
           </div>
         )}
       </div>
@@ -485,9 +502,36 @@ function SingleReceiver({
           operator can refresh the rxcfg snapshot mid-show without
           touching anything else. Hidden for one-way TX-only types --
           there's nothing to poll, no rxcfg to fetch. */}
-      {showRetry && receiver.type !== 'BILUSOCN_433_TX_ONLY' && (
+      {(showRetry || showIgnore) && receiver.type !== 'BILUSOCN_433_TX_ONLY' && (
         <div className="flex gap-2">
-          {typeof onFetchConfig === 'function' && (
+          {/* Ignore toggle: stops every poll, status request and connection
+              attempt to this receiver. Locked while a show is staged so a
+              show's receiver set can't change under it. */}
+          {showIgnore && (
+            <button
+              type="button"
+              aria-pressed={ignored}
+              disabled={ignoreBusy || !!ignoreLockedReason}
+              onClick={() => onToggleIgnore(rcv_name, !ignored)}
+              className={`flex items-center gap-1 px-2 py-1 text-xs rounded
+                ${ignoreBusy || ignoreLockedReason
+                  ? (ignored ? 'bg-amber-900/60 text-amber-300/70' : 'bg-gray-700 text-gray-400') + ' cursor-not-allowed'
+                  : ignored
+                    ? 'bg-amber-700 hover:bg-amber-600 text-white'
+                    : 'bg-gray-700 hover:bg-gray-600 text-gray-200'}`}
+              title={
+                ignoreLockedReason
+                  ? `Can't change while ${ignoreLockedReason}. Unstage the show first.`
+                  : ignored
+                    ? 'Ignored: the base sends this receiver nothing. Click to reconnect it.'
+                    : 'Ignore this receiver: stop all polling and connection attempts to it'
+              }
+            >
+              <MdBlock className={ignoreBusy ? 'animate-pulse' : ''} />
+              {ignored ? 'Ignored' : 'Ignore'}
+            </button>
+          )}
+          {showRetry && typeof onFetchConfig === 'function' && (
             <button
               type="button"
               disabled={fetchConfigBusy || !isConnectionGood}
@@ -506,6 +550,7 @@ function SingleReceiver({
               Fetch cfg
             </button>
           )}
+          {showRetry && (
           <button
             type="button"
             disabled={retryBusy}
@@ -519,6 +564,7 @@ function SingleReceiver({
             <MdRefresh className={retryBusy ? 'animate-spin' : ''} />
             Retry
           </button>
+          )}
         </div>
       )}
 
@@ -994,10 +1040,23 @@ export default function ReceiverDisplay({ setCurrentTab }) {
       deleteReceiver,
       reloadReceiversOnDaemon,
       retryReceiver,
+      setReceiverIgnored,
       fetchReceiverConfig,
       latestFirmware,
+      stagedShowId,
     } = useAppStore();
-    const stateData = useStateFields(["fw_state.receivers", "fw_state.show_loaded"])
+    const stateData = useStateFields([
+      "fw_state.receivers",
+      "fw_state.show_loaded",
+      "fw_state.settings.receiver_ignored",
+      "fw_state.settings.receiver_scope",
+    ])
+    // Receivers the daemon has been told to leave alone (published list).
+    const ignoredReceivers = stateData.fw_state?.settings?.receiver_ignored;
+    const ignoredSet = useMemo(
+      () => new Set(Array.isArray(ignoredReceivers) ? ignoredReceivers : []),
+      [ignoredReceivers]
+    );
     // Latest published firmware (all products), surfaced per-card as an
     // "update available" badge; each card picks its own product from its
     // board type. Null entries when offline / not yet fetched (no badge).
@@ -1098,10 +1157,16 @@ export default function ReceiverDisplay({ setCurrentTab }) {
           // Pass the receiver's current `enabled` flag through (the
           // SingleReceiver component dims when disabled).
           enabled: def.enabled,
+          ignored: ignoredSet.has(id),
         };
+        // An ignored receiver isn't polled; don't show its last status.
+        if (out[id].ignored) {
+          out[id].status = undefined;
+          out[id].drift = undefined;
+        }
       }
       return out;
-    }, [dbReceivers, systemConfig?.receivers, stateData.fw_state?.receivers]);
+    }, [dbReceivers, systemConfig?.receivers, stateData.fw_state?.receivers, ignoredSet]);
 
     useEffect(() => {
       // Build a lookup table for zones and targets to receivers
@@ -1197,6 +1262,42 @@ export default function ReceiverDisplay({ setCurrentTab }) {
       }
     }, [retryReceiver]);
 
+    // Ignore toggle. Locked while a show is staged (client-side staging, the
+    // daemon's published scope) or loaded; the daemon enforces the same.
+    const ignoreLockedReason =
+      isShowLoaded ? 'a show is loaded'
+      : (stagedShowId != null || verification.hasStagedShow
+         || stateData.fw_state?.settings?.receiver_scope != null) ? 'a show is staged'
+      : null;
+    // { [rcvId]: targetIgnored } until the daemon's published list agrees.
+    const [ignoreBusy, setIgnoreBusy] = useState({});
+    useEffect(() => {
+      setIgnoreBusy((prev) => {
+        const ids = Object.keys(prev).filter((id) => ignoredSet.has(id) !== prev[id]);
+        return ids.length === Object.keys(prev).length
+          ? prev
+          : Object.fromEntries(ids.map((id) => [id, prev[id]]));
+      });
+    }, [ignoredSet]);
+    const handleToggleIgnore = useCallback(async (id, nextIgnored) => {
+      if (ignoreLockedReason) return;
+      setIgnoreBusy((prev) => ({ ...prev, [id]: nextIgnored }));
+      const clear = () => setIgnoreBusy((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      try {
+        await setReceiverIgnored(id, nextIgnored);
+        // Fallback if the daemon refuses or the state broadcast is slow.
+        setTimeout(clear, 5000);
+      } catch (e) {
+        console.error('Ignore toggle failed', e);
+        clear();
+      }
+    }, [ignoreLockedReason, setReceiverIgnored]);
+
     // Clock skew between this host and the daemon's broadcast timestamps.
     // Mirrors the per-card calc in SingleReceiver so "offline" here agrees
     // with the WiFi-icon tone the operator sees on each card.
@@ -1218,7 +1319,7 @@ export default function ReceiverDisplay({ setCurrentTab }) {
     const offlineReceiverIds = useMemo(() => {
       return Object.keys(receivers).filter((id) => {
         const r = receivers[id];
-        if (!isPollableReceiver(r)) return false;
+        if (!isPollableReceiver(r) || r.ignored) return false;
         return !isReceiverConnected(r);
       });
     }, [receivers, isReceiverConnected]);
@@ -1549,7 +1650,7 @@ export default function ReceiverDisplay({ setCurrentTab }) {
     // "5/6 of my mortars are alive" without having to read text.
     const calculateSystemHealth = () => {
       const pollableEntries = Object.entries(receivers)
-        .filter(([_, r]) => isPollableReceiver(r))
+        .filter(([_, r]) => isPollableReceiver(r) && !r.ignored)
         .sort(([a], [b]) => a.localeCompare(b)); // stable order = stable segment positions
 
       const freshnessSegments = pollableEntries.map(([ident, receiver]) => {
@@ -2004,6 +2105,10 @@ export default function ReceiverDisplay({ setCurrentTab }) {
                               deleteBusy={!!deleteBusy[id]}
                               debugDisplay={debugDisplay}
                               latestFirmware={latestFirmware}
+                              ignored={ignoredSet.has(id)}
+                              onToggleIgnore={handleToggleIgnore}
+                              ignoreBusy={id in ignoreBusy}
+                              ignoreLockedReason={ignoreLockedReason}
                             />
                         );
                         if (!isInsufficient) return tile;
@@ -2059,6 +2164,10 @@ export default function ReceiverDisplay({ setCurrentTab }) {
                                       deleteBusy={!!deleteBusy[rcv_key]}
                                       debugDisplay={debugDisplay}
                                       latestFirmware={latestFirmware}
+                                      ignored={ignoredSet.has(rcv_key)}
+                                      onToggleIgnore={handleToggleIgnore}
+                                      ignoreBusy={rcv_key in ignoreBusy}
+                                      ignoreLockedReason={ignoreLockedReason}
                                     />
                                 ))}
                             </div>
@@ -2089,6 +2198,10 @@ export default function ReceiverDisplay({ setCurrentTab }) {
                           deleteBusy={!!deleteBusy[rcv_key]}
                           debugDisplay={debugDisplay}
                           latestFirmware={latestFirmware}
+                          ignored={ignoredSet.has(rcv_key)}
+                          onToggleIgnore={handleToggleIgnore}
+                          ignoreBusy={rcv_key in ignoreBusy}
+                          ignoreLockedReason={ignoreLockedReason}
                         />
                     ))}
                 </div>
@@ -2126,6 +2239,10 @@ export default function ReceiverDisplay({ setCurrentTab }) {
                                   deleteBusy={!!deleteBusy[rcv_key]}
                                   debugDisplay={debugDisplay}
                                   latestFirmware={latestFirmware}
+                                  ignored={ignoredSet.has(rcv_key)}
+                                  onToggleIgnore={handleToggleIgnore}
+                                  ignoreBusy={rcv_key in ignoreBusy}
+                                  ignoreLockedReason={ignoreLockedReason}
                                 />
                             ))}
                         </div>

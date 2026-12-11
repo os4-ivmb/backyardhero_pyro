@@ -546,6 +546,19 @@ const useAppStore = create(persist((set, get) => ({
    * when a receiver was pruned by the dongle (timeout) and needs to come back
    * without disturbing the others.
    */
+  /**
+   * Ignore (stop all daemon traffic to) or un-ignore one receiver. The
+   * daemon owns the list and publishes it as
+   * fw_state.settings.receiver_ignored; un-ignoring re-registers it.
+   */
+  setReceiverIgnored: async (id, ignored) => {
+    await axios.post('/api/system/cmd_daemon', {
+      type: 'set_receiver_ignored',
+      ident: id,
+      ignored: !!ignored,
+    });
+  },
+
   retryReceiver: async (id) => {
     try {
       await axios.post(`/api/receivers/${id}/retry`);

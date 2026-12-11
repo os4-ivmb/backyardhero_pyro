@@ -26,6 +26,13 @@ test('with a scope only the staged show\'s receivers count', () => {
   );
 });
 
+test('ignored receivers drop out of the counts', () => {
+  assert.deepEqual(
+    summarizeReceivers({ liveReceivers: live, configReceivers: config, ignored: ['RX2', 'RX4'], isOnline }),
+    { total: 2, online: 1 },
+  );
+});
+
 test('scope idents come from the show receiver list, skipping Bilusocn zones', () => {
   const show = {
     showReceivers: [

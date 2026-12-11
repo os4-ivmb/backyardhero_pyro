@@ -108,3 +108,108 @@ def test_scope_command_and_show_receiver_idents(daemon, modules):
     ])
     assert idents == ['RX1', 'RX2']
     assert module.FireworkDaemon._show_receiver_idents(None) is None
+
+
+# --- Ignored receivers -------------------------------------------------
+
+def test_ignore_forgets_and_unignore_resyncs(daemon):
+    sent = []
+    receivers = {k: dict(v) for k, v in RECEIVERS.items()}
+    receivers['RX2']['status'] = {'lmt': 1}
+    handler = _handler(daemon, receivers, sent)
+    assert daemon.set_receiver_ignored('RX2', True)
+    assert sent == ['forget RX2']
+    assert daemon.receiver_ignored == ['RX2']
+    # Live status is dropped so the card doesn't look connected.
+    assert 'status' not in handler.receivers['RX2']
+    sent.clear()
+    # Nothing re-registers it: reconnect, reload-style sync, retry, stop.
+    handler.sync_tx_clock = lambda: None
+    handler.on_dongle_reconnected()
+    assert sent == ['sync RX1 0 1', 'sync RX3 0 1', 'sync RX4 0 1']
+    assert handler.retry_receiver('RX2') is False
+    assert 'RX2' not in handler._nrf_receiver_idents(['RX2'])
+    assert handler.receiver_is_connected('RX2') is False
+    sent.clear()
+    # Un-ignoring refreshes its connection.
+    assert daemon.set_receiver_ignored('RX2', False)
+    assert sent == ['sync RX2 0 1']
+    assert daemon.receiver_ignored == []
+
+
+def test_ignored_status_is_dropped_and_sends_are_filtered(daemon, modules):
+    sent = []
+    cls = sys.modules['protocol_handler.BYHProtocolHandler'].BYHProtocolHandler
+    handler = _handler(daemon, {k: dict(v) for k, v in RECEIVERS.items()}, sent)
+    daemon.receiver_ignored = ['RX1']
+    assert handler._merge_receiver({'i': 'RX1', 't': 5}, 0) is True
+    assert 'status' not in handler.receivers['RX1']
+    # The real _send_batch drops commands to ignored receivers (forget ok).
+    lines = []
+    daemon.command_window = None
+    daemon.send_serial_command = lambda line: lines.append(line)
+    cls._send_batch(handler, ['sync RX1 0 1', 'forget RX1', 'stop RX1 0 5', 'sync RX2 0 1'],
+                    legacy_spacing_s=0)
+    assert lines == ['forget RX1', 'sync RX2 0 1']
+    assert handler._cmd_targets_ignored('#12 fire RX1 3')
+    assert not handler._cmd_targets_ignored('msync 0 123')
+
+
+def test_send_serial_command_backstop(daemon):
+    sent = []
+    _handler(daemon, dict(RECEIVERS), sent)
+    daemon.receiver_ignored = ['RX1']
+    written = []
+
+    class Sock:
+        def sendall(self, data):
+            written.append(data)
+    daemon.tcp_socket = Sock()
+    daemon.send_serial_command('showloadn RX1 1 0 0 2')
+    daemon.send_serial_command('rxcfg RX1')
+    daemon.send_serial_command('forget RX1')
+    daemon.send_serial_command('rxcfg RX2')
+    assert written == [b'forget RX1\n', b'rxcfg RX2\n']
+
+
+def test_ignore_locked_while_staged(daemon):
+    sent = []
+    _handler(daemon, dict(RECEIVERS), sent)
+    daemon.set_receiver_scope(['RX1', 'RX2'], 7)
+    sent.clear()
+    assert daemon.set_receiver_ignored('RX1', True) is False
+    assert daemon.receiver_ignored == []
+    assert sent == []
+    daemon.set_receiver_scope(None)
+    daemon.loaded_show_id = 3
+    assert daemon.set_receiver_ignored('RX1', True) is False
+
+
+def test_ignored_stays_out_of_staged_scope(daemon):
+    sent = []
+    handler = _handler(daemon, dict(RECEIVERS), sent)
+    daemon.handle_command({'type': 'set_receiver_ignored', 'ident': 'RX1', 'ignored': True})
+    sent.clear()
+    # Staging a show that names RX1 still doesn't contact it.
+    daemon.set_receiver_scope(['RX1', 'RX2'], 7)
+    assert handler._scoped_receiver_idents() == ['RX2']
+    assert 'sync RX1 0 1' not in sent
+    sent.clear()
+    daemon.set_receiver_scope(None)
+    assert sent == ['sync RX3 0 1', 'sync RX4 0 1']
+
+
+def test_ignore_is_published_and_restored(daemon, modules):
+    module, _ = modules
+    daemon.set_receiver_ignored('RX4', True)
+    daemon.update_state_file(force_file=True)
+    settings = json.loads(Path(module.STATE_FILE_PATH).read_text())['settings']
+    assert settings['receiver_ignored'] == ['RX4']
+    fresh = module.FireworkDaemon()
+    try:
+        fresh.setup_settings()
+        assert fresh.receiver_ignored == ['RX4']
+    finally:
+        fresh.running = False
+        if fresh._state_pub_sock:
+            fresh._state_pub_sock.close()
