@@ -28,4 +28,17 @@ Good places to start in the wiki:
 
 ## License
 
-[DBAD](https://dbad-license.org/): don't be a dick.
+Each part of the project has its own license. See [LICENSE](LICENSE) for which
+files fall under which license.
+
+- **Software** (firmware, host app, scripts, mobile app):
+  [GPL-3.0-or-later](LICENSES/GPL-3.0-or-later.txt)
+- **Hardware** (schematics, PCBs, enclosure CAD):
+  [CERN-OHL-S-2.0](LICENSES/CERN-OHL-S-2.0.txt)
+- **Documentation** (READMEs, guides, wiki, images):
+  [CC-BY-SA-4.0](LICENSES/CC-BY-SA-4.0.txt)
+
+## Safety
+
+This system fires pyrotechnics. It is provided as-is, with no warranty of any
+kind. You are responsible for using it safely and legally where you are.

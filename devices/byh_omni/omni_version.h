@@ -3,7 +3,7 @@
 // Single source of the omni firmware version, shared by byh_omni.ino and
 // ver.c (the ESP-IDF app descriptor). build_omni.sh parses FW_VERSION from
 // this file.
-#define FW_VERSION 45
+#define FW_VERSION 46
 
 #include "omni_build.h"   // OMNI_FW_NRF24
 

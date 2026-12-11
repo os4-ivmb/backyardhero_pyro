@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""flash_omni.py -- flash a BYH Omni. Mirrors the Arduino IDE's
-flash invocation byte-for-byte, with post-flash NODE_ID, ident, and hardware
+"""flash_omni.py -- flash a BYH Omni. Uses the Arduino IDE's
+flash layout, with post-flash NODE_ID, ident, and hardware
 board-version provisioning over serial.
 
 Four modes:
@@ -146,6 +146,7 @@ import time      # noqa: E402
 
 import serial  # noqa: E402  (pyserial)
 from serial.tools import list_ports  # noqa: E402
+from serial.tools.list_ports_common import ListPortInfo  # noqa: E402
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -167,6 +168,11 @@ OFFSET_BOOTLOADER = "0x1000"
 OFFSET_PARTITIONS = "0x8000"
 OFFSET_BOOT_APP0  = "0xe000"
 OFFSET_APP        = "0x10000"
+
+# Native USB IDs for the LOLIN S2 Mini app and the ESP32-S2 ROM loader.
+ESPRESSIF_VID = 0x303A
+LOLIN_S2_MINI_PID = 0x80C2
+ESP32_S2_ROM_PID = 0x0002
 
 
 def log(msg: str) -> None:
@@ -434,15 +440,7 @@ def _build_esptool_cmd(
     *,
     before: str,
 ) -> list[str]:
-    """Build the exact `write_flash` command line that the Arduino IDE
-    uses for an upload to a lolin_s2_mini, with one or more
-    (offset, file) pairs. The IDE's invocation is:
-
-        esptool --chip esp32s2 --port <port> --baud 921600 \\
-            --before default_reset --after hard_reset \\
-            write_flash -z \\
-            --flash_mode keep --flash_freq keep --flash_size keep \\
-            0x1000 boot.bin 0x8000 part.bin 0xe000 boot_app0.bin 0x10000 app.bin
+    """Build the `write_flash` command for one or more (offset, file) pairs.
 
     `--flash_mode/freq/size keep` is what lets us flash only the app
     partition without clobbering the bootloader's QIO/80m header.
@@ -464,40 +462,84 @@ def _build_esptool_cmd(
     return cmd
 
 
-def run_esptool_flash(port: str, flash_pairs: list[tuple[str, Path]]) -> None:
-    """Flash one or more (offset, file) pairs in a single esptool call.
+def _wait_for_serial_port(
+    port: str, native_usb: ListPortInfo | None, pid: int, *, timeout_s: float = 8.0,
+) -> str | None:
+    """Wait for the selected board across a USB disconnect."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        ports = list_ports.comports()
+        if native_usb is not None:
+            # Two boards can report the same serial number. Follow the
+            # physical USB location, or require the selected path when
+            # the platform doesn't expose a location.
+            matches = [
+                p.device for p in ports
+                if (p.vid, p.pid) == (ESPRESSIF_VID, pid)
+                and (p.location == native_usb.location if native_usb.location
+                     else _same_path(p.device, port))
+            ]
+            if len(matches) == 1:
+                return matches[0]
+        elif Path(port).exists() or any(_same_path(p.device, port) for p in ports):
+            return port
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.25)
 
-    On the lolin_s2_mini's USB-CDC, auto-reset frequently fails on the
-    first try even when the chip is perfectly happy to be flashed. The
-    sequence below tries to avoid bothering the operator with a manual
-    BOOT+RESET prompt unless it's actually necessary:
 
-      1. --before default_reset       (the normal auto-reset path)
-      2. --before no_reset            (silent retry -- empirically the
-         chip is often already sitting in a download-ready state after
-         a "failed" default_reset; this catches that case without any
-         operator interaction)
-      3. --before no_reset AFTER prompting for a manual BOOT+RESET.
-    """
+def run_esptool_flash(port: str, flash_pairs: list[tuple[str, Path]]) -> str:
+    """Enter the ROM loader, write flash, and return the runtime port."""
     esptool_argv = find_esptool()
+    # macOS port enumeration lists callout (/dev/cu.*) devices. Accept the
+    # corresponding /dev/tty.* input path as well.
+    listed_port = port
+    if sys.platform == "darwin" and port.startswith("/dev/tty."):
+        listed_port = port.replace("/dev/tty.", "/dev/cu.", 1)
+    native_usb = next((
+        p for p in list_ports.comports()
+        if _same_path(p.device, listed_port) and p.vid == ESPRESSIF_VID
+        and p.pid in (LOLIN_S2_MINI_PID, ESP32_S2_ROM_PID)
+    ), None)
+    if native_usb is not None:
+        port = native_usb.device
 
-    cmd = _build_esptool_cmd(esptool_argv, port, flash_pairs, before="default_reset")
-    log("running: " + " ".join(cmd))
-    try:
+    def flash(upload_port: str, before: str) -> str:
+        cmd = _build_esptool_cmd(esptool_argv, upload_port, flash_pairs, before=before)
+        log("running: " + " ".join(cmd))
         subprocess.run(cmd, check=True)
-        return
-    except subprocess.CalledProcessError:
-        log("esptool auto-reset failed -- common on lolin_s2_mini USB-CDC boards.")
+        if native_usb is not None:
+            log("waiting for the selected omni's firmware USB port...")
+            return _wait_for_serial_port(port, native_usb, LOLIN_S2_MINI_PID) or port
+        return port
 
-    log("retrying once with --before no_reset before asking for manual BOOT+RESET...")
-    time.sleep(1.0)
-    cmd_noreset = _build_esptool_cmd(esptool_argv, port, flash_pairs, before="no_reset")
-    log("running: " + " ".join(cmd_noreset))
+    if native_usb is not None and native_usb.pid == LOLIN_S2_MINI_PID:
+        log(f"requesting ROM bootloader on {port} with Arduino's 1200-baud touch...")
+        try:
+            with serial.Serial(port, baudrate=1200):
+                pass
+        except OSError as exc:
+            # The reset can remove the port during open. Check for the
+            # ROM port even if pyserial reported an error.
+            log(f"1200-baud touch: {exc}")
+        log("waiting for the selected omni's ROM USB port...")
+        boot_port = _wait_for_serial_port(port, native_usb, ESP32_S2_ROM_PID)
+    else:
+        boot_port = port if native_usb is not None else None
+
     try:
-        subprocess.run(cmd_noreset, check=True)
-        return
+        if boot_port is not None:
+            return flash(boot_port, "no_reset")
+        return flash(port, "default_reset")
     except subprocess.CalledProcessError:
-        log("silent no_reset retry also failed -- falling back to manual prompt.")
+        if boot_port is None:
+            log("esptool reset or connection failed, waiting for the serial port before retrying...")
+            boot_port = _wait_for_serial_port(port, native_usb, ESP32_S2_ROM_PID)
+            if boot_port is not None:
+                try:
+                    return flash(boot_port, "no_reset")
+                except subprocess.CalledProcessError:
+                    pass
 
     print(
         "\n"
@@ -511,9 +553,12 @@ def run_esptool_flash(port: str, flash_pairs: list[tuple[str, Path]]) -> None:
     )
     input("  Press Enter once the omni is in bootloader mode... ")
 
-    log("retrying: " + " ".join(cmd_noreset))
+    log("waiting for the selected omni's serial port...")
+    boot_port = _wait_for_serial_port(port, native_usb, ESP32_S2_ROM_PID)
+    if boot_port is None:
+        raise SystemExit(f"[flash_omni] the selected omni's serial port did not return after BOOT+RESET ({port}).")
     try:
-        subprocess.run(cmd_noreset, check=True)
+        return flash(boot_port, "no_reset")
     except subprocess.CalledProcessError as e:
         raise SystemExit(
             f"[flash_omni] esptool failed again (exit {e.returncode}).\n"
@@ -1034,7 +1079,7 @@ def _main(args: argparse.Namespace) -> int:
     if args.full:
         node_id, ident, board_version = collect_identity_prompts(args)
         flash_pairs = _swap_app(flash_pairs, check_image_radio(args, port, app_image, board_version))
-        run_esptool_flash(port, flash_pairs)
+        port = args.port = run_esptool_flash(port, flash_pairs)
         # Send SETID with the hardware board version in one
         # transaction/restart once the omni answers GETID.
         post_flash_provision(port, node_id, ident, board_version)
@@ -1043,14 +1088,14 @@ def _main(args: argparse.Namespace) -> int:
     if args.set_id:
         node_id, ident, board_version = collect_identity_prompts(args)
         flash_pairs = _swap_app(flash_pairs, check_image_radio(args, port, app_image, board_version))
-        run_esptool_flash(port, flash_pairs)
+        port = args.port = run_esptool_flash(port, flash_pairs)
         post_flash_provision(port, node_id, ident, board_version)
         return 0
 
     # Default: app-only flash, no provisioning. Confirm post-flash that
     # the chip's preserved identity is intact.
     flash_pairs = _swap_app(flash_pairs, check_image_radio(args, port, app_image, args.board_version))
-    run_esptool_flash(port, flash_pairs)
+    port = args.port = run_esptool_flash(port, flash_pairs)
     seen_id, seen_ident, seen_board_version = post_flash_confirm_identity(port)
 
     if seen_id is None:

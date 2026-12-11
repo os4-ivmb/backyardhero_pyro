@@ -28,6 +28,11 @@
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
 //
+// v46: 2026-12-08 - Receiver: cue outputs are enabled only while a cue is
+//   energised (OE off at idle, set after each latch), so a cue board
+//   hot-plugged into a running receiver no longer fires its random 595
+//   power-up state. Every write clocks the full 8-board chain so boards
+//   added after boot are cleared too. Dongle roles keep OE on.
 // v45: 2026-12-05 - SX1280 groundwork for RF2 (docs/SX_RF2_PLAN.md).
 //   * Image: SX1280-only by default (omni_build.h OMNI_FW_NRF24=0, ~8 KB
 //     smaller); build_omni.sh --dual builds the old dual-radio image. The
@@ -3085,26 +3090,50 @@ void myShiftOut(uint8_t dataPin, uint8_t clockPin, uint8_t bitOrder, uint8_t val
   }
 }
 
+// Longest cue-board chain setBoardCount() can report.
+#define CUE_CHAIN_MAX_BOARDS 8
+
+// v46: drive the cue chain's shared output enable. v8+ boards invert it
+// through an NPN (GPIO high pulls the 595s' /OE low = outputs on, 10k
+// pull-up = off); earlier boards wire the GPIO straight to /OE.
+void setCueOutputsEnabled(bool enabled) {
+  bool level = (boardVersion >= 8) ? enabled : !enabled;
+  digitalWrite(SHIFT_OUT_OE, level ? HIGH : LOW);
+}
+
+// v46: in the receiver role the outputs are enabled only while a cue is
+// energised. A 74HC595 has no power-on reset, so a cue board plugged into a
+// running receiver wakes with random bits in its output latch; with OE held
+// on (as before v46) those drove the fire stage the moment it got power.
+// The cue board pulls its /OE up (R825), so with OE off a hot-plugged
+// board stays dark until the next write, which shifts and latches the whole
+// chain before OE turns on. OE is left as-is during the shift: if it is off,
+// nothing is driven; if it is on, another cue is firing and must not blink.
 void writeOutputShiftRegister(uint8_t targets[], size_t numTargets) {
-  uint8_t numBytes = NUM_BOARDS;
-  uint8_t shiftData[numBytes];
-  memset(shiftData, 0, numBytes);
+  // Always clock the longest possible chain. NUM_BOARDS is measured only at
+  // boot, so boards added since would otherwise keep their random power-up
+  // bits or catch bits spilling down the chain. Bytes past the real end of
+  // the chain fall off harmlessly.
+  uint8_t shiftData[CUE_CHAIN_MAX_BOARDS];
+  memset(shiftData, 0, sizeof(shiftData));
+  bool anyOn = false;
 
   for (size_t i = 0; i < numTargets; i++) {
     uint8_t index = targets[i];
     uint8_t boardIndex = index / 8;
     uint8_t position = index % 8;
-    if (boardIndex >= NUM_BOARDS) continue;
+    if (boardIndex >= NUM_BOARDS || boardIndex >= CUE_CHAIN_MAX_BOARDS) continue;
     shiftData[boardIndex] |= (1 << position);
+    anyOn = true;
   }
 
-  if (boardVersion >= 8) digitalWrite(SHIFT_OUT_OE, HIGH);
-  else                    digitalWrite(SHIFT_OUT_OE, LOW);
   digitalWrite(SHIFT_OUT_LATCH, LOW);
-  for (int i = NUM_BOARDS - 1; i >= 0; i--) {
+  for (int i = CUE_CHAIN_MAX_BOARDS - 1; i >= 0; i--) {
     myShiftOut(SHIFT_OUT_DATA, SHIFT_OUT_CLOCK, MSBFIRST, shiftData[i]);
   }
   digitalWrite(SHIFT_OUT_LATCH, HIGH);
+
+  setCueOutputsEnabled(anyOn);
 }
 
 // Continuity shift-in timing (T24). Was 20us per clock phase and 30us per
@@ -3211,19 +3240,18 @@ void setup() {
   if (isSx() && boardVersion < 11) boardVersion = 11;
 
   pinMode(SHIFT_OUT_OE, OUTPUT);
-  if (boardVersion >= 8) digitalWrite(SHIFT_OUT_OE, LOW);
-  else                    digitalWrite(SHIFT_OUT_OE, HIGH);
+  setCueOutputsEnabled(false);
 
   pinMode(SHIFT_OUT_CLOCK, OUTPUT);
   pinMode(SHIFT_OUT_LATCH, OUTPUT);
   pinMode(SHIFT_OUT_DATA, OUTPUT);
 
   digitalWrite(SHIFT_OUT_LATCH, LOW);
-  for (int i = 7; i >= 0; i--) myShiftOut(SHIFT_OUT_DATA, SHIFT_OUT_CLOCK, MSBFIRST, 0);
+  for (int i = CUE_CHAIN_MAX_BOARDS - 1; i >= 0; i--) myShiftOut(SHIFT_OUT_DATA, SHIFT_OUT_CLOCK, MSBFIRST, 0);
   digitalWrite(SHIFT_OUT_LATCH, HIGH);
-
-  if (boardVersion >= 8) digitalWrite(SHIFT_OUT_OE, HIGH);
-  else                    digitalWrite(SHIFT_OUT_OE, LOW);
+  // v46: OE stays off here. The receiver turns it on per fire
+  // (writeOutputShiftRegister); the dongle roles turn it on once the role
+  // is known, below, because the host module keys 433 MHz through the chain.
 
   // Dongle mode pipelines OTA `flash_data` lines over USB; the default 256B
   // CDC RX buffer drops bytes between loop iterations. Must precede begin().
@@ -3278,6 +3306,9 @@ void setup() {
   } else {
     setBoardCount(boardCountRaw);
   }
+  // v46: dongle roles keep the old always-on OE (433 MHz keying shifts out
+  // through omni_dongle.cpp without touching OE). Receivers stay off.
+  if (omniRole != OMNI_ROLE_RECEIVER) setCueOutputsEnabled(true);
 
   Serial.print(F("Board Version: ")); Serial.println(boardVersion);
   Serial.print(F("Radio: "));

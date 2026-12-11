@@ -46,10 +46,35 @@ Env config (all optional):
   MOCK_CAPS              dongle capability bits   (default 0; 1 = acknowledge
                          `#<seq>` commands with `K <seq> 1 0`, like dongle
                          firmware with command acks)
+
+Simulated receivers and ranging (SX_RANGING_MAP_PLAN.md RM6, sections 5 / 6.6):
+  MOCK_RECEIVERS         receivers the dongle reports in its status tick and
+                         answers `rxcfg IDENT` / `range` for. Empty (default)
+                         = none, the old behaviour. `1` / `default` = the
+                         DEFAULT_LAYOUT below. Or JSON: {"RX301": [x, y], ...}
+                         or {"RX301": {"pos": [x, y], "ranging": true,
+                         "loaded": false, "ready": false, "playing": false,
+                         "paused": false}, ...}; positions in metres, a
+                         "base" entry places the dongle (default 0, 0).
+  MOCK_RANGING           dongle reports an SX1280 radio (`rd` 1) and ranging
+                         (`caps2` bit 0). Default: on when MOCK_RECEIVERS
+                         simulates receivers, else off. Off = `CV range not
+                         SX1280`.
+  MOCK_RANGE_NOISE_CM    Gaussian sigma per exchange, cm   (default 30)
+  MOCK_RANGE_OFFSET_CM   constant offset added to raw cm   (default 0)
+  MOCK_RANGE_BLOCKED     JSON list of blocked pairs (either order), each
+                         {"a": "RX301", "b": "RX303", "mode": "long",
+                          "extra_cm": 400}  -- reads long and noisier, or
+                         {"a": "RX302", "b": "base", "mode": "fail", "st": 3}
+                          -- no distance, status `st` (default 3)
+  MOCK_RANGE_PAIR_S      seconds per pair, "lo,hi" uniform  (default 0.3,0.5)
+  MOCK_RANGE_SEED        RNG seed for repeatable readings   (default random)
 """
 
 import json
+import math
 import os
+import random
 import socket
 import threading
 import time
@@ -83,20 +108,306 @@ def _now_ms():
     return int(time.time() * 1000)
 
 
+# ---------------------------------------------------------------------------
+# Ranging (RM6). Bit values mirror the firmware; RM3 / RM2 must match them.
+# ---------------------------------------------------------------------------
+# Dongle status JSON `caps2` key (5.4): `caps` has no free bits left.
+DONGLE_CAPS2_RANGING = 0x01
+# Receiver ReceiverConfigExt.reserved[0] (4.5), forwarded in rxcfg / status
+# as `rc2`.
+RX_CAP2_RANGING = 0x01
+# Receiver `rc` bits the mock's omnis report (omni_dongle.cpp RX_CAP_*).
+RX_CAP_STATUS_FLAGS = 0x01
+RX_CAP_TIMED_PAUSE = 0x02
+RX_CAP_RF_CONFIG = 0x04
+RX_CAP_RADIO_KIND = 0x08
+RX_CAP_BIG_FRAMES = 0x10
+RX_CAP_BEAT_FLASH = 0x20
+RX_CAP_RADIO_POWER = 0x40
+RX_CAP_CONFIG_EXT = 0x80
+MOCK_RX_CAPS = 0xFF
+
+# 4.4 / 5.3 status codes.
+RANGE_ST_OK = 1
+RANGE_ST_REFUSED = 2
+RANGE_ST_NO_VALID = 3
+RANGE_ST_RADIO_ERROR = 4
+RANGE_ST_A_SILENT = 6
+RANGE_ST_B_SILENT = 7
+RANGE_ST_ABANDONED = 8
+
+RANGE_DEFAULT_N = 20
+RANGE_DEFAULT_SF = 9
+RANGE_DEFAULT_BW = 2
+RANGE_DEFAULT_WIN_MS = 400
+
+# Host lines that jump the dongle's queue (5.2 step 1) and abandon a pair.
+PRIORITY_CMDS = ("stop", "pause", "fire")
+
+BASE = "base"
+# Default layout, metres: an uneven quadrilateral around the dongle, sides
+# 12-25 m, so the solver sees a non-degenerate shape.
+DEFAULT_LAYOUT = {
+    BASE: (0.0, 0.0),
+    "RX301": (12.0, 0.0),
+    "RX302": (12.0, 15.0),
+    "RX303": (-8.0, 20.0),
+    "RX304": (-10.0, 4.0),
+}
+
+
+def parse_receivers(spec):
+    """MOCK_RECEIVERS -> ({ident: receiver dict}, base position)."""
+    spec = (spec or "").strip()
+    if not spec or spec.lower() in ("0", "false", "off", "no"):
+        return {}, DEFAULT_LAYOUT[BASE]
+    if spec.lower() in ("1", "true", "on", "yes", "default"):
+        table = dict(DEFAULT_LAYOUT)
+    else:
+        table = json.loads(spec)
+    base = tuple(table.pop(BASE, DEFAULT_LAYOUT[BASE]))
+    receivers = {}
+    for node, (ident, entry) in enumerate(table.items(), start=1):
+        if not isinstance(entry, dict):
+            entry = {"pos": entry}
+        x, y = entry.get("pos", (0.0, 0.0))
+        receivers[ident] = {
+            "ident": ident,
+            "node": int(entry.get("node", node)),
+            "pos": (float(x), float(y)),
+            "ranging": bool(entry.get("ranging", True)),
+            "loaded": bool(entry.get("loaded", False)),
+            "ready": bool(entry.get("ready", False)),
+            "playing": bool(entry.get("playing", False)),
+            "paused": bool(entry.get("paused", False)),
+        }
+    return receivers, base
+
+
+def _percentile(sorted_vals, frac):
+    """Linear-interpolated percentile of an already sorted list."""
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = frac * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
+
+
+class RangeSim:
+    """Turns a pair of positions into a 5.3-style reading."""
+
+    def __init__(self, positions, noise_cm=30.0, offset_cm=0.0, blocked=(),
+                 pair_s=(0.3, 0.5), drop_p=0.05, seed=None):
+        self.positions = dict(positions)
+        self.noise_cm = float(noise_cm)
+        self.offset_cm = float(offset_cm)
+        self.pair_s = (float(pair_s[0]), float(pair_s[1]))
+        self.drop_p = float(drop_p)
+        self.rng = random.Random(seed)
+        self.blocked = {}
+        for entry in blocked or ():
+            if not isinstance(entry, dict):
+                a, b, mode, *rest = entry
+                entry = {"a": a, "b": b, "mode": mode}
+                if rest:
+                    entry["extra_cm" if mode == "long" else "st"] = rest[0]
+            self.blocked[frozenset((entry["a"], entry["b"]))] = entry
+
+    @classmethod
+    def from_env(cls, positions):
+        lo_hi = os.environ.get("MOCK_RANGE_PAIR_S", "0.3,0.5").split(",")
+        seed = os.environ.get("MOCK_RANGE_SEED")
+        return cls(
+            positions,
+            noise_cm=float(os.environ.get("MOCK_RANGE_NOISE_CM", "30")),
+            offset_cm=float(os.environ.get("MOCK_RANGE_OFFSET_CM", "0")),
+            blocked=json.loads(os.environ.get("MOCK_RANGE_BLOCKED", "[]") or "[]"),
+            pair_s=(float(lo_hi[0]), float(lo_hi[-1])),
+            seed=int(seed) if seed else None,
+        )
+
+    def duration_s(self):
+        return self.rng.uniform(*self.pair_s)
+
+    def true_cm(self, a, b):
+        (ax, ay), (bx, by) = self.positions[a], self.positions[b]
+        return math.hypot(ax - bx, ay - by) * 100.0
+
+    def measure(self, a, b, n):
+        """Return the result fields of a `range` event (no a/b/sid/ms)."""
+        block = self.blocked.get(frozenset((a, b)))
+        if block and block.get("mode") == "fail":
+            return {"st": int(block.get("st", RANGE_ST_NO_VALID)), "n": n, "ok": 0}
+        true_cm = self.true_cm(a, b)
+        extra, sigma, drop_p = 0.0, self.noise_cm, self.drop_p
+        if block:  # "long": a reflected path, longer and noisier
+            extra = float(block.get("extra_cm", 300))
+            sigma *= 3
+            drop_p = max(drop_p, 0.3)
+        samples = []
+        for _ in range(n):
+            if self.rng.random() < drop_p:
+                continue
+            reading = true_cm + self.offset_cm + extra + self.rng.gauss(0.0, sigma)
+            if block:
+                reading += abs(self.rng.gauss(0.0, sigma))
+            samples.append(reading)
+        if not samples:
+            return {"st": RANGE_ST_NO_VALID, "n": n, "ok": 0}
+        samples.sort()
+        metres = max(true_cm / 100.0, 1.0)
+        rssi = int(round(-30 - 20 * math.log10(metres) - (6 if block else 0)
+                         + self.rng.gauss(0.0, 1.5)))
+        return {
+            "st": RANGE_ST_OK, "n": n, "ok": len(samples),
+            "cm": int(round(_percentile(samples, 0.5))),
+            "p25": int(round(_percentile(samples, 0.25))),
+            "p75": int(round(_percentile(samples, 0.75))),
+            "rssi": max(rssi, -127),
+        }
+
+
 class MockBridge:
-    def __init__(self, conn, addr):
+    def __init__(self, conn, addr, receivers=None, base_pos=None, sim=None,
+                 ranging=None):
         self.conn = conn
         self.addr = addr
         self.running = True
-        # Serialize sends: the reader (config acks) and the heartbeat writer
-        # both sendall() on this socket. A lock keeps whole newline-delimited
-        # messages from interleaving on the wire.
+        # Serialize sends: the reader (config acks), the heartbeat writer and
+        # a running range pair all sendall() on this socket. A lock keeps
+        # whole newline-delimited messages from interleaving on the wire.
         self._send_lock = threading.Lock()
+        if receivers is None:
+            receivers, env_base = parse_receivers(os.environ.get("MOCK_RECEIVERS", ""))
+            base_pos = env_base if base_pos is None else base_pos
+        self.receivers = receivers
+        if sim is None:
+            positions = {ident: r["pos"] for ident, r in receivers.items()}
+            positions[BASE] = tuple(base_pos or DEFAULT_LAYOUT[BASE])
+            sim = RangeSim.from_env(positions)
+        self.sim = sim
+        if ranging is None:
+            # Ranging is an SX1280 feature, and advertising it means also
+            # reporting an SX1280 dongle (`rd` 1). Default it on only when
+            # simulated receivers exist, so the plain dev-container mock
+            # keeps looking like before.
+            env = os.environ.get("MOCK_RANGING", "").strip().lower()
+            ranging = bool(receivers) if env == "" else env not in ("0", "false", "off", "no")
+        self.ranging = bool(ranging)
+        self._range_lock = threading.Lock()
+        self._range_cancel = None  # threading.Event while a pair runs
+        self._range_sid = 0
 
     def _send(self, obj):
         line = (json.dumps(obj) + "\n").encode("utf-8")
         with self._send_lock:
             self.conn.sendall(line)
+
+    def _send_text(self, text):
+        with self._send_lock:
+            self.conn.sendall((text + "\n").encode("utf-8"))
+
+    def _ack(self, seq):
+        """`K <seq> 1 0` for a `#<seq>` command, on a dongle with acks."""
+        if seq is not None and (CAPS & 1):
+            self._send_text(f"K {seq} 1 0")
+
+    # -- receivers ---------------------------------------------------------
+
+    def _receiver_status(self, r):
+        pf = (0x01 if r["playing"] else 0) | (0x02 if r["paused"] else 0)
+        return {
+            "i": r["ident"], "n": r["node"], "b": 100, "s": 0,
+            "l": int(r["loaded"]), "r": int(r["ready"]),
+            "t": _now_ms(), "x": 4, "sp": 100, "rt": 0, "pf": pf,
+            "fw": DONGLE_FW, "bv": 11, "bt": 1, "nb": 1, "nbd": 0,
+            "ca": 8, "fd": 1000, "rc": MOCK_RX_CAPS, "rd": 1,
+            "rc2": RX_CAP2_RANGING if r["ranging"] else 0,
+            "c": [0, 0],
+        }
+
+    def _rxcfg(self, r):
+        return {
+            "type": "rxcfg", "i": r["ident"], "n": r["node"],
+            "fw": DONGLE_FW, "bv": 11, "bt": 1, "nb": 1, "nbd": 0,
+            "ca": 8, "fd": 1000, "rc": MOCK_RX_CAPS, "rd": 1,
+            "ch": RF_CHANNEL, "sid": 0, "txp": -3, "rxg": 0,
+            "pcap": -3, "sxp": 0, "rg": 0,
+            # 4.5: ReceiverConfigExt.reserved[0], bit 0 = RX_CAP2_RANGING.
+            "rc2": RX_CAP2_RANGING if r["ranging"] else 0,
+            "t": _now_ms(),
+        }
+
+    # -- range (5.1 - 5.3) -------------------------------------------------
+
+    def _range_reject(self, why, seq):
+        self._send_text(f"CV range {why}")
+        self._ack(seq)
+
+    def _cmd_range(self, args, seq):
+        if not self.ranging:
+            return self._range_reject("not SX1280", seq)
+        if len(args) < 2:
+            return self._range_reject("usage: range <identA> <identB> [n] [sf ..] [bw ..] [win ..]", seq)
+        a, b, rest = args[0], args[1], list(args[2:])
+        n, opts = RANGE_DEFAULT_N, {"sf": RANGE_DEFAULT_SF, "bw": RANGE_DEFAULT_BW,
+                                    "win": RANGE_DEFAULT_WIN_MS}
+        if rest and rest[0].isdigit():
+            n = int(rest.pop(0))
+        if not 1 <= n <= 255:
+            return self._range_reject(f"bad n {n}", seq)
+        limits = {"sf": (5, 10), "bw": (0, 2), "win": (1, 65535)}
+        while rest:
+            key = rest.pop(0)
+            if key not in limits or not rest or not rest[0].lstrip("-").isdigit():
+                return self._range_reject(f"bad arg {key}", seq)
+            val = int(rest.pop(0))
+            if not limits[key][0] <= val <= limits[key][1]:
+                return self._range_reject(f"bad {key} {val}", seq)
+            opts[key] = val
+        for ident in (a, b):
+            if ident != BASE and ident not in self.receivers:
+                return self._range_reject(f"unknown {ident}", seq)
+        if a == b:
+            return self._range_reject(f"same ident {a}", seq)
+        for ident in (a, b):
+            if ident != BASE and not self.receivers[ident]["ranging"]:
+                return self._range_reject(f"no cap {ident}", seq)
+        with self._range_lock:
+            if self._range_cancel is not None:
+                return self._range_reject("busy", seq)
+            for r in self.receivers.values():
+                for flag in ("loaded", "ready", "playing", "paused"):
+                    if r[flag]:
+                        return self._range_reject(f"show {flag} {r['ident']}", seq)
+            cancel = threading.Event()
+            self._range_cancel = cancel
+            self._range_sid = self._range_sid % 255 + 1
+            sid = self._range_sid
+        if b == BASE:  # the dongle always initiates (5.1)
+            a, b = b, a
+        threading.Thread(target=self._run_range, args=(a, b, n, sid, seq, cancel),
+                         name="mock-range", daemon=True).start()
+
+    def _run_range(self, a, b, n, sid, seq, cancel):
+        start = time.monotonic()
+        try:
+            if cancel.wait(self.sim.duration_s()):
+                result = {"st": RANGE_ST_ABANDONED, "n": n, "ok": 0}
+            else:
+                result = self.sim.measure(a, b, n)
+            event = {"type": "range", "a": a, "b": b, "sid": sid}
+            event.update(result)
+            event["ms"] = int((time.monotonic() - start) * 1000)
+            if self.running:
+                self._send(event)
+                self._ack(seq)
+        except OSError:
+            pass
+        finally:
+            with self._range_lock:
+                self._range_cancel = None
 
     def _handle_line(self, line):
         """Process one newline-stripped line from the daemon."""
@@ -142,13 +453,26 @@ class MockBridge:
         text = line.decode('utf-8', 'replace').strip()
         if DEBUG:
             print(f"[mock-bridge] serial<- {text}")
+        seq = None
+        if text.startswith('#'):
+            head, _, rest = text[1:].partition(' ')
+            if head.isdigit():
+                seq, text = head, rest.strip()
+        words = text.split()
+        cmd = words[0] if words else ""
+        if cmd in PRIORITY_CMDS or (cmd == "bcast" and words[1:2] in (["1"], ["2"])):
+            # STOP / PAUSE / MANUAL_FIRE jump the queue: abandon a pair.
+            with self._range_lock:
+                if self._range_cancel is not None:
+                    self._range_cancel.set()
+        if cmd == "range":
+            self._cmd_range(words[1:], seq)
+            return  # acked when the pair finishes or is rejected
+        if cmd == "rxcfg" and len(words) >= 2 and words[1] in self.receivers:
+            self._send(self._rxcfg(self.receivers[words[1]]))
         # A dongle with command acks answers every `#<seq> ...` line once.
-        # With no receivers, everything counts as delivered.
-        if (CAPS & 1) and text.startswith('#'):
-            seq = text[1:].split(' ', 1)[0]
-            if seq.isdigit():
-                with self._send_lock:
-                    self.conn.sendall(f"K {seq} 1 0\n".encode("utf-8"))
+        # Everything else counts as delivered.
+        self._ack(seq)
 
     def reader_loop(self):
         buffer = b""
@@ -181,11 +505,13 @@ class MockBridge:
             "man_fire": _level("MOCK_MANFIRE"),
         }
         try:
+            first = True
             while self.running:
                 # Switch state (drives arm/start/manfire in the UI + daemon).
                 self._send(gpio_frame)
-                # Dongle heartbeat. `receivers` is empty -- no RF hardware.
-                self._send({
+                # Dongle heartbeat. `receivers` is empty unless MOCK_RECEIVERS
+                # simulates some -- no RF hardware either way.
+                status = {
                     "type": "status",
                     "timestamp": _now_ms(),
                     "fw": DONGLE_FW,
@@ -194,8 +520,18 @@ class MockBridge:
                     "qmax": 32,
                     "csim": 1000,
                     "caps": CAPS,
-                    "receivers": [],
-                })
+                    "receivers": [self._receiver_status(r) for r in self.receivers.values()],
+                }
+                if self.ranging:
+                    # 5.4: `caps` is full, so ranging rides in `caps2`.
+                    status["caps2"] = DONGLE_CAPS2_RANGING
+                    status["rd"] = 1
+                self._send(status)
+                if first:
+                    # Like the dongle's initial config query of each receiver.
+                    for r in self.receivers.values():
+                        self._send(self._rxcfg(r))
+                    first = False
                 time.sleep(STATUS_INTERVAL_S)
         except OSError as e:
             if DEBUG:

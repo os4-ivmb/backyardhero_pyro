@@ -1,0 +1,43 @@
+Backyard Hero licensing
+=======================
+
+Copyright (C) 2025-2026 The Backyard Hero contributors
+
+Backyard Hero is split into software, hardware, and documentation. Each part
+has its own license. The full license texts are in the LICENSES/ directory.
+
+Software: GPL-3.0-or-later
+--------------------------
+All source code, including firmware (devices/*: .ino, .cpp, .h, .c files),
+build and flashing scripts (devices/utils/), the host app, daemon, and bridge
+(host/), and the mobile app (mobile/).
+
+  This program is free software: you can redistribute it and/or modify it
+  under the terms of the GNU General Public License as published by the Free
+  Software Foundation, either version 3 of the License, or (at your option)
+  any later version. See LICENSES/GPL-3.0-or-later.txt.
+
+Hardware: CERN-OHL-S-2.0
+------------------------
+All hardware design files, including schematics and PCB layouts
+(devices/*/eda/) and enclosure CAD (devices/*/case/).
+
+  This source describes Open Hardware and is licensed under the CERN-OHL-S v2.
+  You may redistribute and modify this source and make products using it
+  under the terms of the CERN-OHL-S v2. See LICENSES/CERN-OHL-S-2.0.txt.
+
+  Source location: https://github.com/os4-ivmb/backyardhero_pyro
+
+Documentation: CC-BY-SA-4.0
+---------------------------
+Documentation, guides, and images (README files, GETTING_STARTED.md files,
+doc_img/, and the project wiki).
+See LICENSES/CC-BY-SA-4.0.txt.
+
+No warranty
+-----------
+This project controls the ignition of pyrotechnics. It is provided "AS IS",
+WITHOUT WARRANTY OF ANY KIND, as described in each license above. You are
+solely responsible for safe use and for complying with all laws and
+regulations that apply to fireworks where you use it. Third-party
+dependencies keep their own licenses.
