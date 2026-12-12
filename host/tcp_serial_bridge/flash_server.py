@@ -109,6 +109,7 @@ _DEVICES_UTILS = _resolve_devices_utils()
 if str(_DEVICES_UTILS) not in sys.path:
     sys.path.insert(0, str(_DEVICES_UTILS))
 
+from serial_monitor import SerialMonitorHub  # noqa: E402
 from dongle_flasher import (  # noqa: E402
     APP_ONLY_OFFSETS,
     FULL_FLASH_OFFSETS,
@@ -851,7 +852,30 @@ class _FlashHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
 
+    def _monitor(self) -> SerialMonitorHub:
+        return self.server.serial_monitor  # type: ignore[attr-defined]
+
     def do_GET(self) -> None:
+        from urllib.parse import urlsplit, parse_qs
+        parts = urlsplit(self.path)
+        if parts.path.rstrip("/") == "/serial_monitor/tail":
+            q = parse_qs(parts.query)
+            try:
+                since = int((q.get("since") or ["0"])[0])
+            except ValueError:
+                since = 0
+            self._respond(200, self._monitor().tail((q.get("port") or [""])[0], since))
+            return
+        if parts.path.rstrip("/") == "/serial_monitor/list":
+            self._respond(200, {"monitors": self._monitor().list()})
+            return
+        if parts.path.rstrip("/") == "/serial_monitor/ports":
+            try:
+                dongle = self._state().bridge_io.current_port() or ""
+            except Exception:
+                dongle = ""
+            self._respond(200, {"ports": list_dongle_ports(), "dongle_port": dongle})
+            return
         if self.path.rstrip("/") == "/flash_dongle/status":
             self._respond(200, self._state().status_snapshot())
             return
@@ -875,6 +899,8 @@ class _FlashHandler(BaseHTTPRequestHandler):
             self._handle_continue()
         elif path == "/flash_dongle/abort":
             self._handle_abort()
+        elif path.startswith("/serial_monitor/"):
+            self._handle_monitor(path)
         else:
             self._respond(404, {"error": "not found"})
 
@@ -885,6 +911,29 @@ class _FlashHandler(BaseHTTPRequestHandler):
             self._respond(404, {"error": "not found"})
 
     # ---- handlers --------------------------------------------------------
+    def _handle_monitor(self, path: str) -> None:
+        try:
+            body = self._read_body()
+        except ValueError as e:
+            self._respond(400, {"error": str(e)})
+            return
+        mon = self._monitor()
+        if path == "/serial_monitor/start":
+            try:
+                baud = int(body.get("baud") or 115200)
+            except (TypeError, ValueError):
+                baud = 0
+            ok, msg = mon.start(str(body.get("port") or ""), baud)
+        elif path == "/serial_monitor/send":
+            ok, msg = mon.send(str(body.get("port") or ""), str(body.get("line") or ""))
+        elif path == "/serial_monitor/stop":
+            mon.stop(str(body.get("port") or ""))
+            ok, msg = True, "ok"
+        else:
+            self._respond(404, {"error": "not found"})
+            return
+        self._respond(200 if ok else 400, {"ok": ok, "error": None if ok else msg})
+
     def _handle_start(self) -> None:
         try:
             body = self._read_body()
@@ -1067,6 +1116,7 @@ def start_flash_server(bridge_io: BridgeIO, *, port: int = FLASH_HTTP_PORT) -> t
     server = ThreadingHTTPServer((FLASH_HTTP_HOST, port), _FlashHandler)
     # Stash the state on the server so handlers can reach it.
     server.flash_state = state  # type: ignore[attr-defined]
+    server.serial_monitor = SerialMonitorHub(bridge_io.current_port)  # type: ignore[attr-defined]
 
     def _serve():
         sys.stderr.write(

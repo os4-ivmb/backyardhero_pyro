@@ -14,11 +14,11 @@ Two modes:
         boot_app0 + app, all in one esptool invocation. Use for a
         brand-new chip or if the partition table itself changed.
 
-The dongle keeps no flash-backed state of its own (no NVS / Preferences
-use, unlike the receiver) -- rfChannel / rfSystemId / debugMode are
-all RAM-only and re-pushed from the host on every reconnect. So
-neither mode has any "settings preserved" behavior to advertise: any
-flash mode is safe with respect to dongle-side state.
+Since FW v36 the dongle keeps one bit of flash-backed state: its own
+radio TX power / RX gain (NVS namespace "os4dongle"), set by the host's
+rf_pwr / rf_rxg keys. Neither flash mode touches the NVS partition, so
+both preserve it. rfChannel / rfSystemId / debugMode are still RAM-only
+and re-pushed from the host on every reconnect.
 
 Port selection priority (use --port to override):
     1. /dev/byh_dongle (set by the install_pi.sh udev rule)

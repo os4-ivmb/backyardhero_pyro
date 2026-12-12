@@ -21,11 +21,11 @@
 #                                     at 0xe000 on EVERY flash so the
 #                                     chip always boots app0.
 #
-# This is exactly the file set the Arduino IDE flashes. The dongle
-# (unlike the receiver) keeps no flash-backed state of its own --
-# rfChannel / rfSystemId / debugMode all live in RAM and the host
-# re-pushes them on every reconnect -- so there's no NVS-preservation
-# behavior to worry about. The four-region split exists purely so
+# This is exactly the file set the Arduino IDE flashes. Since FW v36
+# the dongle stores its own radio TX power / RX gain in NVS; none of
+# these regions overlaps the NVS partition, so every flash keeps it.
+# rfChannel / rfSystemId / debugMode still live in RAM and the host
+# re-pushes them on every reconnect. The four-region split exists purely so
 # routine app-only updates can skip the unchanging bootloader +
 # partition-table writes (saves ~2s per flash).
 #

@@ -20,6 +20,7 @@ import DebugModeToggle from "./DebugModeToggle";
 import GpioOverridePanel from "./GpioOverridePanel";
 import ProtocolConfig from "./ProtocolConfig";
 import RFScanPanel from "./RFScanPanel";
+import RfTracePanel from "./RfTracePanel";
 import OtaFlashPanel from "./OtaFlashPanel";
 import DongleFlashPanel from "./DongleFlashPanel";
 import ReceiverConfigSettings from "./ReceiverConfigSettings";
@@ -70,7 +71,7 @@ const SUBTITLES = {
   network: "WiFi access point + system update.",
   data: "Export or import your Backyard Hero database.",
   cloud: "Push inventory, receivers, and shows to your cloud editor.",
-  debug: "Spectrum diagnostics and daemon timing.",
+  debug: "Spectrum diagnostics, RF trace logs and daemon timing.",
   show: "Audio output for this device, and pre-fire safety checks.",
 };
 
@@ -278,6 +279,14 @@ function DebugTab() {
         eyebrow="Network heartbeat"
       >
         <DaemonSettings />
+      </SettingCard>
+
+      <SettingCard
+        title="RF trace"
+        eyebrow="Live link log"
+        className="lg:col-span-2"
+      >
+        <RfTracePanel />
       </SettingCard>
 
       <SettingCard

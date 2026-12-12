@@ -337,6 +337,9 @@ class BYHProtocolHandler:
         # any of status / rxupd / rxcfg. rxupd uses it to tell a fresh
         # status-bearing ACK (t moved) from a bare ACK (t unchanged).
         self._last_dongle_t = {}  # Key: receiver ident, Value: int
+        # Host RF trace (`TR h` lines): last online state logged per
+        # receiver, as (daemon view, UI view).
+        self._htrace_online = {}
 
         # OTA flash driver (firmware push from host -> dongle -> receiver).
         # Single in-flight job at a time; the driver thread enforces this
@@ -1052,6 +1055,10 @@ class BYHProtocolHandler:
         if self.load_waiting and self.show_id and not self.show_loaded:
             if not self.get_async_load_targets_not_with_status('loadComplete', True):
                 self._complete_load()
+        try:
+            self._htrace_online_edges()
+        except Exception as e:
+            print(f"WARN: host trace: {e}")
 
     def _complete_load(self):
         with self._load_lock:
@@ -1301,9 +1308,66 @@ class BYHProtocolHandler:
         for receiver in msg_obj.get('receivers', []):
             if self._merge_receiver(receiver, lmtoffset):
                 self._note_dongle_t(receiver)
+                if self._htrace_on():
+                    ident = receiver.get('i')
+                    self._htrace(f"tick {ident} t={receiver.get('t')} age={self._lmt_age_ms(ident)}")
             else:
                 print(f"Receiver {receiver.get('i')} is not known. Ignoring.")
         self.updateRelevantStates()
+
+    # ---- host RF trace ----------------------------------------------------
+    # `TR h` lines in the same log as the dongle's `TR` lines (rf_trace.log),
+    # written while the base trace or the host trace is on. They show what the
+    # host made of each report:
+    #   TR h up <ident> x=<0|1> t=<t> prev=<t> contact=<0|1> age=<ms>
+    #       a per-poll rxupd. contact=1 only when it carried `x` and the
+    #       dongle's `t` (time it last ingested a status) moved.
+    #   TR h tick <ident> t=<t> age=<ms>
+    #       the receiver's entry in the dongle's per-second status line,
+    #       which also refreshes lmt.
+    #   TR h online <ident> daemon=<0|1> ui=<0|1> age=<ms> ignored=<0|1>
+    #       whenever either view of "online" changes. daemon: lmt younger
+    #       than LATENCY_TO_CONSIDER_ONLINE_MS (gates loads and fires); ui:
+    #       younger than receiver_timeout_ms (what the Receivers page shows).
+    # age is host-now minus the receiver's lmt after the update, in ms.
+    def _htrace_on(self):
+        p = self.parent
+        return bool(getattr(p, 'host_trace_level', 0) or getattr(p, 'dongle_trace_level', 0))
+
+    def _htrace(self, text):
+        if self._htrace_on() and hasattr(self.parent, '_append_rf_trace'):
+            self.parent._append_rf_trace([f"TR h {text}"])
+
+    def _lmt_age_ms(self, ident):
+        status = (self.receivers.get(ident) or {}).get('status') or {}
+        lmt = status.get('lmt')
+        if not lmt:
+            return None
+        try:
+            return int(time.time() * 1000) - int(lmt)
+        except (TypeError, ValueError):
+            return None
+
+    def _ui_timeout_ms(self):
+        try:
+            return int(self.parent.led_handler.led_states.get("receiver_timeout_ms", 30000))
+        except Exception:
+            return 30000
+
+    def _htrace_online_edges(self):
+        if not self._htrace_on():
+            self._htrace_online.clear()
+            return
+        ui_tmo = self._ui_timeout_ms()
+        for ident in list(self.receivers.keys()):
+            age = self._lmt_age_ms(ident)
+            daemon_on = self.receiver_is_connected(ident)
+            ui_on = age is not None and age <= ui_tmo
+            now = (daemon_on, ui_on)
+            if self._htrace_online.get(ident) != now:
+                self._htrace_online[ident] = now
+                self._htrace(f"online {ident} daemon={int(daemon_on)} ui={int(ui_on)} "
+                             f"age={age} ignored={int(self.is_receiver_ignored(ident))}")
 
     def _note_dongle_t(self, msg_obj):
         """Record a message's raw dongle-clock `t`; return True if it moved.
@@ -1341,8 +1405,10 @@ class BYHProtocolHandler:
         # flapped online/offline every second. Require `t` to have moved
         # since the last value we saw from the dongle.
         msg_obj = dict(msg_obj)
+        prev_t = self._last_dongle_t.get(msg_obj.get('i'))
         t_moved = self._note_dongle_t(msg_obj)
         had_radio_contact = ('x' in msg_obj) and t_moved
+        raw_t = msg_obj.get('t')
         if had_radio_contact:
             # USB-CDC delivery is sub-ms after the radio ACK, so host wall
             # clock at arrival is a more accurate "last seen" than the
@@ -1358,7 +1424,12 @@ class BYHProtocolHandler:
         if not self._merge_receiver(msg_obj, lmtoffset=0):
             # Don't spam if the ident is still being learned -- the
             # per-second `status` tick will register it shortly.
+            self._htrace(f"up {msg_obj.get('i')} unknown-ident")
             return
+        if self._htrace_on():
+            ident = msg_obj.get('i')
+            self._htrace(f"up {ident} x={int('x' in msg_obj)} t={raw_t} prev={prev_t} "
+                         f"contact={int(had_radio_contact)} age={self._lmt_age_ms(ident)}")
         self.updateRelevantStates()
 
     # Field set written into Receivers.config_data by process_rxcfg_msg.
@@ -1912,7 +1983,10 @@ class BYHProtocolHandler:
                                       ('xmx', 'dongle_exch_max_us'),
                                       ('lgx', 'dongle_loop_gap_max_us'),
                                       # SX1280 link profile in force (T13).
-                                      ('sxp', 'dongle_sx_profile')):
+                                      ('sxp', 'dongle_sx_profile'),
+                                      # RF trace level (os4_dongle v37 /
+                                      # byh_omni v47, `trace <n>`).
+                                      ('trc', 'dongle_trace_level')):
                         try:
                             setattr(self.parent, attr,
                                     int(msg_obj[key]) if key in msg_obj else None)

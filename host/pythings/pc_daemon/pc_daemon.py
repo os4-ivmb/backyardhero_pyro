@@ -110,6 +110,13 @@ LAST_SCAN_FILE_PATH = os.path.join(_DATA_DIR, "last_scan.json")
 # load_system_config(), which overlays systemcfg.user.json on top of this.
 CONFIG_PATH = os.path.join(_CONFIG_DIR, "systemcfg.json")
 ERR_LOG_PATH = os.path.join(_DATA_DIR, "log", "daemon.err")
+# RF trace lines from the dongle (`TR ...`, os4_dongle v37 / byh_omni v47)
+# and the host (`TR h`), each prefixed with the host's epoch ms so the UI can
+# merge them with receiver serial logs (also stamped in epoch ms) whatever
+# timezone the daemon's container runs in. The UI tails this file through
+# /api/system/rf_trace. Rotated to .1 at RF_TRACE_MAX_BYTES.
+RF_TRACE_PATH = os.path.join(_DATA_DIR, "log", "rf_trace.log")
+RF_TRACE_MAX_BYTES = 8 * 1024 * 1024
 LED_DATA_PATH = os.path.join(_DATA_DIR, "leddata")  # Path for persisting LED states
 SWITCH_GPIO_PIN = 20  # GPIO pin for the start/stop switch
 ARMING_GPIO_PIN = 21  # GPIO pin for the arming switch
@@ -536,6 +543,11 @@ class FireworkDaemon:
         self.dongle_tx_power_dbm = None
         self.dongle_tx_power_cap_dbm = None
         self.dongle_rx_gain = None
+        self.dongle_trace_level = None
+        # Host-side contact trace (`TR h` lines, BYHProtocolHandler), set
+        # with the base trace level by `set_rf_trace`.
+        self.host_trace_level = 0
+        self._rf_trace_lock = threading.Lock()
         # byh_omni v45 (T8) link timing from the status tick, us (None on
         # older firmware): see BYHProtocolHandler's status handling.
         self.dongle_exch_us = None
@@ -1072,7 +1084,16 @@ class FireworkDaemon:
 
                         # splitlines() now sees only complete lines.
                         lines = complete.decode("utf-8", errors="replace").splitlines()
+                        # RF trace lines go to their own log, not the
+                        # protocol parser. The dongle's acks for `trace`
+                        # are copied there too so the log shows level changes.
+                        trace_batch = [l for l in lines if l.startswith('TR ')
+                                       or l.startswith('C+ trace') or l.startswith('CV trace')]
+                        if trace_batch:
+                            self._append_rf_trace(trace_batch)
                         for line in lines:
+                            if line.startswith('TR '):
+                                continue
                             if line:
                                 if self.debug_enabled():
                                     print(line)
@@ -1615,6 +1636,22 @@ class FireworkDaemon:
                 t.daemon = True
                 t.start()
 
+    def _append_rf_trace(self, lines):
+        """Append RF trace lines, each stamped with epoch ms."""
+        try:
+            stamp = int(time.time() * 1000)
+            with self._rf_trace_lock:
+                os.makedirs(os.path.dirname(RF_TRACE_PATH), exist_ok=True)
+                if os.path.exists(RF_TRACE_PATH) and os.path.getsize(RF_TRACE_PATH) >= RF_TRACE_MAX_BYTES:
+                    try:
+                        replace_with_retry(RF_TRACE_PATH, RF_TRACE_PATH + ".1")
+                    except OSError:
+                        pass
+                with open(RF_TRACE_PATH, "a", encoding="utf-8") as stream:
+                    stream.write("".join(f"{stamp} {l}\n" for l in lines))
+        except Exception as e:
+            print(f"WARN: rf trace write failed: {e}")
+
     def write_error(self, err_msg):
         """Append an operator error, keeping at most two 1 MB log files."""
         try:
@@ -1890,6 +1927,21 @@ class FireworkDaemon:
                         self.write_error(
                             f"fetch_receiver_config failed: {e}"
                         )
+            elif command['type'] == 'set_rf_trace':
+                # os4_dongle v37 / byh_omni v47: RF trace level on the dongle
+                # (0 off, 1 per-receiver summary a second, 2 every exchange).
+                # Lines land in RF_TRACE_PATH; older firmware answers C?UK.
+                try:
+                    level = int(command.get('level'))
+                except (TypeError, ValueError):
+                    level = None
+                if level not in (0, 1, 2):
+                    self.write_error("set_rf_trace refused: level must be 0, 1 or 2.")
+                else:
+                    self._append_rf_trace([f"# host: trace {level} requested"])
+                    self.host_trace_level = level
+                    self.send_serial_command(f"trace {level}")
+                    print(f"set_rf_trace: {level}")
             elif command['type'] == 'set_dongle_radio_power':
                 # byh_omni v44: the base's own TX power (dBm at the chip) and
                 # RX gain byte via the dongle's JSON keys rf_pwr / rf_rxg.
@@ -2659,6 +2711,9 @@ class FireworkDaemon:
                     "tx_power_dbm": self.dongle_tx_power_dbm,
                     "tx_power_cap_dbm": self.dongle_tx_power_cap_dbm,
                     "rx_gain": self.dongle_rx_gain,
+                    # RF trace level the dongle reports (None: firmware
+                    # without `trace`, or no status yet).
+                    "trace_level": self.dongle_trace_level,
                     "exch_us": self.dongle_exch_us,
                     "exch_max_us": self.dongle_exch_max_us,
                     "loop_gap_max_us": self.dongle_loop_gap_max_us,

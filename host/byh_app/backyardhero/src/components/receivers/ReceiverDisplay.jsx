@@ -62,7 +62,10 @@ import { formatTxPower, formatLinkQuality, linkRssiColor, linkWorstRssi, sxProfi
 //   every send path); un-ignoring re-registers it. Locked while a show is
 //   staged or loaded. Ignored receivers drop out of the freshness strip,
 //   the offline count and the status-bar receiver totals.
-const FW_VERSION = "1.8.0";
+// v1.8.1: "Hide Ignored" header checkbox moves ignored receivers into a
+//   collapsed "Ignored Receivers" section (locked page only; a staged show's
+//   own receivers stay in its grid).
+const FW_VERSION = "1.8.1";
 
 // Selectable values for the "Force zones" override on non-Bilusocn
 // receivers. 0 means "no override" -- read the receiver's NUM_BOARDS
@@ -1082,6 +1085,20 @@ export default function ReceiverDisplay({ setCurrentTab }) {
       catch { /* localStorage unavailable -- ignore */ }
     }, [debugDisplay]);
 
+    // "Hide Ignored" toggle, persisted like Debug Display. When on, ignored
+    // receivers move out of the live grid into a collapsed section below.
+    const [hideIgnored, setHideIgnored] = useState(() => {
+      if (typeof window === 'undefined') return false;
+      try { return window.localStorage.getItem('byh.receivers.hideIgnored') === '1'; }
+      catch { return false; }
+    });
+    useEffect(() => {
+      if (typeof window === 'undefined') return;
+      try { window.localStorage.setItem('byh.receivers.hideIgnored', hideIgnored ? '1' : '0'); }
+      catch { /* localStorage unavailable -- ignore */ }
+    }, [hideIgnored]);
+    const [showIgnoredReceivers, setShowIgnoredReceivers] = useState(false);
+
     // Show-level verification. When a show is staged this drives the
     // top-level error grid (one tile per receiver entry, colour-coded by
     // status) plus the menu-bar X badge in the parent shell.
@@ -1634,9 +1651,19 @@ export default function ReceiverDisplay({ setCurrentTab }) {
     // dongle, so it just clutters the live status grid. In edit mode every
     // receiver is rendered inline so the user can re-enable them.
     const isReceiverDisabled = (rcv) => rcv?.enabled === false;
-    const visibleReceiverKeys = unlocked
+    const enabledReceiverKeys = unlocked
       ? Object.keys(receivers)
       : Object.keys(receivers).filter((k) => !isReceiverDisabled(receivers[k]));
+    // With "Hide Ignored" on (and the page locked), ignored receivers go to
+    // their own collapsed section. A staged show's own receivers stay in its
+    // grid even when ignored, so the operator sees what the show is missing.
+    const showReferencedIds = new Set(
+      verification.hasStagedShow ? verification.results.map((r) => r.entry.id) : []
+    );
+    const ignoredReceiverKeys = hideIgnored && !unlocked
+      ? enabledReceiverKeys.filter((k) => ignoredSet.has(k) && !showReferencedIds.has(k))
+      : [];
+    const visibleReceiverKeys = enabledReceiverKeys.filter((k) => !ignoredReceiverKeys.includes(k));
     const disabledReceiverKeys = unlocked
       ? []
       : Object.keys(receivers).filter((k) => isReceiverDisabled(receivers[k]));
@@ -1838,6 +1865,18 @@ export default function ReceiverDisplay({ setCurrentTab }) {
                         className="h-3.5 w-3.5 accent-amber-500"
                       />
                       Debug Display
+                    </label>
+                    <label
+                      className="flex items-center gap-1.5 text-xs text-gray-400 cursor-pointer select-none hover:text-gray-200"
+                      title="Move ignored receivers into a collapsed section at the bottom"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={hideIgnored}
+                        onChange={(e) => setHideIgnored(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-amber-500"
+                      />
+                      Hide Ignored
                     </label>
                     {stagedShow && (
                         <button
@@ -2204,6 +2243,49 @@ export default function ReceiverDisplay({ setCurrentTab }) {
                           ignoreLockedReason={ignoreLockedReason}
                         />
                     ))}
+                </div>
+            )}
+
+            {/* Ignored Receivers - Collapsed by default; only when "Hide
+                Ignored" is on and the page is locked. */}
+            {ignoredReceiverKeys.length > 0 && (
+                <div className="border-t border-gray-700">
+                    <button
+                        onClick={() => setShowIgnoredReceivers(!showIgnoredReceivers)}
+                        className="w-full px-4 py-2 text-left text-sm text-slate-400 hover:text-slate-300 hover:bg-slate-800 transition-colors flex items-center justify-between"
+                    >
+                        <span>Ignored Receivers ({ignoredReceiverKeys.length})</span>
+                        <span className="text-xs">{showIgnoredReceivers ? '▼' : '▶'}</span>
+                    </button>
+                    {showIgnoredReceivers && (
+                        <div className="flex flex-wrap gap-5 p-4 justify-center">
+                            {ignoredReceiverKeys.map((rcv_key) => (
+                                <SingleReceiver
+                                  key={rcv_key}
+                                  rcv_name={rcv_key}
+                                  receiver={receivers[rcv_key]}
+                                  showMapping={targetRcvMap[rcv_key]}
+                                  showId={stagedShow?.id}
+                                  receiverLabel={receiverLabels[rcv_key]}
+                                  editMode={unlocked}
+                                  pendingEdit={pendingEdits[rcv_key]}
+                                  onPendingEditChange={handlePendingEditChange}
+                                  onRetry={handleRetry}
+                                  retryBusy={!!retryBusy[rcv_key]}
+                                  onFetchConfig={handleFetchConfig}
+                                  fetchConfigBusy={!!fetchConfigBusy[rcv_key]}
+                                  onDelete={handleDelete}
+                                  deleteBusy={!!deleteBusy[rcv_key]}
+                                  debugDisplay={debugDisplay}
+                                  latestFirmware={latestFirmware}
+                                  ignored
+                                  onToggleIgnore={handleToggleIgnore}
+                                  ignoreBusy={rcv_key in ignoreBusy}
+                                  ignoreLockedReason={ignoreLockedReason}
+                                />
+                            ))}
+                        </div>
+                    )}
                 </div>
             )}
 

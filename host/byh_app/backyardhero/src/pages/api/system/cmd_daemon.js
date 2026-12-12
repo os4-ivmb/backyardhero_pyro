@@ -131,6 +131,12 @@ const VALIDATORS = {
   },
 
   // byh_omni v44: the base's own radio power.
+  // os4_dongle v37 / byh_omni v47: RF trace level on the dongle.
+  set_rf_trace: (b) => {
+    const v = Number(b.level);
+    return isInt(v) && v >= 0 && v <= 2 ? null : 'set_rf_trace "level" must be 0, 1 or 2';
+  },
+
   set_dongle_radio_power: (b) => {
     const hasTx = b.tx_power_dbm != null;
     const hasRx = b.rx_gain != null;

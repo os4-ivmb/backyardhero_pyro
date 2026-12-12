@@ -66,6 +66,11 @@ mac:
   # under the hardened runtime via the entitlements rather than failing.
   extendInfo:
     NSSupportsAutomaticGraphicsSwitching: true
+    # No App Nap: it delays timers and I/O for the whole app, including the
+    # bridge reading the dongle and the daemon's receiver timeouts, whenever
+    # the window is hidden. power.js also holds a power assertion while a
+    # dongle is connected.
+    NSAppSleepDisabled: true
 
 dmg:
   title: Backyard Hero

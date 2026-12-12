@@ -553,6 +553,10 @@ struct ReceiverInfo {
   // shift register, newest in bit 0 (1 = success).
   uint64_t successBits;
   uint8_t successCount;
+  // v47: RF trace counters (`trace` >= 1), reset after each summary line.
+  uint16_t trTx, trOk, trFail, trEmpty, trSt, trCfg;
+  uint8_t  trArcMax;
+  uint16_t trUsMax;
 
   // T12: STATE_FLAG_* from the latest status frame, and the receiver's
   // capability bits from its config response (RX_CAP_*).
@@ -643,6 +647,7 @@ struct ReceiverInfo {
 #define MAX_RECEIVERS 64
 ReceiverInfo receivers[MAX_RECEIVERS];
 uint8_t numReceivers = 0;
+void traceResetCounters(ReceiverInfo* r);
 
 // Effectively disables proactive pruning: with the ACK-payload protocol
 // receivers no longer self-announce, so once we know about a receiver we
@@ -1539,6 +1544,7 @@ ReceiverInfo* getReceiverByIdent(const String &ident, bool createIfNotExist) {
     r.successCount = 0;
     r.stateFlags = 0;
     r.caps = 0;
+    traceResetCounters(&r);
     r.consecutiveFailures = 0;
     r.pollMisses = 0;
     r.skipRounds = 0;
@@ -1948,12 +1954,76 @@ ReceiverInfo* ingestConfigResponse(const uint8_t* buf, uint8_t len, uint64_t now
   return r;
 }
 
+// v47: RF trace, set by the host with `trace <0|1|2>` (RAM only; a reboot
+// turns it off). Every line starts with "TR " so the host can route them to
+// its trace log instead of the JSON parser.
+//   1: `TR s` one summary line a second per receiver that was sent anything,
+//      plus `TR e` events (poll backoff, soft radio recovery).
+//   2: also `TR x` for every radio exchange.
+// Exchange fields: t type, l length, ok delivered, arc auto-retries, us radio
+// time, ack = ACK payloads read (count/type/length of the last). ok=1 with
+// ack=0 is an empty ACK: the receiver heard the frame but had no status
+// loaded, so the host gets no fresh contact from it.
+// Summary fields (last second): tx frames, ok / fail, empty = ok with no ACK
+// payload, st / cfg = status / config replies, arc / us = worst exchange,
+// lst = ms since the last status reply (the host's contact clock), miss /
+// skip = poll backoff state.
+uint8_t traceLevelG = 0;
+static uint8_t trAckN = 0, trAckType = 0, trAckLen = 0;
+
+void traceResetCounters(ReceiverInfo* r) {
+  r->trTx = r->trOk = r->trFail = r->trEmpty = r->trSt = r->trCfg = 0;
+  r->trArcMax = 0;
+  r->trUsMax = 0;
+}
+
+void setTraceLevel(uint8_t lv) {
+  traceLevelG = lv > 2 ? 2 : lv;
+  for (uint8_t i = 0; i < numReceivers; i++) traceResetCounters(&receivers[i]);
+}
+
+void traceExchange(uint16_t nodeID, uint8_t msgType, uint8_t msgLen, bool ok,
+                   uint8_t arc, uint32_t us) {
+  ReceiverInfo* r = getReceiverByNodeID(nodeID);
+  if (r) {
+    r->trTx++;
+    if (ok) r->trOk++; else r->trFail++;
+    if (ok && trAckN == 0) r->trEmpty++;
+    if (trAckN && trAckType == RECEIVER_STATUS) r->trSt++;
+    if (trAckN && trAckType == RECEIVER_CONFIG_RESPONSE) r->trCfg++;
+    if (arc > r->trArcMax) r->trArcMax = arc;
+    if (us > r->trUsMax) r->trUsMax = us > 0xFFFF ? 0xFFFF : (uint16_t)us;
+  }
+  if (traceLevelG < 2) return;
+  Host.printf("TR x %lu N%u %s t=%u l=%u ok=%u arc=%u us=%lu ack=%u/%u/%u q=%u\n",
+               (unsigned long)millis(), nodeID, r ? r->ident : "?", msgType, msgLen,
+               ok ? 1 : 0, arc, (unsigned long)us, trAckN, trAckType, trAckLen,
+               (unsigned)cmdQueueCount);
+}
+
+void traceSummary(uint64_t now) {
+  if (traceLevelG == 0) return;
+  for (uint8_t i = 0; i < numReceivers; i++) {
+    ReceiverInfo* r = &receivers[i];
+    if (r->trTx == 0) continue;
+    Host.printf("TR s %lu N%u %s tx=%u ok=%u fail=%u empty=%u st=%u cfg=%u arc=%u us=%u lst=%lu miss=%u skip=%u\n",
+                 (unsigned long)millis(), r->nodeID, r->ident, r->trTx, r->trOk, r->trFail,
+                 r->trEmpty, r->trSt, r->trCfg, r->trArcMax, r->trUsMax,
+                 (unsigned long)(r->lastMessageTime && now >= r->lastMessageTime ? now - r->lastMessageTime : 0),
+                 r->pollMisses, r->skipRounds);
+    traceResetCounters(r);
+  }
+}
+
 // FW v16: dispatch an ACK-payload frame by leading type byte. Lets the
 // receiver multiplex RECEIVER_STATUS and RECEIVER_CONFIG_RESPONSE
 // across the same single ACK FIFO without a separate transport. New
 // ACK payload types add new cases here.
 ReceiverInfo* ingestAckPayload(const uint8_t* buf, uint8_t len, uint64_t now) {
   if (len == 0) return NULL;
+  trAckN++;
+  trAckType = buf[0];
+  trAckLen = len;
   switch (buf[0]) {
     case RECEIVER_STATUS:
       return ingestStatusFrame(buf, len, now);
@@ -1981,6 +2051,7 @@ static omni_sx::Config sxConfigNow() {
 }
 
 void softRadioRecovery() {
+  if (traceLevelG) Host.printf("TR e %lu recovery fail_streak\n", (unsigned long)millis());
   if (debugMode > 0) Host.println(F("INFO: soft radio recovery"));
   if (isSx()) { omni_sx::reconfigure(sxConfigNow()); return; }
   radio.flush_tx();
@@ -2251,8 +2322,10 @@ bool sendCommandFrame(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t
   uint8_t arc = 0;
   int64_t txStartUs = 0, txEndUs = 0;
   ReceiverInfo* updatedR = NULL;
+  trAckN = trAckType = trAckLen = 0;
   bool ok = radioExchange(nodeID, msg, msgLen, now, msgType, &arc,
                           &txStartUs, &txEndUs, &updatedR);
+  traceExchange(nodeID, msgType, msgLen, ok, arc, (uint32_t)(txEndUs - txStartUs));
 
   if (ok) {
     globalFailStreak = 0;
@@ -4056,6 +4129,18 @@ void processSerialCommandBody(String inStr) {
     return;
   }
 
+  // v47: RF trace level (see traceExchange).
+  if (cmdStr == "trace") {
+    long lv = args.toInt();
+    if (lv < 0 || lv > 2 || (lv == 0 && args != "0")) {
+      cmdResult = CMD_REJECTED; Host.println(F("CV trace"));
+      return;
+    }
+    setTraceLevel((uint8_t)lv);
+    Host.print(F("C+ trace ")); Host.println(traceLevelG);
+    return;
+  }
+
   int secondSpace = args.indexOf(' ');
   // `msync` and `forget` are single-arg commands; `rxcfg` is single-arg
   // when invoked as a pure fetch (no key/value tail). Everything else
@@ -4545,6 +4630,10 @@ void dispatchOneCommand(uint64_t now) {
       if (ri->pollMisses >= POLL_BACKOFF_AFTER_MISSES) {
         uint8_t e = ri->pollMisses - POLL_BACKOFF_AFTER_MISSES;
         ri->skipRounds = (e >= 2) ? POLL_BACKOFF_MAX_ROUNDS : (uint8_t)(1 << e);
+        if (traceLevelG) {
+          Host.printf("TR e %lu backoff N%u %s miss=%u skip=%u\n", (unsigned long)millis(),
+                       ri->nodeID, ri->ident, ri->pollMisses, ri->skipRounds);
+        }
       }
     }
   }
@@ -4873,6 +4962,7 @@ void emitStatusTick(uint64_t now) {
   doc["pwr"]  = isSx() ? omni_sx::appliedPowerDbm() : nrfPowerAppliedDbm();
   doc["pcap"] = isSx() ? sxPowerCapNow : omniNrfMaxDbm(dcfg.boardVersion);
   doc["rxg"]  = rxGainNow();
+  doc["trc"]  = traceLevelG;   // v47: RF trace level
   // v37: radio (0 nRF24, 1 SX1280). The host must only pair receivers of
   // the same radio, and picks the OTA chunk size from `otamax`.
   doc["rd"] = (uint8_t)dcfg.radio;
@@ -4933,6 +5023,7 @@ void emitStatusTick(uint64_t now) {
   }
   serializeJson(doc, Host);
   Host.write('\n');
+  traceSummary(now);
 }
 
 void loop() {
@@ -5024,5 +5115,9 @@ void loop() {
   // Service any bytes that arrived while we were doing RF/status work.
   serviceHostInput();
 }
+
+// v47: RF trace level, for the USB `TRACE` provisioning command
+// (setTraceLevel is defined with the trace code above).
+uint8_t traceLevel() { return traceLevelG; }
 
 }  // namespace omni_dongle

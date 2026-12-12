@@ -28,6 +28,19 @@
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
 //
+// v47: 2026-12-11 - RF trace for diagnosing receivers the dongle hears
+//   badly (e.g. message LED flashing but the host never sees contact).
+//   * Receiver: `TRACE <0|1|2>` on USB serial. 1 = a `TR S` line a second
+//     (frames received, what each ACK carried: sent / empty / stuck, reply
+//     loads, longest loop gap / buildStatus / frame processing, poll-gap
+//     estimate, disconnect threshold, board count) and `TR D` on a
+//     disconnect; 2 = also `TR r` per addressed frame, `TR b` per broadcast.
+//   * Dongle roles: host line `trace <0|1|2>` (or USB `TRACE`): `TR x` per
+//     radio exchange (ok, retries, time, ACK payload count / type / length),
+//     `TR s` per-receiver summary a second (empty ACKs, status replies, ms
+//     since the last status), `TR e` on poll backoff / soft recovery. Status
+//     tick carries `trc`. Same as os4_dongle v37.
+//   RAM only: a reboot turns tracing off. No wire change.
 // v46: 2026-12-08 - Receiver: cue outputs are enabled only while a cue is
 //   energised (OE off at idle, set after each latch), so a cue board
 //   hot-plugged into a running receiver no longer fires its random 595
@@ -719,6 +732,28 @@ uint64_t otaLastActivityMs = 0;
 // non-config inbound command -- whatever ACK that command rode away
 // with was the response, and we should resume normal status piggyback.
 bool configResponsePending = false;
+// v47: RF trace, set with `TRACE <0|1|2>` on USB serial (RAM only; a
+// reboot turns it off). Lines start with "TR " so a log viewer can pick
+// them out of the rest of the serial output.
+//   1: one `TR S` summary line a second, plus `TR D` on a disconnect.
+//   2: also one `TR r` line per addressed frame and `TR b` per broadcast.
+// Each addressed frame is classified by what its auto-ACK carried:
+//   sent  - a reply was loaded and this frame's ACK took it (fifo now empty)
+//   empty - nothing was loaded since the previous frame took the last one,
+//           so the ACK went out with no payload (the dongle sees TX OK but no
+//           status, and the host never sees the receiver's clock advance)
+//   stuck - a reply is still sitting in the TX FIFO after the frame arrived
+// The SX1280 reply buffer is persistent, so there it is always "sent".
+uint8_t rfTraceLevel = 0;
+struct RfTraceCounters {
+  uint16_t rx, bcast, ackSent, ackEmpty, ackStuck, ackCfg;
+  uint16_t loads, loadsSame, cfgHold, disconnects;
+  uint32_t loopMaxUs, buildMaxUs, procMaxUs;
+};
+static RfTraceCounters rft;
+static bool rftReplyArmed = false;    // a reply was loaded and no frame has taken it yet
+static uint8_t rftReplyType = 0;      // message type of the loaded reply
+static uint32_t rftLastFrameMs = 0;
 // Last RECEIVER_STATUS written to the ACK FIFO (refreshAckPayloadIfChanged).
 ReceiverStatusMessage lastAckPayload;
 bool lastAckPayloadValid = false;
@@ -1361,6 +1396,9 @@ void serviceOtaLoopIteration();
 // Load the payload the next request is answered with (the nRF24 ACK
 // payload; the SX1280 software reply).
 void radioLoadReply(const void* buf, uint8_t len) {
+  rft.loads++;
+  rftReplyArmed = true;
+  rftReplyType = len ? ((const uint8_t*)buf)[0] : 0;
   if (isSx()) { omni_sx::setReply(buf, len); return; }
   radio.flush_tx();
   radio.writeAckPayload(0, buf, len);
@@ -1901,6 +1939,7 @@ uint8_t currentStateFlags() {
 }
 
 void buildStatus(ReceiverStatusMessage* msg) {
+  uint32_t buildStartUs = micros();
   uint8_t bval = calculateBatteryLevel();
   msg->type = RECEIVER_STATUS;
   msg->nodeID = (uint8_t)(NODE_ID & 0xFF);
@@ -1926,6 +1965,8 @@ void buildStatus(ReceiverStatusMessage* msg) {
     if (boardIdx < NUM_BOARDS) msg->cont64_1 |= ((uint64_t)shiftInput[boardIdx]) << (i * 8);
   }
   msg->nodeIDHigh = (uint8_t)(NODE_ID >> 8);
+  uint32_t buildUs = micros() - buildStartUs;
+  if (buildUs > rft.buildMaxUs) rft.buildMaxUs = buildUs;
 }
 
 // Refresh the ACK-payload FIFO so the next incoming command's auto-ACK carries
@@ -1947,7 +1988,7 @@ void refreshAckPayload() {
   // The flag clears on the first non-config inbound command (see the
   // dispatch loop), at which point the next refresh restores normal
   // status piggybacking.
-  if (configResponsePending) return;
+  if (configResponsePending) { rft.cfgHold++; return; }
 
   ReceiverStatusMessage msg;
   buildStatus(&msg);
@@ -1966,6 +2007,7 @@ void refreshAckPayloadIfChanged() {
   ReceiverStatusMessage msg;
   buildStatus(&msg);
   if (lastAckPayloadValid && memcmp(&msg, &lastAckPayload, sizeof(msg)) == 0) {
+    rft.loadsSame++;
     lastAckPayloadRefresh = millis();
     return;
   }
@@ -2473,7 +2515,63 @@ bool readSerialLine(char* out, size_t outCap) {
 // provisioning command (whether or not it succeeded). Dongle mode routes
 // USB serial lines through here first so the same commissioning commands
 // work regardless of role.
+// v47: once-a-second RF trace summary (TRACE 1 or 2). Counters reset after
+// each line, so every field is "in the last second" unless noted:
+//   rx / bc     addressed / broadcast frames received
+//   sent / empty / stuck / cfg   what the addressed frames' ACKs carried
+//   loads       replies written to the radio; same = periodic refreshes
+//               skipped because the status hadn't changed; hold = refreshes
+//               skipped because a config response was waiting to go out
+//   loop / build / proc   longest loop gap, buildStatus() and frame
+//               processing time, in microseconds
+//   since       ms since the last addressed frame (not reset)
+//   gapest / disc   poll-gap estimate and disconnect threshold, ms
+void serviceRfTraceSummary() {
+  static uint32_t lastMs = 0;
+  if (rfTraceLevel == 0) return;
+  uint32_t nowMs = millis();
+  if (nowMs - lastMs < 1000) return;
+  lastMs = nowMs;
+  Serial.printf("TR S %lu id=%u rx=%u bc=%u sent=%u empty=%u stuck=%u cfg=%u "
+                "loads=%u same=%u hold=%u loop=%lu build=%lu proc=%lu "
+                "since=%lu gapest=%lu disc=%lu conn=%u nb=%d nbd=%u play=%u ch=%u",
+                (unsigned long)nowMs, (unsigned)NODE_ID, rft.rx, rft.bcast, rft.ackSent,
+                rft.ackEmpty, rft.ackStuck, rft.ackCfg, rft.loads, rft.loadsSame, rft.cfgHold,
+                (unsigned long)rft.loopMaxUs, (unsigned long)rft.buildMaxUs,
+                (unsigned long)rft.procMaxUs,
+                (unsigned long)(rftLastFrameMs ? nowMs - rftLastFrameMs : 0),
+                (unsigned long)pollGapEstimateMs(), (unsigned long)adaptiveDisconnectMs(),
+                gotCommand ? 1 : 0, NUM_BOARDS, noBoardsDetected ? 1 : 0,
+                isPlaying ? 1 : 0, rfChannel);
+  if (isSx() && omni_sx::lastRxRssi() != SX_LQ_NONE) Serial.printf(" rssi=%d", omni_sx::lastRxRssi());
+  if (rft.disconnects) Serial.printf(" disconnects=%u", rft.disconnects);
+  Serial.println();
+  memset(&rft, 0, sizeof(rft));
+}
+
 bool handleProvisioningLine(const char* line) {
+  // v47: RF trace. `TRACE` alone reports the level. In a dongle role the
+  // same command sets the dongle's trace, whose lines go to the host link.
+  if (strncmp(line, "TRACE", 5) == 0 && (line[5] == '\0' || line[5] == ' ')) {
+    const char* arg = line + 5;
+    while (*arg == ' ') arg++;
+    if (*arg) {
+      int lv = atoi(arg);
+      if (lv < 0 || lv > 2 || (lv == 0 && *arg != '0')) {
+        Serial.println(F("ERR TRACE -- usage: TRACE <0|1|2>"));
+        return true;
+      }
+      if (omniRole == OMNI_ROLE_RECEIVER) {
+        rfTraceLevel = (uint8_t)lv;
+        memset(&rft, 0, sizeof(rft));
+      } else {
+        omni_dongle::setTraceLevel((uint8_t)lv);
+      }
+    }
+    Serial.print(F("OK TRACE "));
+    Serial.println(omniRole == OMNI_ROLE_RECEIVER ? rfTraceLevel : omni_dongle::traceLevel());
+    return true;
+  }
   if (strncmp(line, "GETID", 5) == 0) {
     Serial.print(F("NODE_ID="));
     Serial.print(NODE_ID);
@@ -3505,6 +3603,14 @@ void loop() {
     return;
   }
 
+  // v47 trace: longest gap between receiver loop passes.
+  {
+    static uint32_t rftLoopUs = 0;
+    uint32_t nowUs = micros();
+    if (rftLoopUs != 0 && nowUs - rftLoopUs > rft.loopMaxUs) rft.loopMaxUs = nowUs - rftLoopUs;
+    rftLoopUs = nowUs;
+  }
+
 #if LOOP_TIMING_PRINT
   // Debug: longest gap between loop passes, printed once a second (T24).
   {
@@ -3541,7 +3647,12 @@ void loop() {
   uint32_t rxMs = 0;
   while (radioNextFrame(buf, sizeof(buf), &msgSize, &isBcast, &rxMs)) {
     uint8_t mType = buf[0];
+    uint32_t procStartUs = micros();
     if (isBcast) {
+      rft.bcast++;
+      if (rfTraceLevel >= 2) {
+        Serial.printf("TR b %lu t=%u l=%u\n", (unsigned long)rxMs, mType, msgSize);
+      }
       // Broadcast control (T27): no ACK went out, so the ACK payload and
       // the poll-contact bookkeeping are left alone.
       if (mType == BCAST_CONTROL) handleBroadcast(buf, msgSize);
@@ -3554,6 +3665,33 @@ void loop() {
     // Feed the adaptive-cadence estimator so the disconnect threshold
     // tracks whatever clockSyncIntervalMs the dongle is running on.
     notePollContact((uint64_t)millis());
+
+    // v47 trace: what did this frame's auto-ACK carry?
+    {
+      rft.rx++;
+      char fifo = '-';
+      const char* ack;
+      if (isSx()) {
+        ack = "sent";
+        rft.ackSent++;
+      } else {
+        rf24_fifo_state_e fs = radio.isFifo(true);
+        fifo = fs == RF24_FIFO_EMPTY ? 'E' : fs == RF24_FIFO_FULL ? 'F'
+             : fs == RF24_FIFO_OCCUPIED ? 'O' : '?';
+        if (fs != RF24_FIFO_EMPTY)  { ack = "stuck"; rft.ackStuck++; }
+        else if (rftReplyArmed)     { ack = "sent";  rft.ackSent++; }
+        else                        { ack = "empty"; rft.ackEmpty++; }
+      }
+      if (rftReplyArmed && rftReplyType == RECEIVER_CONFIG_RESPONSE) rft.ackCfg++;
+      if (rfTraceLevel >= 2) {
+        Serial.printf("TR r %lu t=%u l=%u gap=%lu ack=%s rt=%u fifo=%c\n",
+                      (unsigned long)rxMs, mType, msgSize,
+                      (unsigned long)(rftLastFrameMs ? rxMs - rftLastFrameMs : 0),
+                      ack, rftReplyArmed ? rftReplyType : 0, fifo);
+      }
+      if (isSx() || radio.isFifo(true) == RF24_FIFO_EMPTY) rftReplyArmed = false;
+      rftLastFrameMs = rxMs;
+    }
 
     // Bounds-check each message struct against the wire size before casting.
     switch (mType) {
@@ -3644,6 +3782,8 @@ void loop() {
     // Stamp in raw millis (monotonic) so the disconnect math is
     // unaffected by handleClockSync mutating clock_offset above.
     lastCmdReceivedMs = (uint64_t)millis();
+    uint32_t procUs = micros() - procStartUs;
+    if (procUs > rft.procMaxUs) rft.procMaxUs = procUs;
   }
 
   // Periodic ACK payload refresh so battery/continuity stays current even
@@ -3655,6 +3795,7 @@ void loop() {
   updateNonBlockingAnim();
   serviceBeatFlash();
   updateStatusLEDs();
+  serviceRfTraceSummary();
 
   // Disconnect detection. Threshold scales with the observed inter-poll
   // gap so the dongle's clockSyncIntervalMs can be retuned at runtime
@@ -3678,6 +3819,12 @@ void loop() {
   uint64_t nowMs = (uint64_t)millis();
   uint32_t discMs = adaptiveDisconnectMs();
   if (nowMs - lastCmdReceivedMs > discMs && gotCommand) {
+    rft.disconnects++;
+    if (rfTraceLevel >= 1) {
+      Serial.printf("TR D %lu disc=%lu since=%lu gapest=%lu\n", (unsigned long)nowMs,
+                    (unsigned long)discMs, (unsigned long)(nowMs - lastCmdReceivedMs),
+                    (unsigned long)pollGapEstimateMs());
+    }
     DBG_PRINT("Disconnect detected (threshold=");
     DBG_PRINT(discMs);
     DBG_PRINTLN("ms, isPlaying=");

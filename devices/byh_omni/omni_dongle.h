@@ -56,4 +56,9 @@ uint8_t readHostInputs();
 void setup(const OmniDongleConfig& cfg);
 void loop();
 
+// v47: RF trace level (0 off, 1 summary, 2 every exchange). Also set by the
+// host's `trace <n>` line.
+void setTraceLevel(uint8_t lv);
+uint8_t traceLevel();
+
 }  // namespace omni_dongle

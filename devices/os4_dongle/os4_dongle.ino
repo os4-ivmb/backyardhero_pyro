@@ -5,6 +5,7 @@
 #include <esp_task_wdt.h>
 #include <esp_system.h>   // esp_restart() for the host-requested soft reboot
 #include <esp_timer.h>    // esp_timer_get_time() for TX timing
+#include <Preferences.h>  // v36: radio power persists in NVS
 
 // FW_VERSION: Firmware version tracking for os4_dongle
 // v1: Initial version - Basic mesh networking and command queuing (date unknown)
@@ -269,7 +270,27 @@
 //   the first broadcast can't reuse the last seq sent before a reboot (which
 //   receivers then dropped as a repeat). Receivers v36+ also expire seqs
 //   after 2s. No wire change.
-#define FW_VERSION 35
+// v36: 2026-12-11 - Radio TX power / RX gain from the host, ported from
+//   byh_omni v44 (the omni's nRF24 dongle role):
+//   * JSON `rf_pwr` (dBm at the chip, nearest PA level -18 / -12 / -6 / 0)
+//     and `rf_rxg` (RX gain byte; bit 4 = LNA_HCURR) apply at once and
+//     persist in NVS (namespace "os4dongle"), so the dongle keeps them
+//     across reboots; defaults are the old PA MAX + LNA_HCURR. Soft radio
+//     recovery and OTA re-assert the stored level instead of PA MAX.
+//   * `rxcfg IDENT txp <dBm> rxg <byte>` forwards them to receivers in the
+//     6-byte RECEIVER_CONFIG_QUERY form (flags 0x02 / 0x04); the short form
+//     is still sent otherwise. rxcfg carries the receiver's `txp` / `rxg`
+//     when it advertises RX_CAP_RADIO_POWER (0x40).
+//   * Status tick `pwr` / `pcap` (0) / `rxg` / `rd` (0); `caps` bit 0x20.
+//   The SX1280-only omni additions (power cap, staged RF switch, link
+//   quality) don't apply to an nRF24 dongle and are not ported.
+// v37: 2026-12-11 - RF trace (same as byh_omni v47's dongle roles). Host
+//   line `trace <0|1|2>`: 1 = `TR s` summary a second per receiver that was
+//   sent anything (tx / ok / fail, empty ACKs, status / config replies,
+//   worst retries and radio time, ms since the last status, backoff) and
+//   `TR e` events (poll backoff, soft radio recovery); 2 = also `TR x` per
+//   radio exchange. Status tick carries `trc`. RAM only; no wire change.
+#define FW_VERSION 37
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
 // reserved[1] and as `bt` in host JSON. The host keys its firmware catalog
@@ -325,6 +346,8 @@ enum MessageType {
 // new field slots in ReceiverConfigSetMessage; the receiver dispatch is
 // msgSize-checked so older firmware just ignores trailing bytes.
 #define CFG_FLAG_SET_FIRE_DURATION 0x01
+#define CFG_FLAG_SET_TX_POWER      0x02   // v36: ReceiverConfigSetMessageV44.tx_power_dbm
+#define CFG_FLAG_SET_RX_GAIN       0x04   // v36: ReceiverConfigSetMessageV44.rx_gain
 
 struct ManualFireMessage {
   uint8_t type;
@@ -434,6 +457,7 @@ struct ReceiverStatusMessage {
 #define RX_CAP_STATUS_FLAGS 0x01
 #define RX_CAP_TIMED_PAUSE  0x02
 #define RX_CAP_RF_CONFIG    0x04   // reserved[4] channel, reserved[5] system ID
+#define RX_CAP_RADIO_POWER  0x40   // settable TX power / RX gain; reserved[2] / [7] (byh_omni v44+)
 static_assert(sizeof(ReceiverStatusMessage) == 32, "receiver status wire layout changed");
 
 // dongle -> receiver: fetch config (and optionally apply settings).
@@ -444,6 +468,15 @@ struct ReceiverConfigSetMessage {
   uint8_t  type;              // RECEIVER_CONFIG_QUERY
   uint8_t  flags;             // bit 0: SET_FIRE_DURATION
   uint16_t fire_duration_ms;  // applied when flags & CFG_FLAG_SET_FIRE_DURATION
+} __attribute__((packed));
+
+// v36: with radio power (same as byh_omni v44). Sent only when a power flag
+// is set, so receivers get the short form otherwise (older ones accept
+// either: they size-check with >=).
+struct ReceiverConfigSetMessageV44 {
+  ReceiverConfigSetMessage base;
+  int8_t   tx_power_dbm;      // dBm at the chip
+  uint8_t  rx_gain;           // RX gain byte (see RF_RXG_* below)
 } __attribute__((packed));
 
 // receiver -> dongle: piggybacks in the same ACK FIFO as
@@ -460,7 +493,9 @@ struct ReceiverConfigResponseMessage {
   uint16_t fireDurationMs;    // currently-effective fire pulse width (ms)
   uint8_t  reserved[8];       // reserved[0] = v30 nodeID high byte
                               // reserved[1] = board type (0 dedicated, 1 omni)
+                              // reserved[2] = TX power, int8 dBm (RX_CAP_RADIO_POWER)
                               // reserved[3] = capability bits (RX_CAP_*)
+                              // reserved[7] = RX gain byte (RX_CAP_RADIO_POWER)
 } __attribute__((packed));
 
 static_assert(sizeof(ReceiverConfigResponseMessage) == 17, "config response wire layout changed");
@@ -536,6 +571,10 @@ struct ReceiverInfo {
   // shift register, newest in bit 0 (1 = success).
   uint64_t successBits;
   uint8_t successCount;
+  // v37: RF trace counters (`trace` >= 1), reset after each summary line.
+  uint16_t trTx, trOk, trFail, trEmpty, trSt, trCfg;
+  uint8_t  trArcMax;
+  uint16_t trUsMax;
 
   // T12: STATE_FLAG_* from the latest status frame, and the receiver's
   // capability bits from its config response (RX_CAP_*).
@@ -546,6 +585,10 @@ struct ReceiverInfo {
   // the host can show and persist them.
   uint8_t rxRfChannel;
   uint8_t rxRfSystemId;
+  // v36: the receiver's TX power (dBm at the chip) and RX gain byte (valid
+  // with RX_CAP_RADIO_POWER).
+  int8_t  rxTxPowerDbm;
+  uint8_t rxRxGain;
 
   uint8_t consecutiveFailures;
 
@@ -604,6 +647,7 @@ struct ReceiverInfo {
 #define MAX_RECEIVERS 128
 ReceiverInfo receivers[MAX_RECEIVERS];
 uint8_t numReceivers = 0;
+void traceResetCounters(ReceiverInfo* r);
 
 // Effectively disables proactive pruning: with the ACK-payload protocol
 // receivers no longer self-announce, so once we know about a receiver we
@@ -676,6 +720,8 @@ struct QueuedCommand {
   // 0 means a pure fetch.
   uint8_t  cfg_flags;
   uint16_t cfg_fire_duration_ms;
+  int8_t   cfg_tx_power_dbm;    // v36: CFG_FLAG_SET_TX_POWER
+  uint8_t  cfg_rx_gain;         // v36: CFG_FLAG_SET_RX_GAIN
 
   // For BEAT_FLASH.
   uint16_t beat_showId;
@@ -966,6 +1012,7 @@ static inline void radioEnterRx() { radio.startListening(); radioListening = tru
 #define DONGLE_CAPS_TIMED_PAUSE 0x02   // forwards `play/pause IDENT <at>` (T25)
 #define DONGLE_CAPS_BCAST       0x04   // `bcast <op> <showId> <at>` (T27)
 #define DONGLE_CAPS_BEAT_FLASH  0x10   // `beatflash IDENT <showId> <firstMs> <intervalMs> <count> <rep>`
+#define DONGLE_CAPS_RADIO_POWER 0x20   // v36: JSON rf_pwr / rf_rxg, `rxcfg ... txp / rxg`; status pwr / pcap / rxg
 uint16_t pendingSeq = 0;
 uint8_t  cmdResult = CMD_HANDLED;
 
@@ -1126,6 +1173,62 @@ void updateLEDs() {
 // Forward declaration so parseLedJSON can poke RF settings.
 void applyRfConfig();
 
+// v36: radio TX power / RX gain set from the host, ported from byh_omni v44
+// (omni_radio_power.h). TX power is dBm at the nRF24: the four PA levels
+// MIN / LOW / HIGH / MAX = -18 / -12 / -6 / 0; a request maps to the nearest.
+// RX gain byte: bit 4 = LNA_HCURR (only clone chips such as the Si24R1 act
+// on it), other bits are SX1280-only and read 0 here. Defaults are the
+// behaviour before v36: PA MAX with LNA_HCURR set. Set by the JSON keys
+// rf_pwr / rf_rxg and persisted in NVS, since the host does not re-push them
+// on reconnect.
+#define RF_RXG_BOOST       0x10
+#define RF_RXG_GAIN_MASK   0x0F
+#define RF_RXG_NRF_DEFAULT RF_RXG_BOOST
+#define RF_RXG_UNSET       0xFF
+#define NRF_PWR_MAX_DBM    0
+#define DONGLE_NVS_NAMESPACE "os4dongle"
+#define DONGLE_NVS_KEY_NRF_PWR "nrf_pwr"
+#define DONGLE_NVS_KEY_RF_RXG  "rf_rxg"
+
+static int8_t  nrfPowerNow = NRF_PWR_MAX_DBM;
+static uint8_t rxGainRaw   = RF_RXG_UNSET;
+
+static inline uint8_t rxGainNow() {
+  return rxGainRaw == RF_RXG_UNSET ? RF_RXG_NRF_DEFAULT : (uint8_t)(rxGainRaw & RF_RXG_BOOST);
+}
+static inline uint8_t nrfLevelForDbm(int8_t dbm) {
+  if (dbm >= -3)  return RF24_PA_MAX;
+  if (dbm >= -9)  return RF24_PA_HIGH;
+  if (dbm >= -15) return RF24_PA_LOW;
+  return RF24_PA_MIN;
+}
+static inline int8_t nrfLevelDbm(uint8_t level) {
+  return (int8_t)(-18 + 6 * (level > 3 ? 3 : level));
+}
+static inline int8_t nrfPowerAppliedDbm() { return nrfLevelDbm(nrfLevelForDbm(nrfPowerNow)); }
+// The dongle sits in standby (radioEnterTx) between frames, where register
+// writes are allowed.
+static void applyNrfPower() {
+  radio.setPALevel(nrfLevelForDbm(nrfPowerNow), (rxGainNow() & RF_RXG_BOOST) != 0);
+}
+
+static void loadRadioPowerFromNvs() {
+  Preferences p;
+  if (!p.begin(DONGLE_NVS_NAMESPACE, true)) return;   // nothing stored yet
+  int8_t pwr = p.getChar(DONGLE_NVS_KEY_NRF_PWR, NRF_PWR_MAX_DBM);
+  nrfPowerNow = nrfLevelDbm(nrfLevelForDbm(pwr));
+  rxGainRaw = p.getUChar(DONGLE_NVS_KEY_RF_RXG, RF_RXG_UNSET);
+  p.end();
+}
+
+static void saveRadioPowerToNvs(bool tx, bool rx) {
+  Preferences p;
+  if (!p.begin(DONGLE_NVS_NAMESPACE, false)) return;
+  if (tx) p.putChar(DONGLE_NVS_KEY_NRF_PWR, nrfPowerNow);
+  if (rx) p.putUChar(DONGLE_NVS_KEY_RF_RXG, rxGainRaw);
+  p.end();
+}
+
 void parseLedJSON(const String& json) {
   StaticJsonDocument<1024> doc;
   DeserializationError error = deserializeJson(doc, json);
@@ -1217,6 +1320,19 @@ void parseLedJSON(const String& json) {
     uint8_t newSid = doc["rf_system_id"].as<uint8_t>();
     if (newSid != rfSystemId) { rfSystemId = newSid; rfChanged = true; }
   }
+  // v36: rf_pwr (dBm at the chip, nearest PA level) and rf_rxg (RX gain
+  // byte). Applied at once and persisted in NVS.
+  bool pwrSet = false, rxgSet = false;
+  if (doc.containsKey("rf_pwr")) {
+    int v = constrain(doc["rf_pwr"].as<int>(), -50, 50);
+    int8_t lv = nrfLevelDbm(nrfLevelForDbm((int8_t)v));
+    if (lv != nrfPowerNow) { nrfPowerNow = lv; rfChanged = true; pwrSet = true; }
+  }
+  if (doc.containsKey("rf_rxg")) {
+    uint8_t g = (uint8_t)(constrain(doc["rf_rxg"].as<int>(), 0, 255) & RF_RXG_BOOST);
+    if (g != rxGainRaw) { rxGainRaw = g; rfChanged = true; rxgSet = true; }
+  }
+  if (pwrSet || rxgSet) saveRadioPowerToNvs(pwrSet, rxgSet);
   if (rfChanged) applyRfConfig();
 }
 
@@ -1323,6 +1439,7 @@ ReceiverInfo* getReceiverByIdent(const String &ident, bool createIfNotExist) {
     r.successCount = 0;
     r.stateFlags = 0;
     r.caps = 0;
+    traceResetCounters(&r);
     r.consecutiveFailures = 0;
     r.pollMisses = 0;
     r.skipRounds = 0;
@@ -1636,6 +1753,10 @@ void emitRxCfg(const ReceiverInfo* r) {
     d["ch"]  = r->rxRfChannel;
     d["sid"] = r->rxRfSystemId;
   }
+  if (r->caps & RX_CAP_RADIO_POWER) {
+    d["txp"] = r->rxTxPowerDbm;
+    d["rxg"] = r->rxRxGain;
+  }
   d["t"]    = r->lastMessageTime;
   serializeJson(d, Serial);
   Serial.write('\n');
@@ -1677,6 +1798,8 @@ ReceiverInfo* ingestConfigResponse(const uint8_t* buf, uint8_t len, uint64_t now
   r->caps              = cr->reserved[3];
   r->rxRfChannel       = cr->reserved[4];
   r->rxRfSystemId      = cr->reserved[5];
+  r->rxTxPowerDbm      = (int8_t)cr->reserved[2];
+  r->rxRxGain          = cr->reserved[7];
   r->numBoards         = cr->numBoards;
   r->noBoardsDetected  = cr->noBoardsDetected;
   r->cuesAvailable     = cr->cuesAvailable;
@@ -1686,12 +1809,76 @@ ReceiverInfo* ingestConfigResponse(const uint8_t* buf, uint8_t len, uint64_t now
   return r;
 }
 
+// v37: RF trace, set by the host with `trace <0|1|2>` (RAM only; a reboot
+// turns it off). Every line starts with "TR " so the host can route them to
+// its trace log instead of the JSON parser.
+//   1: `TR s` one summary line a second per receiver that was sent anything,
+//      plus `TR e` events (poll backoff, soft radio recovery).
+//   2: also `TR x` for every radio exchange.
+// Exchange fields: t type, l length, ok delivered, arc auto-retries, us radio
+// time, ack = ACK payloads read (count/type/length of the last). ok=1 with
+// ack=0 is an empty ACK: the receiver heard the frame but had no status
+// loaded, so the host gets no fresh contact from it.
+// Summary fields (last second): tx frames, ok / fail, empty = ok with no ACK
+// payload, st / cfg = status / config replies, arc / us = worst exchange,
+// lst = ms since the last status reply (the host's contact clock), miss /
+// skip = poll backoff state.
+uint8_t traceLevelG = 0;
+static uint8_t trAckN = 0, trAckType = 0, trAckLen = 0;
+
+void traceResetCounters(ReceiverInfo* r) {
+  r->trTx = r->trOk = r->trFail = r->trEmpty = r->trSt = r->trCfg = 0;
+  r->trArcMax = 0;
+  r->trUsMax = 0;
+}
+
+void setTraceLevel(uint8_t lv) {
+  traceLevelG = lv > 2 ? 2 : lv;
+  for (uint8_t i = 0; i < numReceivers; i++) traceResetCounters(&receivers[i]);
+}
+
+void traceExchange(uint16_t nodeID, uint8_t msgType, uint8_t msgLen, bool ok,
+                   uint8_t arc, uint32_t us) {
+  ReceiverInfo* r = getReceiverByNodeID(nodeID);
+  if (r) {
+    r->trTx++;
+    if (ok) r->trOk++; else r->trFail++;
+    if (ok && trAckN == 0) r->trEmpty++;
+    if (trAckN && trAckType == RECEIVER_STATUS) r->trSt++;
+    if (trAckN && trAckType == RECEIVER_CONFIG_RESPONSE) r->trCfg++;
+    if (arc > r->trArcMax) r->trArcMax = arc;
+    if (us > r->trUsMax) r->trUsMax = us > 0xFFFF ? 0xFFFF : (uint16_t)us;
+  }
+  if (traceLevelG < 2) return;
+  Serial.printf("TR x %lu N%u %s t=%u l=%u ok=%u arc=%u us=%lu ack=%u/%u/%u q=%u\n",
+               (unsigned long)millis(), nodeID, r ? r->ident : "?", msgType, msgLen,
+               ok ? 1 : 0, arc, (unsigned long)us, trAckN, trAckType, trAckLen,
+               (unsigned)cmdQueueCount);
+}
+
+void traceSummary(uint64_t now) {
+  if (traceLevelG == 0) return;
+  for (uint8_t i = 0; i < numReceivers; i++) {
+    ReceiverInfo* r = &receivers[i];
+    if (r->trTx == 0) continue;
+    Serial.printf("TR s %lu N%u %s tx=%u ok=%u fail=%u empty=%u st=%u cfg=%u arc=%u us=%u lst=%lu miss=%u skip=%u\n",
+                 (unsigned long)millis(), r->nodeID, r->ident, r->trTx, r->trOk, r->trFail,
+                 r->trEmpty, r->trSt, r->trCfg, r->trArcMax, r->trUsMax,
+                 (unsigned long)(r->lastMessageTime && now >= r->lastMessageTime ? now - r->lastMessageTime : 0),
+                 r->pollMisses, r->skipRounds);
+    traceResetCounters(r);
+  }
+}
+
 // FW v16: dispatch an ACK-payload frame by leading type byte. Lets the
 // receiver multiplex RECEIVER_STATUS and RECEIVER_CONFIG_RESPONSE
 // across the same single ACK FIFO without a separate transport. New
 // ACK payload types add new cases here.
 ReceiverInfo* ingestAckPayload(const uint8_t* buf, uint8_t len, uint64_t now) {
   if (len == 0) return NULL;
+  trAckN++;
+  trAckType = buf[0];
+  trAckLen = len;
   switch (buf[0]) {
     case RECEIVER_STATUS:
       return ingestStatusFrame(buf, len, now);
@@ -1708,6 +1895,7 @@ ReceiverInfo* ingestAckPayload(const uint8_t* buf, uint8_t len, uint64_t now) {
 // Soft recovery: clear the radio FIFOs and reapply config without a power-cycle.
 // Avoids the previous 20+ ms stall that blocked all other receivers.
 void softRadioRecovery() {
+  if (traceLevelG) Serial.printf("TR e %lu recovery fail_streak\n", (unsigned long)millis());
   if (debugMode > 0) Serial.println(F("INFO: soft radio recovery"));
   radio.flush_tx();
   radio.flush_rx();
@@ -1715,7 +1903,7 @@ void softRadioRecovery() {
   radio.setChannel(rfChannel);
   invalidateRetryPolicy();
   setRetryPolicy(rfArcCmd);
-  radio.setPALevel(RF24_PA_MAX);
+  applyNrfPower();
   radio.setDataRate(RF24_250KBPS);
   radio.setCRCLength(RF24_CRC_16);
   radio.setAutoAck(true);
@@ -1735,6 +1923,7 @@ void applyRfConfig() {
   }
   radioEnterTx();
   radio.setChannel(rfChannel);
+  applyNrfPower();
   // The reading pipe is kept for legacy unsolicited frames, but the dongle
   // stays in TX mode (see radioEnterTx).
   radio.openReadingPipe(0, masterReadAddress());
@@ -1870,6 +2059,7 @@ bool sendCommandFrame(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t
 
   // Latency is the radio exchange only, not LED / host-input time earlier
   // in this loop pass.
+  trAckN = trAckType = trAckLen = 0;
   int64_t txStartUs = esp_timer_get_time();
   bool ok = radio.write(txMsg, msgLen);
   int64_t txEndUs = esp_timer_get_time();
@@ -1893,6 +2083,7 @@ bool sendCommandFrame(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t
     ReceiverInfo* maybeR = ingestAckPayload(ackBuf, ackLen, now);
     if (maybeR) updatedR = maybeR;
   }
+  traceExchange(nodeID, msgType, msgLen, ok, arc, (uint32_t)(txEndUs - txStartUs));
 
   if (ok) {
     globalFailStreak = 0;
@@ -2038,12 +2229,18 @@ bool sendGenericTimed(uint16_t nodeID, uint8_t commandType, uint64_t at, uint64_
 //
 // If the follow-up is lost, configQueryPending stays set and the next poll
 // slot for the receiver re-issues the query.
-bool sendConfigQuery(uint16_t nodeID, uint8_t flags, uint16_t fire_dur_ms, uint64_t now) {
-  ReceiverConfigSetMessage q;
-  q.type = RECEIVER_CONFIG_QUERY;
-  q.flags = flags;
-  q.fire_duration_ms = fire_dur_ms;
-  return sendCommandFrame(nodeID, &q, sizeof(q), now);
+bool sendConfigQuery(uint16_t nodeID, uint8_t flags, uint16_t fire_dur_ms,
+                     int8_t txPowerDbm, uint8_t rxGain, uint64_t now) {
+  ReceiverConfigSetMessageV44 q;
+  q.base.type = RECEIVER_CONFIG_QUERY;
+  q.base.flags = flags;
+  q.base.fire_duration_ms = fire_dur_ms;
+  q.tx_power_dbm = txPowerDbm;
+  q.rx_gain = rxGain;
+  // v36: the long form only when a power flag is set.
+  uint8_t len = (flags & (CFG_FLAG_SET_TX_POWER | CFG_FLAG_SET_RX_GAIN))
+                    ? sizeof(ReceiverConfigSetMessageV44) : sizeof(ReceiverConfigSetMessage);
+  return sendCommandFrame(nodeID, &q, len, now);
 }
 
 // 433 MHz Bilusocn TX path (unchanged).
@@ -2358,7 +2555,7 @@ void otaReassertRadioConfig(rf24_datarate_e rate) {
   radio.flush_rx();
   radio.setChannel(rfChannel);
   radio.setDataRate(rate);
-  radio.setPALevel(RF24_PA_MAX);
+  applyNrfPower();
   invalidateRetryPolicy();
   applyRetries(RF_OTA_ARD, RF_OTA_ARC);
   radio.setCRCLength(RF24_CRC_16);
@@ -3230,6 +3427,18 @@ void processSerialCommandBody(String inStr) {
     return;
   }
 
+  // v37: RF trace level (see traceExchange).
+  if (cmdStr == "trace") {
+    long lv = args.toInt();
+    if (lv < 0 || lv > 2 || (lv == 0 && args != "0")) {
+      cmdResult = CMD_REJECTED; Serial.println(F("CV trace"));
+      return;
+    }
+    setTraceLevel((uint8_t)lv);
+    Serial.print(F("C+ trace ")); Serial.println(traceLevelG);
+    return;
+  }
+
   int secondSpace = args.indexOf(' ');
   // `msync` and `forget` are single-arg commands; `rxcfg` is single-arg
   // when invoked as a pure fetch (no key/value tail). Everything else
@@ -3381,6 +3590,10 @@ void processSerialCommandBody(String inStr) {
     // FW v16: receiver config query/set. Grammar:
     //   rxcfg IDENT                  (pure fetch)
     //   rxcfg IDENT fd <ms>          (set fire_duration_ms + fetch)
+    //   rxcfg IDENT txp <dBm>        (v36: set TX power, dBm at the chip)
+    //   rxcfg IDENT rxg <0..31>      (v36: set the RX gain byte)
+    // Keys combine: `rxcfg IDENT txp -12 rxg 16`. The receiver clamps power
+    // to what its radio allows and reports the applied values.
     // Future writable knobs add new tokens after the ident, each as
     // `<key> <value>`. Unknown tokens are rejected so a typoed key
     // doesn't silently no-op (looking like a successful set on the host
@@ -3388,6 +3601,8 @@ void processSerialCommandBody(String inStr) {
     qc.messageType = RECEIVER_CONFIG_QUERY;
     qc.cfg_flags = 0;
     qc.cfg_fire_duration_ms = 0;
+    qc.cfg_tx_power_dbm = 0;
+    qc.cfg_rx_gain = 0;
     String rest = paramsStr;
     rest.trim();
     while (rest.length() > 0) {
@@ -3411,6 +3626,22 @@ void processSerialCommandBody(String inStr) {
         }
         qc.cfg_flags |= CFG_FLAG_SET_FIRE_DURATION;
         qc.cfg_fire_duration_ms = (uint16_t)fdv;
+      } else if (key == "txp") {
+        long v = val.toInt();
+        if ((v == 0 && val != "0") || v < -50 || v > 50) {
+          cmdResult = CMD_REJECTED; Serial.print(F("CV rxcfg txp out-of-range ")); Serial.println(val);
+          return;
+        }
+        qc.cfg_flags |= CFG_FLAG_SET_TX_POWER;
+        qc.cfg_tx_power_dbm = (int8_t)v;
+      } else if (key == "rxg") {
+        long v = val.toInt();
+        if ((v == 0 && val != "0") || v < 0 || v > (RF_RXG_GAIN_MASK | RF_RXG_BOOST)) {
+          cmdResult = CMD_REJECTED; Serial.print(F("CV rxcfg rxg out-of-range ")); Serial.println(val);
+          return;
+        }
+        qc.cfg_flags |= CFG_FLAG_SET_RX_GAIN;
+        qc.cfg_rx_gain = (uint8_t)v;
       } else {
         cmdResult = CMD_REJECTED; Serial.print(F("CV rxcfg unknown key ")); Serial.println(key);
         return;
@@ -3606,7 +3837,8 @@ void dispatchOneCommand(uint64_t now) {
         ok = sendGeneric(cmd.targetNodeID, cmd.messageType, now); break;
       case RECEIVER_CONFIG_QUERY:
         ok = sendConfigQuery(cmd.targetNodeID, cmd.cfg_flags,
-                             cmd.cfg_fire_duration_ms, now); break;
+                             cmd.cfg_fire_duration_ms, cmd.cfg_tx_power_dbm,
+                             cmd.cfg_rx_gain, now); break;
       case BEAT_FLASH:
         ok = sendBeatFlash(cmd.targetNodeID, cmd.beat_showId, cmd.beat_firstMs,
                            cmd.beat_intervalMs, cmd.beat_count, now); break;
@@ -3633,6 +3865,10 @@ void dispatchOneCommand(uint64_t now) {
       if (ri->pollMisses >= POLL_BACKOFF_AFTER_MISSES) {
         uint8_t e = ri->pollMisses - POLL_BACKOFF_AFTER_MISSES;
         ri->skipRounds = (e >= 2) ? POLL_BACKOFF_MAX_ROUNDS : (uint8_t)(1 << e);
+        if (traceLevelG) {
+          Serial.printf("TR e %lu backoff N%u %s miss=%u skip=%u\n", (unsigned long)millis(),
+                       ri->nodeID, ri->ident, ri->pollMisses, ri->skipRounds);
+        }
       }
     }
   }
@@ -3723,6 +3959,8 @@ void maybePollNextReceiver(uint64_t now) {
       qc.messageType = RECEIVER_CONFIG_QUERY;
       qc.cfg_flags = 0;
       qc.cfg_fire_duration_ms = 0;
+      qc.cfg_tx_power_dbm = 0;
+      qc.cfg_rx_gain = 0;
     } else {
       qc.messageType = CLOCK_SYNC;
       qc.sync_timestamp = 0;  // 0 = stamp at TX time
@@ -3798,6 +4036,7 @@ void setup() {
 
   setupLEDs();
 
+  loadRadioPowerFromNvs();
   Serial.println(F("Initializing Radio..."));
   while (!radio.begin()) {
     Serial.println(F("ERROR: Radio hardware not responding!"));
@@ -3806,7 +4045,7 @@ void setup() {
     for (int i = 0; i < 50; i++) { esp_task_wdt_reset(); delay(100); }
   }
   radio.setDataRate(RF24_250KBPS);
-  radio.setPALevel(RF24_PA_MAX);
+  applyNrfPower();
   radio.setChannel(rfChannel);
   // Retry policy is applied per frame (setRetryPolicy, v32); start with the
   // command policy. ARD must be >= ACK packet on-air time, which at 250kbps
@@ -3885,7 +4124,14 @@ void emitStatusTick(uint64_t now) {
   doc["off"] = countBackedOffReceivers();
   // Capability bits: bit 0 = `#<seq>` command acks (T14).
   doc["caps"] = DONGLE_CAPS_CMD_ACKS | DONGLE_CAPS_TIMED_PAUSE | DONGLE_CAPS_BCAST |
-                DONGLE_CAPS_BEAT_FLASH;
+                DONGLE_CAPS_BEAT_FLASH | DONGLE_CAPS_RADIO_POWER;
+  // v36: radio power. pwr = TX dBm at the chip as applied, pcap = the most
+  // this dongle allows, rxg = RX gain byte. rd = radio (0 nRF24), as byh_omni.
+  doc["pwr"]  = nrfPowerAppliedDbm();
+  doc["pcap"] = NRF_PWR_MAX_DBM;
+  doc["rxg"]  = rxGainNow();
+  doc["rd"]   = 0;
+  doc["trc"]  = traceLevelG;   // v37: RF trace level
 
   uint32_t totalLat = 0; int avgLat = 0;
   if (latencySampleCount > 0) {
@@ -3936,6 +4182,7 @@ void emitStatusTick(uint64_t now) {
   }
   serializeJson(doc, Serial);
   Serial.write('\n');
+  traceSummary(now);
 }
 
 void loop() {
