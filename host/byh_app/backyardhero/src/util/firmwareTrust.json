@@ -1,5 +1,5 @@
 {
-  "publicKey": "",
+  "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAfdpMY0Ure6FrMvLALSB1+ui74DKPxKPQN2nQ/DzyvDA=\n-----END PUBLIC KEY-----\n",
   "bootApp0": "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0",
   "legacy": {
     "receiver": [25, 390640, "4c7297bf2192b3f896d45a6daf355eefbe8a1b94fe4393d416152ae4f285c112"],
