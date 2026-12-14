@@ -10,12 +10,14 @@ function checkUpdate(manifest, info, platform, publicKey) {
     throw Error('Host release signature verification failed.');
   const release = JSON.parse(manifest.payload);
   const signed = release.updates?.[platform];
-  if (!signed || info.version !== release.version || info.path !== signed.path || info.sha512 !== signed.sha512 ||
+  const installer = release.platforms?.[platform];
+  const version = installer?.version ?? release.version;
+  if (!installer?.link || !signed || info.version !== version || info.path !== signed.path || info.sha512 !== signed.sha512 ||
       info.files?.length !== signed.files.length || info.packages || info.files.some((file, i) => {
         const expected = signed.files[i];
         return file.url !== expected.url || file.size !== expected.size || file.sha512 !== expected.sha512;
       })) throw Error('The installer feed does not match the signed host release. Check again later.');
-  return release.platforms[platform].link;
+  return installer.link;
 }
 
 function installationResult(previous, running, ready) {

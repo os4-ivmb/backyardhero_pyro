@@ -81,10 +81,24 @@ Outputs land in `host/desktop/dist/` (`.dmg` on macOS, `.exe` on Windows).
 
 ## CI
 
-`.github/workflows/build-desktop.yml` builds all three targets on matching
-runners (macOS arm64, macOS x64, Windows x64 — native bits can't
-cross-compile) and uploads the installers. Trigger via **workflow_dispatch**
-for unpublished candidates. A `host-X.Y.Z` tag coordinates installers and Docker promotion. The packaged updater checks the signed release manifest against the installer feed before downloading.
+`.github/workflows/build-desktop.yml` builds Windows x64 and macOS arm64
+installers on native runners. GitHub retains the build artifacts for seven
+days. Use **workflow_dispatch** to build unpublished candidates.
+
+A `host-X.Y.Z` tag starts both installers and the Docker build in parallel.
+Once Windows and both Docker architectures pass, CI publishes them together.
+The signed `desktop/manifest.json` keeps the previous Mac installer and its
+checksums available while the Mac job is queued or running.
+
+The manifest's top-level version, commit and image identify the Windows and
+Docker release. Each installer has its own signed version and commit. The
+updater checks the platform version and file hashes before downloading.
+Older manifests use the top-level version for both platforms.
+
+If the Mac job times out, rerun that job on the same tag. Mac publication
+checks the live version, commit and Docker digest and updates only the Mac
+files and signed manifest. If a newer release has shipped, retry the Mac job
+on the newer release. Each publication refreshes the wiki independently.
 
 ### Signing / notarization
 

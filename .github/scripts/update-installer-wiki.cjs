@@ -12,11 +12,11 @@ function updatePage(page, record, version, commit, base, publicKey) {
       !/^[a-f0-9]{40}$/.test(commit) || record.commit !== commit) {
     throw Error('Live installer release does not match this workflow');
   }
-  function link(platform, extension) {
-    const { file, link } = record.platforms[platform];
-    if (!file.endsWith(extension) || !file.includes(version) || /[\\/]/.test(file) ||
+  function link(platform, extension, label) {
+    const { file, link, version: available = version } = record.platforms[platform];
+    if (!/^\d+\.\d+\.\d+$/.test(available) || !file.endsWith(extension) || !file.includes(available) || /[\\/]/.test(file) ||
         link !== base + '/' + encodeURIComponent(file)) throw Error('Unexpected installer URL for ' + platform);
-    return link;
+    return '[Backyard Hero ' + label(available) + '](' + link + ')';
   }
   const before = page.indexOf(start), after = page.indexOf(end);
   if (before < 0 || after < before || before !== page.lastIndexOf(start) || after !== page.lastIndexOf(end)) {
@@ -25,8 +25,8 @@ function updatePage(page, record, version, commit, base, publicKey) {
   const table = [
     '| Computer | Download |',
     '| --- | --- |',
-    '| Mac with Apple silicon (M-series) | [Backyard Hero ' + version + ' for Mac (.dmg)](' + link('mac-arm64', '.dmg') + ') |',
-    '| Windows 10 or 11, x64 | [Backyard Hero Setup ' + version + ' (.exe)](' + link('win-x64', '.exe') + ') |',
+    '| Mac with Apple silicon (M-series) | ' + link('mac-arm64', '.dmg', v => v + ' for Mac (.dmg)') + ' |',
+    '| Windows 10 or 11, x64 | ' + link('win-x64', '.exe', v => 'Setup ' + v + ' (.exe)') + ' |',
   ].join('\n');
   return page.slice(0, before + start.length) + '\n\n' + table + '\n\n' + page.slice(after);
 }

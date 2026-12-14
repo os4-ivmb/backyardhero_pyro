@@ -55,14 +55,48 @@ function fileHash(file, algorithm = 'sha256', encoding = 'hex') {
   }
 }
 
-function desktop(src, version, commit, image, key, pub) {
+// Older signed releases used one version and commit for both installers.
+function previousInstaller(record, platform, extensions) {
+  const installer = record.platforms[platform];
+  const { version = record.version, commit = record.commit } = installer;
+  check(/^\d+\.\d+\.\d+$/.test(version) && /^[a-f0-9]{40}$/.test(commit) &&
+    installer.file?.includes(version) && installer.file.endsWith(extensions[0]) &&
+    record.updates[platform]?.files?.length === extensions.length,
+    'Incomplete previous installer record');
+  check(version === record.version ? commit === record.commit :
+    platform === 'mac-arm64' && canAdvance({ version }, { version: record.version }),
+    'Inconsistent previous installer version or commit');
+  return { ...installer, version, commit };
+}
+
+// Keep the last signed Mac installer available until this exact host
+// release gets a Mac build.
+function desktop(src, version, commit, image, key, pub, stage = 'both', previous) {
   const yaml = require('yaml');
   const assets = {}, feeds = {}, platforms = {}, updates = {};
   check(/^\d+\.\d+\.\d+$/.test(version), 'Invalid host version');
+  check(/^[a-f0-9]{40}$/.test(commit), 'Invalid host commit');
   check(/^[^@\s]+@sha256:[a-f0-9]{64}$/.test(image), 'Missing or invalid host image digest');
-  for (const [feed, platform, extensions] of [
-    ['latest.yml', 'win-x64', ['.exe']], ['latest-mac.yml', 'mac-arm64', ['.dmg', '.zip']],
+  check(['windows', 'macos', 'both'].includes(stage), 'Unknown desktop platform');
+  if (stage !== 'both') {
+    checkHost(previous, pub);
+    check(previous.signature && previous.updates, 'Cannot carry forward unsigned installers');
+    if (stage === 'macos' || previous.version === version) {
+      check(previous.version === version && previous.commit === commit && previous.image === image,
+        'This build does not match the live Windows and Docker release');
+    } else {
+      check(canAdvance(previous, { version }), 'Refusing a host downgrade');
+    }
+  }
+  for (const [target, feed, platform, extensions] of [
+    ['windows', 'latest.yml', 'win-x64', ['.exe']], ['macos', 'latest-mac.yml', 'mac-arm64', ['.dmg', '.zip']],
   ]) {
+    const prior = stage === 'both' ? null : previousInstaller(previous, platform, extensions);
+    if (prior && target !== stage) {
+      platforms[platform] = prior;
+      updates[platform] = previous.updates[platform];
+      continue;
+    }
     feeds[feed] = fs.readFileSync(path.join(src, feed));
     const doc = yaml.parse(feeds[feed].toString());
     check(doc.version === version && doc.files?.length === extensions.length, 'Incomplete ' + feed);
@@ -81,7 +115,18 @@ function desktop(src, version, commit, image, key, pub) {
         'Installer digest mismatch ' + name);
       assets[name] = file;
       if (fs.existsSync(file + '.blockmap')) assets[name + '.blockmap'] = file + '.blockmap';
-      if (ext !== '.zip') platforms[platform] = { file: name, link: desk + '/' + encodeURIComponent(name), size };
+      if (ext !== '.zip') platforms[platform] = { file: name, link: desk + '/' + encodeURIComponent(name), size,
+        version, commit };
+    }
+    if (prior) {
+      if (prior.version === version) {
+        check(prior.commit === commit && prior.link === platforms[platform].link &&
+          prior.size === platforms[platform].size && prior.file === platforms[platform].file &&
+          JSON.stringify(previous.updates[platform]) === JSON.stringify(updates[platform]),
+          'Conflicting installer for an already published version');
+      } else {
+        check(canAdvance({ version: prior.version }, { version }), 'Refusing an installer downgrade');
+      }
     }
   }
   const record = { version, commit, image, platforms, updates };
@@ -150,29 +195,44 @@ async function main() {
   const key = env.FIRMWARE_SIGNING_KEY;
   delete env.FIRMWARE_SIGNING_KEY;
   check(key, 'Configure FIRMWARE_SIGNING_KEY before publishing');
-  const candidate = host ? desktop(src, version, commit, env.HOST_IMAGE_DIGEST, key)
-    : firmware(product, src, tag, commit, key);
-  const catalog = {};
-  for (const name of targets) {
-    const current = await read(fw + '/' + name + '/latest.json');
-    verifyRelease(name, current, fw);
-    catalog[name] = current;
-  }
+  const stage = env.DESKTOP_PLATFORM;
+  if (host) check(stage === 'windows' || stage === 'macos', 'Missing desktop platform');
   let app = await read(desk + '/manifest.json');
   checkHost(app);
-  check(canAdvance(host ? app : catalog[product], candidate.latest), 'Refusing a downgrade or conflicting version');
+  const candidate = host ? desktop(src, version, commit, env.HOST_IMAGE_DIGEST, key, undefined, stage, app)
+    : firmware(product, src, tag, commit, key);
+  if (host && stage === 'windows' && app.version === version &&
+      app.platforms['mac-arm64'].version === version) {
+    // Replaying the Windows job after Mac caught up must never replace
+    // the original immutable, Windows-first snapshot.
+    console.log('Both platforms already published for', version);
+    return;
+  }
+  const catalog = {};
+  const macOnly = host && stage === 'macos';
+  if (!macOnly) {
+    for (const name of targets) {
+      const current = await read(fw + '/' + name + '/latest.json');
+      verifyRelease(name, current, fw);
+      catalog[name] = current;
+    }
+  }
   if (host) app = candidate.latest;
-  else catalog[product] = candidate.latest;
+  else {
+    check(canAdvance(catalog[product], candidate.latest), 'Refusing a downgrade or conflicting version');
+    catalog[product] = candidate.latest;
+  }
   if (env.DRY_RUN === '1') return console.log('Validated', product, candidate.latest.version);
   check(env.GITHUB_ACTIONS === 'true' && env.GITHUB_EVENT_NAME === 'push' && env.GITHUB_REF_TYPE === 'tag',
     'Production publication requires a tag workflow');
   const subdir = host ? 'desktop' : 'firmware/' + product;
   const base = host ? desk : fw + '/' + product;
   // Keep the signed record usable for recovery after the next feed change.
-  const immutable = { ...candidate.assets, ['release-v' + candidate.latest.version + '.json']: json(candidate.latest) };
+  const suffix = host && stage === 'windows' ? '-windows' : '';
+  const immutable = { ...candidate.assets, ['release-v' + candidate.latest.version + suffix + '.json']: json(candidate.latest) };
   send(subdir, immutable, true);
   await verifyRemote(base, immutable);
-  if (host) {
+  if (host && !macOnly) {
     const [repo, sha] = app.image.split('@');
     const inspect = ref => execFileSync('docker', ['buildx', 'imagetools', 'inspect', ref], { encoding: 'utf8' });
     const info = inspect(app.image);
@@ -188,6 +248,7 @@ async function main() {
   }
   send(subdir, candidate.feeds, false);
   await verifyRemote(base, candidate.feeds);
+  if (macOnly) return;
   const index = {}, summary = {host_current_version: app.version};
   for (const [name, entry] of Object.entries(catalog)) {
     index[name] = { version: Number(entry.version), link: entry.link };

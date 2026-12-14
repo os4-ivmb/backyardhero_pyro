@@ -2,11 +2,10 @@
 // pipeline publishes to the static site (.github/scripts/publish_desktop.sh).
 // Shape of the remote file:
 //
-//   { "version": "0.27.0",
-//     "updated": "2026-06-18T12:00:00Z",
+//   { "version": "0.43.0",
 //     "platforms": {
-//       "win-x64":   { "file", "link", "size" },
-//       "mac-arm64": { "file", "link", "size" }, ... } }
+//       "win-x64":   { "version": "0.43.0", "commit", "file", "link", "size" },
+//       "mac-arm64": { "version": "0.42.2", "commit", "file", "link", "size" } }, ... }
 //
 // Mirrors firmwareLatest.js: fetch on the host (no CORS), cache in-process
 // with a TTL, and stay offline-safe -- a failed refresh falls back to the
@@ -37,8 +36,12 @@ async function fetchManifest() {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     trust.verifyHost(data);
-    const version = data && typeof data.version === 'string' ? data.version : null;
-    if (!version) throw new Error('malformed manifest.json');
+    // The host/Docker release may already be ahead of Apple silicon.
+    // Older signed manifests use the same version for both platforms.
+    const version = process.platform === 'darwin'
+      ? data.platforms?.['mac-arm64']?.version ?? data.version
+      : data.version;
+    if (typeof version !== 'string' || !version) throw new Error('malformed manifest.json');
     return {
       version,
       platforms: (data && data.platforms) || {},

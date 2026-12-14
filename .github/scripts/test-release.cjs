@@ -60,21 +60,39 @@ async function testFirmware() {
   checkPi(latest, src);
 }
 
+function testDesktopWorkflow() {
+  const yaml = require('yaml');
+  const file = path.join(__dirname, '../workflows/build-host-image.yml');
+  const { jobs } = yaml.parse(fs.readFileSync(file, 'utf8'));
+  // A queued Mac runner must never be a prerequisite of the initial release.
+  const prerequisites = name => {
+    const needs = [jobs[name].needs ?? []].flat();
+    return new Set(needs.flatMap(job => [job, ...prerequisites(job)]));
+  };
+  assert.deepEqual(prerequisites('publish'), new Set(['build', 'windows']));
+  assert.deepEqual(prerequisites('publish-mac'), new Set(['build', 'windows', 'publish', 'macos']));
+  assert.equal(jobs.windows.with.platform, 'windows');
+  assert.equal(jobs.macos.with.platform, 'macos');
+  assert.equal(jobs.publish.with.platform, 'windows');
+  assert.equal(jobs['publish-mac'].with.platform, 'macos');
+}
+
 function testDesktop() {
+  testDesktopWorkflow();
   const version = '1.2.3';
   const build = (image = 'os4ivmb/backyardhero@sha256:' + '1'.repeat(64)) =>
     desktop(tmp, version, commit, image, key, pub);
   for (const invalid of ['', 'os4ivmb/backyardhero@', 'os4ivmb/backyardhero:latest']) {
     assert.throws(() => build(invalid), /host image digest/);
   }
-  const fixture = (name, extensions) => {
+  const fixture = (name, extensions, v = version) => {
     const files = extensions.map(ext => {
-      const url = 'Backyard Hero-' + version + '-arm64.' + ext;
+      const url = ext === 'exe' ? 'Backyard Hero Setup ' + v + '.exe' : 'Backyard Hero-' + v + '-arm64.' + ext;
       const data = Buffer.from(url);
       fs.writeFileSync(path.join(tmp, url), data);
       return { url, size: data.length, sha512: crypto.createHash('sha512').update(data).digest('base64') };
     });
-    fs.writeFileSync(path.join(tmp, name), JSON.stringify({ version, files, path: files.at(-1).url, sha512: files.at(-1).sha512 }));
+    fs.writeFileSync(path.join(tmp, name), JSON.stringify({ version: v, files, path: files.at(-1).url, sha512: files.at(-1).sha512 }));
   };
   fixture('latest.yml', ['exe']);
   assert.throws(build);
@@ -109,6 +127,82 @@ function testDesktop() {
   assert.throws(() => checkHost({ ...latest, image: 'other' }, pub));
   fs.appendFileSync(Object.values(assets)[0], 'bad');
   assert.throws(build, /digest/);
+
+  // Start with the original shared-version record and no Mac build.
+  const sign = fields => {
+    const payload = JSON.stringify(fields);
+    return { ...fields, payload, signature: crypto.sign(null, Buffer.from(payload), pair.privateKey).toString('base64') };
+  };
+  const old = JSON.parse(latest.payload);
+  for (const entry of Object.values(old.platforms)) {
+    delete entry.version;
+    delete entry.commit;
+  }
+  const legacy = sign(old);
+  const win = 'win-x64', mac = 'mac-arm64';
+  const next = '1.2.4', sha = 'a'.repeat(40), image = 'os4ivmb/backyardhero@sha256:' + '2'.repeat(64);
+  const promote = (stage, current, v = next, revision = sha, digest = image) =>
+    desktop(tmp, v, revision, digest, key, pub, stage, current);
+  const info = (release, platform) => ({ version: release.platforms[platform].version ?? release.version,
+    ...release.updates[platform] });
+  assert.equal(checkUpdate(legacy, info(legacy, mac), mac, pub), old.platforms[mac].link);
+  fs.unlinkSync(path.join(tmp, 'latest-mac.yml'));
+  fixture('latest.yml', ['exe'], next);
+  const windows = promote('windows', legacy);
+  const mixed = windows.latest;
+  assert.deepEqual(Object.keys(windows.feeds), ['latest.yml', 'manifest.json']);
+  assert.deepEqual(Object.keys(windows.assets), [mixed.platforms[win].file]);
+  assert.deepEqual(mixed.platforms[mac], { ...old.platforms[mac], version, commit });
+  assert.deepEqual(mixed.updates[mac], old.updates[mac]);
+  assert.equal(mixed.version, next);
+  assert.equal(mixed.image, image);
+  assert.equal(mixed.platforms[win].commit, sha);
+  assert.equal(checkUpdate(mixed, info(legacy, mac), mac, pub), old.platforms[mac].link);
+  assert.equal(checkUpdate(mixed, info(mixed, win), win, pub), mixed.platforms[win].link);
+  assert.throws(() => checkUpdate(mixed, { ...info(legacy, mac), version: next }, mac, pub));
+  assert.throws(() => checkUpdate(mixed, info(legacy, win), win, pub));
+  const mixedPage = sync(page, mixed, sha, next);
+  assert.ok(mixedPage.includes(version + ' for Mac') && mixedPage.includes('Setup ' + next));
+  checkPi(mixed, tmp);
+  assert.deepEqual(promote('windows', mixed).latest, mixed);
+  assert.throws(() => promote('windows', { ...legacy, signature: 'invalid' }), /signature/);
+  assert.throws(() => promote('windows', mixed, version), /downgrade/);
+  assert.throws(() => promote('macos', legacy), /does not match/);
+  assert.throws(() => promote('macos', mixed, next, commit), /does not match/);
+  assert.throws(() => promote('macos', mixed, next, sha, old.image), /does not match/);
+
+  // Even a newly signed feed cannot replace an existing version's bytes.
+  const conflict = JSON.parse(mixed.payload);
+  conflict.updates[win].files[0].sha512 = 'different';
+  assert.throws(() => promote('windows', sign(conflict)), /Conflicting installer/);
+  const invalid = JSON.parse(mixed.payload);
+  invalid.platforms[mac].commit = sha;
+  invalid.platforms[mac].version = '1.2.5';
+  invalid.platforms[mac].file = invalid.platforms[mac].file.replace(version, '1.2.5');
+  assert.throws(() => promote('windows', sign(invalid)), /Inconsistent/);
+
+  fixture('latest.yml', ['exe'], '1.2.5');
+  const newer = promote('windows', mixed, '1.2.5', 'b'.repeat(40)).latest;
+  assert.deepEqual(newer.platforms[mac], mixed.platforms[mac]);
+  assert.throws(() => promote('macos', newer), /does not match/);
+
+  // Catch-up consumes only the Mac artifact and preserves Windows/Docker.
+  fs.unlinkSync(path.join(tmp, 'latest.yml'));
+  fixture('latest-mac.yml', ['dmg', 'zip'], next);
+  const caughtUp = promote('macos', mixed);
+  const current = caughtUp.latest;
+  assert.deepEqual(Object.keys(caughtUp.feeds), ['latest-mac.yml', 'manifest.json']);
+  assert.deepEqual(Object.keys(caughtUp.assets).map(name => path.extname(name)), ['.dmg', '.zip']);
+  assert.deepEqual(current.platforms[win], mixed.platforms[win]);
+  assert.deepEqual(current.updates[win], mixed.updates[win]);
+  assert.equal(current.image, mixed.image);
+  assert.equal(current.platforms[mac].version, next);
+  assert.equal(current.platforms[mac].commit, sha);
+  assert.equal(checkUpdate(current, info(current, mac), mac, pub), current.platforms[mac].link);
+  assert.throws(() => checkUpdate(current, info(legacy, mac), mac, pub));
+  assert.ok(sync(mixedPage, current, sha, next).includes(next + ' for Mac'));
+  assert.deepEqual(promote('macos', current).latest, current);
+  checkPi(current, tmp);
 }
 
 (async () => {

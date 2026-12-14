@@ -1,0 +1,41 @@
+name: Update installer wiki
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+jobs:
+  wiki:
+    concurrency:
+      group: desktop-installer-wiki
+      cancel-in-progress: false
+    name: Update wiki installer links
+    if: github.event_name == 'push' && github.repository == 'os4-ivmb/backyardhero_pyro'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Sync links from the signed public release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          DESKTOP_BASE_URL: ${{ vars.DESKTOP_DOWNLOAD_BASE_URL }}
+        run: |
+          set -euo pipefail
+          wiki="$RUNNER_TEMP/wiki"
+          page=Host-Installer-Downloads.md
+          git clone --depth 1 "https://github.com/$GITHUB_REPOSITORY.wiki.git" "$wiki"
+          node .github/scripts/update-installer-wiki.cjs "$wiki/$page"
+          if git -C "$wiki" diff --quiet -- "$page"; then exit 0; fi
+          git -C "$wiki" -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Update desktop installers to v$VERSION" -- "$page"
+          git -C "$wiki" -c credential.helper='!gh auth git-credential' push origin HEAD

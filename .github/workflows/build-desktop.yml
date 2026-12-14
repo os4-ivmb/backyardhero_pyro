@@ -9,37 +9,26 @@ name: Build desktop installers
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
 
 jobs:
   build:
-    name: ${{ matrix.label }}
+    name: ${{ matrix.os == 'macos-15' && 'macOS (arm64)' || 'Windows (x64)' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # macos-14 was retired (jobs fail instantly with "configuration
-          # 'macos-14-arm64-us-default' is not supported"). macos-15 is the
-          # arm64 image; don't use macos-latest, it moves without warning.
-          - os: macos-15
-            label: macOS (arm64)
-            ebflags: --mac --arm64
-          # No macOS x64 (Intel) leg. The only GitHub Intel image left
-          # (macos-15-intel, retiring ~Aug 2027) has no prebuilt
-          # llvmlite/numba wheel for the embedded x86_64 Python, so the
-          # librosa audio stack falls back to a from-source llvmlite build
-          # that needs an LLVM toolchain the runner doesn't provide -- it
-          # fails at the cmake step. Apple Silicon covers modern Macs;
-          # revisit only if Intel support is actually needed (would require
-          # provisioning LLVM, or dropping the audio stack for that arch).
-          # Pinned to windows-2022 (VS 2022 / v17). windows-latest moved to
-          # Windows 2025, which ships VS "v18"; the node-gyp 10.1.0 bundled
-          # with Node 20 can't parse it (ERR_CHILD_PROCESS_STDIO_MAXBUFFER
-          # while probing, then "could not find Visual Studio 2017 or newer"),
-          # breaking the better-sqlite3 native build. VS2022 is handled fine.
-          - os: windows-2022
-            label: Windows (x64)
-            ebflags: --win --x64
+        # The host calls this once per platform so queueing one cannot
+        # block the other. Manual installer builds still build both.
+        # Pin Apple silicon (no llvmlite wheel for Intel Macs) and VS
+        # 2022 (the bundled node-gyp cannot detect VS 18).
+        os: >-
+          ${{ fromJSON(inputs.platform == 'windows' && '["windows-2022"]' ||
+                      inputs.platform == 'macos' && '["macos-15"]' ||
+                      '["windows-2022","macos-15"]') }}
 
     defaults:
       run:
@@ -120,7 +109,7 @@ jobs:
           if [[ "$RUNNER_OS" == macOS && -z "${CSC_LINK:-}" ]]; then
             extra+=(-c.mac.sign=./scripts/sign-adhoc.cjs)
           fi
-          npx electron-builder ${{ matrix.ebflags }} "${extra[@]}" --publish never
+          npx electron-builder ${{ runner.os == 'macOS' && '--mac --arm64' || '--win --x64' }} "${extra[@]}" --publish never
 
       - name: Verify Mac app signature in the installer ZIP
         if: runner.os == 'macOS'
