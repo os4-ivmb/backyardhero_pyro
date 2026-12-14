@@ -20,6 +20,7 @@ const BACKUP_SNIPPET = [
   'src = sqlite3.connect(sys.argv[1])',
   'dst = sqlite3.connect(sys.argv[2])',
   'src.backup(dst)',
+  'if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok": raise RuntimeError("Backup integrity check failed")',
   'dst.close()',
   'src.close()',
 ].join('\n');
@@ -106,7 +107,7 @@ async function prepareUpgrade({ dataDir, version, pythonBin, log = () => {} }) {
     log(`upgrade: database backed up to ${path.basename(dst)}`);
   } else {
     result.error = r.error;
-    log(`upgrade: database backup FAILED (${r.error}); starting anyway`);
+    log(`upgrade: database backup FAILED (${r.error})`);
   }
   return result;
 }

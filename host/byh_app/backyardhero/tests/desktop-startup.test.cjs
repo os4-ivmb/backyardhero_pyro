@@ -120,7 +120,7 @@ test('upgrade: backs up the database once per version change, refuses silently o
   }
 });
 
-test('upgrade: a failed backup does not block start-up', async () => {
+test('upgrade: backup failure is reported to the startup caller', async () => {
   const dir = tmpdir();
   fs.writeFileSync(path.join(dir, 'backyardhero.db'), 'not a database');
   try {

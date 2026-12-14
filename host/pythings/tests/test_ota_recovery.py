@@ -1,0 +1,197 @@
+"""Exercise the real driver thread and wire parser with an in-memory dongle."""
+import hashlib
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pc_daemon"))
+from protocol_handler import OtaFlashDriver as ota  # noqa: E402
+
+
+def image(size=580):
+    data = bytearray(size)
+    data[0] = 0xE9
+    data[32:36] = ota.ESP_APP_DESC_MAGIC.to_bytes(4, "little")
+    data[48:59] = b"byh-omni 48"
+    data[80:88] = b"byh_omni"
+    return bytes(data)
+
+
+@pytest.fixture
+def link(modules, monkeypatch):
+    cls = modules[0].BYHProtocolHandler
+    monkeypatch.setattr(cls, "load_initial_receiver_cfg", lambda self: None)
+    parent = SimpleNamespace(mark_state_dirty=lambda: None, debug_mode=False,
+                             write_error=lambda msg: None, send_serial_command=lambda cmd: None,
+                             queue_receiver_metadata=lambda *args: None)
+    handler = parent.protocol_handler = cls(parent)
+    handler.receivers = {"RX1": {"status": {"fwVersion": 46}}}
+    monkeypatch.setattr(ota, "NACK_BACKOFF_S", 0)
+    monkeypatch.setattr(ota, "POST_DONE_VERIFY_TIMEOUT_S", 0.02)
+    return handler
+
+
+def run(link, intercept, size=580):
+    driver = link.ota_driver
+    commands = []
+
+    def send(line):
+        cmd, *args = line.split()
+        commands.append(cmd)
+        if intercept(cmd, *args):
+            return
+        if cmd == "flash_begin":
+            link.process_serial_in('{"type":"ota","ident":"RX1","phase":"begin_ok"}')
+        elif cmd in ("flash_data", "flash_recover"):
+            idx = int(args[0])
+            link.process_serial_in(f"OA {idx} 2 {min((idx + 1) * 29, size)} 1")
+        elif cmd == "flash_end":
+            link.process_serial_in('{"type":"ota","phase":"end_sent"}')
+            link.process_serial_in('{"type":"ota","phase":"done","ident":"RX1"}')
+        elif cmd == "rxcfg":
+            link.parent.protocol_handler.process_serial_in('{"type":"rxcfg","i":"RX1","fw":48,"bt":1,"rd":0}')
+
+    link.parent.send_serial_command = send
+    data = image(size)
+    expected = dict(ident="RX1", version=48, product="omni", radio=0,
+                    role="receiver", sha256=hashlib.sha256(data).hexdigest())
+    ok, why = driver.start_job("RX1", data, expected_project="byh_omni",
+                               target_radio=ota.RADIO_NRF24, expected=expected)
+    assert ok, why
+    driver._thread.join(timeout=5)
+    assert not driver._thread.is_alive()
+    return driver.snapshot(), commands
+
+
+@pytest.mark.parametrize("size", [395040, 1063248])
+def test_lost_ack_at_midpoint_and_retry(link, monkeypatch, size):
+    monkeypatch.setattr(ota, "CHUNK_ACK_TIMEOUT_S", 0.005)
+    midpoint = (size // 29) // 2
+    seen = []
+
+    def drop(cmd, *args):
+        if cmd == "flash_data":
+            idx = int(args[0])
+            seen.append(idx)
+            if idx == midpoint and len(seen) == midpoint + 1:
+                # A heartbeat can count duplicate ACKs. It can never
+                # substitute for the individual reply or skip a chunk.
+                link.process_serial_in(f"OS 25000 25000 5 {idx} 0 1 1")
+                link.process_serial_in(f"OA {idx - 1} 2 0 1")
+                return True
+
+    state, commands = run(link, drop, size)
+    expected = list(range((size + 28) // 29))
+    assert seen == expected[:midpoint + 1] + expected[midpoint:]
+    assert state["phase"] == "done" and state["verified"]
+    assert state["chunks_retried"] == state["serial_dropped"] == 1
+    assert state["progress_pct"] == 100 and state["bytes_acked"] == size
+    assert commands.count("flash_end") == 1 and "flash_abort" not in commands
+
+
+@pytest.mark.parametrize("stage", ["flash_begin", "flash_data", "flash_end"])
+def test_silence_releases_session_before_retry(link, monkeypatch, stage):
+    for name in ("BEGIN_TIMEOUT_S", "DONGLE_SILENCE_ABORT_S", "REJOIN_DEADLINE_S"):
+        monkeypatch.setattr(ota, name, 0.02)
+    monkeypatch.setattr(ota, "CHUNK_ACK_TIMEOUT_S", 0.03)
+
+    def drop(cmd, *args):
+        if cmd == "flash_abort":
+            assert link.ota_driver.is_busy()
+        return cmd == stage and (stage != "flash_data" or args[0] == "10")
+
+    state, commands = run(link, drop)
+    assert state["phase"] == "error"
+    assert commands[-1] == "flash_abort" and commands.count("flash_abort") == 1
+    # The prior abort's acknowledgment can arrive after a new submission.
+    def late_abort(cmd, *args):
+        if cmd == "flash_begin":
+            link.process_serial_in('{"type":"ota","phase":"aborted"}')
+
+    state, commands = run(link, late_abort)
+    assert state["verified"] and "flash_abort" not in commands
+
+
+@pytest.mark.parametrize("response", [
+    "CV flash_data: not in OTA stream phase",
+    '{"type":"ota","phase":"error","err":"stream_timeout"}',
+    "ON 10 0 0 0 0 9 290 1",
+])
+def test_dongle_left_session(link, response):
+    def reject(cmd, *args):
+        if cmd == "flash_data" and args[0] == "10":
+            link.process_serial_in(response)
+            return True
+
+    state, commands = run(link, reject)
+    assert state["phase"] == "error" and state["progress_pct"] == 50
+    assert commands[-1] == "flash_data" and not state["chunks_retried"]
+
+
+def test_pongs_do_not_keep_stalled_session_alive(link, monkeypatch):
+    # Advance monotonic time by 4s per unsuccessful attempt.
+    now = 50.0
+    monkeypatch.setattr(ota, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: 0))
+
+    def stuck(cmd, *args):
+        nonlocal now
+        if cmd == "flash_ping":
+            link.process_serial_in("OP 123 18 10 8 9 2")
+        if cmd in ("flash_data", "flash_recover") and args[0] == "10":
+            now += 4
+            link.process_serial_in("OS 18 10 8 9 290 1 2")
+            link.process_serial_in("ON 10 0 0 0 0 9 290 0")
+            return True
+
+    state, commands = run(link, stuck)
+    assert "no chunk progress" in state["error"]
+    assert "flash_recover" in commands and commands[-1] == "flash_abort"
+    assert state["progress_pct"] == 50 and state["serial_dropped"] == 2
+
+
+def test_abort_during_recovery_never_sends_a_late_replay(link):
+    def cancel(cmd, *args):
+        if cmd == "flash_ping":
+            assert link.ota_driver.abort()[0]
+        if cmd == "flash_data" and args[0] == "10":
+            link.process_serial_in("ON 10 0 0 0 0 9 290 0")
+            return True
+
+    state, commands = run(link, cancel)
+    assert state["phase"] == "aborted"
+    assert commands[-2:] == ["flash_ping", "flash_abort"]
+    assert commands.count("flash_abort") == 1
+
+
+def test_busy_begin_does_not_abort_another_session(link):
+    def busy(cmd, *args):
+        if cmd == "flash_begin":
+            link.process_serial_in("CV BUSY OTA")
+            return True
+
+    state, commands = run(link, busy)
+    assert state["phase"] == "error" and commands == ["flash_begin"]
+
+
+def test_handler_swap_keeps_the_active_job(link):
+    def reconnect(cmd, *args):
+        if cmd == "flash_data" and args[0] == "10":
+            replacement = type(link)(link.parent)
+            replacement.receivers = link.receivers
+            link.parent.protocol_handler = replacement
+            assert replacement.ota_driver is link.ota_driver
+            assert replacement.dongle_flash_driver is link.dongle_flash_driver
+            assert replacement.ota_driver.is_busy()
+            replacement.process_serial_in("OA 10 2 319 1")
+            return True
+
+    state, _ = run(link, reconnect)
+    assert state["verified"]
+
+
+def test_usb_update_blocks_receiver_ota(link, monkeypatch):
+    monkeypatch.setattr(link.dongle_flash_driver, "is_busy", lambda: True)
+    ok, reason = link.start_ota_flash("RX1", "unused")
+    assert not ok and "USB" in reason

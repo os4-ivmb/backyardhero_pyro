@@ -9,12 +9,12 @@ Pis and on generic Ubuntu/Debian with minor variations.
 | File | What it does |
 | --- | --- |
 | `install.sh` | One-shot bare-OS installer. Installs Docker, hostapd, dnsmasq, udev rules, the dongle stable symlink, the `byh-host` systemd unit, WiFi AP, NAT for AP clients. |
-| `update.sh` | One-button update: `git pull` + `docker compose pull` + re-run `install.sh` + restart `byh-host`. The day-to-day "bring me up to latest". |
+| `update.sh` | Verifies the signed release, fast-forwards to the release commit, pulls its exact image, backs up data and waits for health after restart. |
 | `start.sh` | Prod launcher (invoked by the systemd unit). Brings up the host-side TCP-to-serial bridge + the Docker stack via `docker-compose.yml`. |
 | `start-dev.sh` | Dev launcher. Same as `start.sh` but builds the image locally and bind-mounts source for hot reload. |
-| `docker-compose.yml` | Prod compose: pulls `os4ivmb/backyardhero:latest`, binds host ports 80+1776+8090, wires `host.docker.internal` for the bridge, tolerant of being offline. |
+| `docker-compose.yml` | Prod compose: uses the pinned image after the first update, binds host ports 80+1776+8090, wires `host.docker.internal` for the bridge, tolerant of being offline. |
 | `docker-compose-dev.yml` | Dev compose: builds locally, bind-mounts source. Same port + extra_hosts behavior as prod. |
-| `update_dongle.sh` | One-button "pull latest -> build -> flash" for the ESP32-S2 dongle plugged into the Pi. |
+| `update_dongle.sh` | Downloads and verifies a signed dedicated-base package before stopping the service. Use `--from-source` for a development build. |
 
 ## First-time install
 
@@ -62,7 +62,7 @@ sudo /opt/backyardhero/host/run/pi/update.sh
 # Pull a newer image only (skip git + install steps):
 sudo /opt/backyardhero/host/run/pi/update.sh --no-source --no-install
 
-# Flash the dongle from this Pi (pull latest firmware -> build -> flash):
+# Flash the dongle from this Pi (signed package, requires OpenSSL 3+):
 sudo /opt/backyardhero/host/run/pi/update_dongle.sh
 ```
 

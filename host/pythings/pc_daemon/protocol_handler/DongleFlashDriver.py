@@ -1,4 +1,8 @@
-"""Dongle flash driver -- the daemon's view of a UI-driven dongle update.
+"""Host USB flash driver for the base and separately selected receivers.
+
+Receiver jobs have an independent status snapshot and a distinct start URL
+so an older bridge cannot silently flash the base. Both use the same bridge
+job slot. The bridge verifies a receiver over USB, never via base telemetry.
 
 Where the receiver-OTA flow streams chunks over RF (driven by
 OtaFlashDriver in this same package), the dongle update is fundamentally
@@ -36,6 +40,8 @@ from typing import Optional
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
+from .firmware_confirmation import check_staged, confirm
+
 
 # Where to find the host-side bridge's flasher endpoint. host.docker.internal
 # resolves to the host loopback inside docker (Docker Desktop on Mac/Win does
@@ -72,6 +78,7 @@ ACTIVE_PHASES = frozenset({
     "verifying",
     "rebooting",
     "needs_manual_reset",
+    "provisioning",
 })
 
 
@@ -89,7 +96,9 @@ class DongleFlashDriver:
         /flash_dongle/status response, embedded in fw_state.dongle_ota.
     """
 
-    def __init__(self, parent):
+    def __init__(self, parent, *, receiver=False):
+        self.receiver = receiver
+        self._endpoint = "/flash_receiver" if receiver else "/flash_dongle"
         self.parent = parent  # FireworkDaemon
         self._lock = threading.Lock()
         # Last snapshot we got from the bridge. None until the first
@@ -171,6 +180,7 @@ class DongleFlashDriver:
         mode: str,
         files: dict[str, str],
         file_names: dict[str, str],
+        expected: Optional[dict] = None,
     ) -> tuple[bool, str]:
         """Submit a fresh dongle flash job.
 
@@ -194,6 +204,19 @@ class DongleFlashDriver:
         # Windows -- a path like /tmp/ota_staging/.../app.bin resolves to a
         # different place (or nowhere) for the native bridge. Shipping the
         # bytes makes the flow filesystem-agnostic across every platform.
+        running = getattr(self.parent, "dongle_fw_version", None)
+        if self.receiver:
+            if not expected or expected.get("role") != "receiver_usb" or not expected.get("port"):
+                return False, "Missing USB receiver target."
+            offsets = {"0x10000", "0xe000"}
+            if mode == "full":
+                offsets.update(("0x1000", "0x8000"))
+            if set(files) != offsets or set(expected.get("digests", {})) != offsets:
+                return False, "Unexpected staged receiver files."
+        elif expected is not None:
+            offsets = {"0x10000", "0xe000"} if expected["product"] == "omni" else {"0x10000"}
+            if set(files) != offsets:
+                return False, "Unexpected staged base files."
         files_payload = {}
         for offset, path in files.items():
             try:
@@ -201,15 +224,23 @@ class DongleFlashDriver:
                     content = fh.read()
             except OSError as e:
                 return False, f"could not read staged firmware {path}: {e}"
+            key = "boot_sha256" if offset == "0xe000" else "sha256"
+            if self.receiver:
+                if not check_staged(expected["digests"], content, offset):
+                    return False, "Staged receiver file digest changed."
+            elif expected is not None and not check_staged(expected, content, key):
+                return False, "Staged base file digest changed."
             files_payload[offset] = {
                 "name": file_names.get(offset, os.path.basename(path)),
                 "content_b64": base64.b64encode(content).decode("ascii"),
             }
 
         body = {"mode": mode, "files": files_payload}
+        if self.receiver:
+            body["expected"] = expected
 
         try:
-            resp = self._http_post("/flash_dongle", body)
+            resp = self._http_post(self._endpoint, body)
         except DongleFlashHTTPError as e:
             self._set_driver_error(str(e))
             return False, str(e)
@@ -222,6 +253,7 @@ class DongleFlashDriver:
         with self._lock:
             self._snapshot = {
                 "phase": "preparing",
+                "expected": expected,
                 "job_id": job_id,
                 "overall_pct": 0,
                 "current_offset": None,
@@ -241,6 +273,8 @@ class DongleFlashDriver:
                 "total_bytes": sum(_safe_size(p) for p in files.values()),
             }
             self._driver_error = None
+            self._expected = expected
+            self._running = running
             self._active_job_id = job_id
             self._job_started_ms = int(time.time() * 1000)
             self._stop_poll.clear()
@@ -275,8 +309,12 @@ class DongleFlashDriver:
 
     def abort(self) -> tuple[bool, str]:
         try:
-            self._http_post("/flash_dongle/abort", {})
+            self._http_post(self._endpoint + "/abort", {"job_id": self._active_job_id})
         except DongleFlashHTTPError as e:
+            if self.receiver:
+                # Keep polling a receiver until the bridge confirms the stop.
+                self._set_driver_error(str(e))
+                return False, str(e)
             # Even on HTTP failure, mark the local snapshot aborted so
             # the UI unblocks. The poll loop will clean up.
             self._set_driver_error(str(e))
@@ -354,21 +392,28 @@ class DongleFlashDriver:
                 # idle but last matches our active job id (so the
                 # UI still sees the final 100% snapshot once the
                 # bridge has cleared its current_job slot).
-                phase = snap.get("phase")
+                current = dict(snap.get("last") or {}) if snap.get("phase") == "idle" else dict(snap)
+                current.pop("last", None)
+                if current.get("job_id") != self._active_job_id:
+                    raise RuntimeError("Bridge job changed. Update unconfirmed.")
+                current["expected"] = self._expected
+                if current.get("phase") == "done" and self.receiver:
+                    identity = current.get("identity")
+                    requested = self._expected.get("identity")
+                    if not identity or (requested and identity != requested):
+                        raise RuntimeError("USB identity not confirmed.")
+                    current["verified"] = True
+                elif current.get("phase") == "done":
+                    with self._lock:
+                        self._snapshot = {**current, "phase": "verifying"}
+                    self.parent.mark_state_dirty()
+                    result = confirm(self._expected, self._running,
+                                     lambda: getattr(self.parent, "base_firmware_report", None))
+                    current.update(result)
+                    current["phase"] = "done" if result["verified"] else "error"
+                    current["ended_ms"] = int(time.time() * 1000)
                 with self._lock:
-                    if phase == "idle" and snap.get("last"):
-                        last = snap.get("last") or {}
-                        if last.get("job_id") == self._active_job_id:
-                            self._snapshot = last
-                        else:
-                            self._snapshot = {**(self._snapshot or {}), "phase": "idle"}
-                    else:
-                        # Drop the bridge's `last` field from our local
-                        # snapshot -- it's only useful as a fallback,
-                        # and the UI doesn't render it.
-                        snap_copy = dict(snap)
-                        snap_copy.pop("last", None)
-                        self._snapshot = snap_copy
+                    self._snapshot = current
 
                 try:
                     self.parent.mark_state_dirty()

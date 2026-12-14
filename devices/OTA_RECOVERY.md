@@ -1,0 +1,35 @@
+# Receiver OTA recovery audit
+
+December 14, 2026 · USB base with nRF24 · Dedicated and Omni dongle roles
+
+The reported failure was a stalled transfer around 40–60% followed by a dongle that appeared locked. No local log captured the failing transfer. The following failures were reproduced in software or identified in the source. The exact trigger on the physical unit is still open.
+
+## What can happen midway
+
+| Finding | Effect | Change |
+| --- | --- | --- |
+| The USB watchdog saved `millis() \| 1` and used zero as a sentinel. | A dropped reply at tick 60,000 stored 60,001. A check during the same tick read 4,294,967,295 ms elapsed and immediately restarted both simulated dongles. A reboot discards the OTA session. | Store the actual tick and the blocked write size separately. Require eight seconds of persistent blockage with the port open. |
+| Polling paused during OTA while expiry and its serial log messages continued. | The daemon default of 30 s is clamped to 60 s by the dongle. A long update could remove every registered receiver and generate a burst of USB output. The active transfer has its own target, so pruning alone does not prove it stopped the transfer. | Suspend expiry during OTA and allow one inactivity interval after polling resumes. Leave real contact times unchanged. |
+| Compact ACKs checked USB space, while GPIO heartbeats and OTA lifecycle messages could block. | The installed ESP32-S2 core has a 64-byte CDC transmit buffer. Its write loop can spin while connected with no room. GPIO updates continue about every ten seconds. | Bound these JSON writes during OTA, delimit partial lines and count dropped output. Re-ack an identical nRF24 retry from cache without advancing progress twice. Reject truncated chunks before transmission. |
+| A responsive dongle had no deadline for streaming. | Losing the host, its abort, the initial reply or the final command could leave the main loop running forever with polling paused. Heartbeats and pongs alone could also keep the host retrying after an error. | End streaming after 30 s without a new chunk. Use elapsed monotonic time for streaming and rejoin. The host also stops after 20 s of dongle silence and attempts cleanup before accepting a retry. |
+
+An example illustrates why elapsed time matters. The checked-in 1,063,248-byte dual-radio Omni image takes 36,664 chunks on nRF24. At a simulated 3 ms per chunk, a 60-second expiry falls near 55%. This is a timing example. It does not establish the actual throughput, expiry setting or cause of the field failure.
+
+## How to interpret a recurrence
+
+Capture elapsed time, the last chunk index, the receiver and dongle firmware versions, and the corresponding daemon and bridge log window. The settings panel shows host retries and the last USB drop count received from the dongle. A completely blocked link may prevent the latest count from reaching the host.
+
+- Rising `serial_dropped` shows that the dongle could not deliver complete replies. Older firmware may report cumulative drops across jobs.
+- Repeated `nack` responses with `got_ack=false` and continuing heartbeats show a live serial path with no usable receiver acknowledgment.
+- `stream_timeout` or `no chunk progress` means new data stopped advancing even if other messages continued.
+- `not in OTA stream phase` means the dongle no longer has the expected session. Correlate it with bridge reopen events or a reset. Reopening the port alone does not establish a reset.
+- `rejoin timeout` is a separate phase after the host sent the final command. A timeout cannot establish which image booted.
+
+## Verification and remaining work
+
+- [Firmware simulations](tests/test_dongle_ota.py) compile the C++ handlers from both sketches against a fake serial port, clock and radio. They cover same-tick checks, clock rollover, persistent blockage, interrupted JSON, a lost midpoint ACK, short frames, expiry and abandoned streams.
+- [Host simulations](../host/pythings/tests/test_ota_recovery.py) exercise the worker and serial parser, including silence at each stage, ongoing heartbeats without progress, fatal replies, cancellation during recovery, a handler replacement and a subsequent job.
+- In a separate in-memory run, the actual dedicated v37 and dual-radio Omni v48 app images were replayed with USB replies dropped at 40%, 50% and 60%. Both byte streams matched their source images. Neither image was installed on a device.
+- The dedicated and Omni sketches compiled with the local ESP32 3.1.1 profile and passed the repository's app image checks. No binaries were published.
+
+Physical validation remains outstanding. On an isolated bench with no pyrotechnics or initiators connected, compare elapsed time and chunk index across repeated transfers. Check that a brief reader pause recovers without a reset, an abandoned stream releases the base, and all previously registered receivers return to polling. Hardware USB behavior, radio loss, flash writes and reboot behavior were not exercised by the simulations.

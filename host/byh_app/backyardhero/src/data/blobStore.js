@@ -47,7 +47,7 @@ function createFsBlobStore(kind) {
   const path = require('path');
   const cfg = kindConfig(kind);
 
-  // Under Docker/Pi the app's own public/uploads/<kind> is used (unchanged).
+  // Production Compose sets BYH_DATA_DIR=/data on the persistent mount.
   // In the desktop bundle the app dir is read-only (e.g. inside a macOS
   // .app), so when the supervisor sets BYH_DATA_DIR we store uploads under
   // that writable per-user data dir instead -- the same persistent location

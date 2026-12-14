@@ -420,7 +420,7 @@ function SingleReceiver({
           {fwUpdateAvailable && (
             <span
               className="inline-flex items-center rounded-sm border border-warn/40 bg-warn-bg/60 px-1.5 py-0.5 text-2xs font-medium uppercase tracking-wider text-warn-fg"
-              title={`Firmware v${latestReceiverVersion} available (running v${receiver.fw_version}). Update via OTA in Settings → Debug.`}
+              title={`Firmware v${latestReceiverVersion} available (running v${receiver.fw_version}). Update via OTA in Settings → Flash.`}
             >
               Update v{latestReceiverVersion}
             </span>
@@ -626,7 +626,7 @@ function SingleReceiver({
           {receiver.config_data?.tx_power_dbm != null && (
             <span>
               TX <span className="text-gray-200">
-                {formatTxPower(receiver.radio ?? 0, receiver.config_data.tx_power_dbm)}
+                {formatTxPower(radio ?? 0, receiver.config_data.tx_power_dbm)}
               </span>
             </span>
           )}

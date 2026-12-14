@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   MdOutlineSettingsRemote, MdOutlineBugReport, MdOutlineRocketLaunch,
-  MdOutlineRouter, MdOutlineWifi, MdStorage, MdArrowBack,
+  MdOutlineRouter, MdOutlineWifi, MdStorage, MdArrowBack, MdUsb,
 } from "react-icons/md";
 
 import { Section, Card, CardHeader, Button, cn } from "@/design";
@@ -15,8 +15,7 @@ import DaemonSettings from "../../settings/DaemonSettings";
 import DebugModeToggle from "../../settings/DebugModeToggle";
 import ProtocolConfig from "../../settings/ProtocolConfig";
 import RFScanPanel from "../../settings/RFScanPanel";
-import OtaFlashPanel from "../../settings/OtaFlashPanel";
-import DongleFlashPanel from "../../settings/DongleFlashPanel";
+import FlashSection from "../../settings/FlashSection";
 import ReceiverConfigSettings from "../../settings/ReceiverConfigSettings";
 import DefaultLocationSettings from "../../settings/DefaultLocationSettings";
 import AccessPointSettings from "../../settings/AccessPointSettings";
@@ -27,7 +26,7 @@ import DataSettings from "../../settings/DataSettings";
 // MobileSettingsPanel -- mobile chrome around the existing desktop
 // settings sub-components.
 //
-// The desktop SettingsPanel uses a 6-tab strip + a 2-column grid. We
+// The desktop SettingsPanel uses a tab strip + a 2-column grid. We
 // keep the same sub-component map so behaviour stays identical, but
 // swap the strip for a list-of-sections drilldown:
 //
@@ -55,6 +54,13 @@ const SECTIONS = [
     visible: () => true,
   },
   {
+    key: "flash",
+    label: "Flash",
+    description: "Install receiver firmware over USB or OTA and update the base.",
+    icon: <MdUsb />,
+    visible: (_, caps) => caps?.hardware === true,
+  },
+  {
     key: "network",
     label: "Network",
     description: "WiFi access point + system update.",
@@ -71,7 +77,7 @@ const SECTIONS = [
   {
     key: "debug",
     label: "Debug",
-    description: "Spectrum scan, daemon timing, OTA / base flash.",
+    description: "Spectrum scan and daemon timing.",
     icon: <MdOutlineBugReport />,
     visible: () => true,
   },
@@ -150,12 +156,6 @@ function DebugSection() {
       <SettingCard title="Daemon timing" eyebrow="Network heartbeat">
         <DaemonSettings />
       </SettingCard>
-      <SettingCard title="OTA firmware flash" eyebrow="Receiver update">
-        <OtaFlashPanel />
-      </SettingCard>
-      <SettingCard title="Base firmware update" eyebrow="Host-side flash">
-        <DongleFlashPanel />
-      </SettingCard>
     </div>
   );
 }
@@ -176,6 +176,7 @@ function ShowSection() {
 const SECTION_RENDERERS = {
   dongle: DongleSection,
   receivers: ReceiversSection,
+  flash: FlashSection,
   network: NetworkSection,
   data: DataSection,
   debug: DebugSection,
@@ -184,12 +185,13 @@ const SECTION_RENDERERS = {
 
 export default function MobileSettingsPanel() {
   const host = useAppStore((s) => s.systemConfig?.host);
+  const caps = useAppStore((s) => s.systemConfig?.caps);
   const [active, setActive] = useState(null);
   const [supportOpen, setSupportOpen] = useState(false);
 
   const visibleSections = useMemo(
-    () => SECTIONS.filter((s) => s.visible(host)),
-    [host]
+    () => SECTIONS.filter((s) => s.visible(host, caps)),
+    [host, caps]
   );
 
   // Bounce out of a hidden section if the host info changes mid-session.

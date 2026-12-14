@@ -9,10 +9,8 @@ v10 / receiver FW v15. It runs on its own daemon thread and:
      the dongle and waits for the matching `{"type":"ota","phase":"begin_ok"}`
      event back.
   3. Streams `flash_data <idx> <hex>` lines, one per chunk, paced by the
-     ack/nack stream coming back from the dongle. We send one chunk and
-     wait for its `phase:ack` before sending the next so the dongle's
-     128-deep command queue (which we share with the regular polling
-     path) never sees more than one OTA frame in flight.
+     ack/nack stream coming back from the dongle. Only a matching
+     `phase:ack` allows the next chunk to be sent.
   4. Issues `flash_end` once all chunks are acked, then watches for the
      dongle's `phase:done` (receiver came back online post-reboot) or
      `phase:timeout` (30s expired).
@@ -33,6 +31,8 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
+
+from .firmware_confirmation import check_staged, confirm
 
 # Maximum data bytes per OTA_DATA frame. Must match
 # `OTA_MAX_CHUNK_BYTES` on the dongle (32-byte radio payload minus the
@@ -87,8 +87,8 @@ CHUNK_ACK_TIMEOUT_S = 5.0
 #
 # At each recovery escalation we also send `flash_ping` first to confirm
 # the dongle's main loop is making progress -- if it doesn't reply
-# within PING_TIMEOUT_S we log the wedge but continue retrying (the
-# dongle's hardware watchdog will reset it after 20s as a backstop).
+# within PING_TIMEOUT_S we log the timeout and continue within the
+# overall progress deadline.
 #
 # Receiver tolerates duplicate chunkIdx (silently re-acks) so this is
 # safe even when the chunk got through but its ACK was lost.
@@ -96,12 +96,8 @@ CHUNK_HOST_RETRIES = 12
 NACK_BACKOFF_S = 0.05
 PING_TIMEOUT_S = 1.5
 
-# H3: how many times we'll rewind to the receiver-reported lastChunk+1 and
-# resume a transfer rather than aborting. Each resume covers a whole-chunk
-# retry-budget exhaustion (i.e. a sustained ~5s fade or a dongle reboot
-# mid-stream). The receiver tolerates already-applied chunks (re-acks
-# without re-writing), so resuming is always safe; we just bound it so a
-# truly dead link still terminates instead of looping forever.
+# Bound retries after a whole chunk retry budget is exhausted. A reboot
+# ends the session, since the dongle loses its target and image metadata.
 OTA_MAX_RESUMES = 6
 
 # Map host-attempt index -> recovery level to send. Anything not in this
@@ -119,6 +115,10 @@ RECOVERY_SCHEDULE = {
 # spans that window. We bail the job cleanly so the UI unblocks; the
 # operator can retry once the bridge has reconnected the new device.
 DONGLE_SILENCE_ABORT_S = 20.0
+# A responsive serial link doesn't mean the receiver is still progressing.
+# Both receivers abandon an update after 30s without a new chunk.
+PROGRESS_TIMEOUT_S = 30.0
+BEGIN_TIMEOUT_S = 10.0
 
 # How long the dongle waits post-`flash_end` for the receiver to reboot
 # back onto the standard 250kbps polling. Should match
@@ -145,12 +145,16 @@ ESP_APP_DESC_MAGIC = 0xABCD5432
 ESP_APP_DESC_OFFSET = 0x20
 EXPECTED_PROJECT_NAME = "os4_receiver"
 
-# After the dongle reports `done` (receiver re-answered a poll post-reboot),
-# poll the daemon's per-receiver telemetry this long for the reported FW
-# version to change from the pre-OTA baseline. If it does, the new image is
-# confirmed running ("verified"); if it doesn't, we report UNVERIFIED rather
-# than claiming success.
+# Request a fresh config report after the receiver rejoins.
 POST_DONE_VERIFY_TIMEOUT_S = 8.0
+
+
+class _HostAbort(Exception):
+    pass
+
+
+class _DongleEnded(Exception):
+    """The dongle has already left (or refused) this OTA session."""
 
 
 class OtaPhase(str, Enum):
@@ -179,6 +183,7 @@ class OtaState:
     # a link-quality indicator -- a transfer with chunks_retried >> 0 is
     # working but on a flaky link.
     chunks_retried: int = 0
+    serial_dropped: int = 0  # Last USB drop counter received from the dongle.
     started_ms: Optional[int] = None
     last_event_ms: Optional[int] = None
     error: Optional[str] = None
@@ -193,6 +198,7 @@ class OtaState:
     image_version: Optional[str] = None
     running_version: Optional[int] = None     # receiver fw before OTA
     reported_version: Optional[int] = None    # receiver fw after rejoin
+    expected: Optional[dict] = None
     verified: Optional[bool] = None           # True/False once finalized
 
     def to_dict(self):
@@ -205,6 +211,7 @@ class OtaState:
             "chunks_acked": self.chunks_acked,
             "bytes_acked": self.bytes_acked,
             "chunks_retried": self.chunks_retried,
+            "serial_dropped": self.serial_dropped,
             "started_ms": self.started_ms,
             "last_event_ms": self.last_event_ms,
             "error": self.error,
@@ -217,6 +224,7 @@ class OtaState:
             "running_version": self.running_version,
             "reported_version": self.reported_version,
             "verified": self.verified,
+            "expected": self.expected,
             "progress_pct": (
                 round((self.chunks_acked / self.total_chunks) * 100, 1)
                 if self.total_chunks else 0
@@ -243,25 +251,18 @@ class OtaFlashDriver:
         self.state = OtaState()
         self._lock = threading.Lock()
         self._event_cond = threading.Condition(self._lock)
-        # Append-only event log for the running job. Each entry is the
-        # raw dongle event dict (`{type:ota, phase:..., ...}`); the
-        # driver thread pops from the front.
+        # Replies for the current phase only. Terminal errors are latched
+        # separately so a retry or phase change cannot discard them.
         self._pending_events: list[dict] = []
         self._abort_requested = False
         self._thread: Optional[threading.Thread] = None
         self._image: Optional[bytes] = None
-        # Most recent dongle heartbeat / pong for liveness tracking.
-        # Updated by feed_event() on `OS` and `OP` lines, read by the
-        # driver thread to decide whether to escalate or bail.
-        self._last_dongle_event_ms: int = 0
-        # Pong handling: the driver waits on this event after sending
-        # `flash_ping`. feed_pong() sets it.
-        self._pong_event = threading.Event()
+        self._last_dongle_event = 0.0
+        self._last_progress = 0.0
         self._last_pong: Optional[dict] = None
-        # H3: most recent chunk index the receiver says it has applied
-        # (from ack idx / nack `last` / heartbeat `last`). -1 = none yet.
-        # The streaming loop rewinds to this+1 on a resume.
-        self._rx_last_chunk: int = -1
+        self._remote_error: Optional[str] = None
+        self._rejoined = False
+        self._rx_last_chunk = -1
 
     # ------------------------------------------------------------------
     # H2.1 helpers: image sanity + version verification
@@ -345,6 +346,7 @@ class OtaFlashDriver:
                   expected_project: str = EXPECTED_PROJECT_NAME,
                   chunk_bytes: int = OTA_CHUNK_BYTES,
                   target_radio: Optional[int] = None,
+                  expected: Optional[dict] = None,
                   ) -> tuple[bool, str]:
         """Submit a new OTA job. Returns (ok, message).
 
@@ -389,7 +391,11 @@ class OtaFlashDriver:
         if chunk_bytes < OTA_CHUNK_BYTES or chunk_bytes > OTA_CHUNK_BYTES_MAX:
             chunk_bytes = OTA_CHUNK_BYTES
 
+        if expected is not None and not check_staged(expected, image_bytes):
+            return False, "Staged receiver image digest changed."
         running_version = self._receiver_reported_fw(ident)
+        if running_version is None and expected:
+            running_version = expected.get("running")
 
         with self._lock:
             if self.state.phase not in (
@@ -405,6 +411,10 @@ class OtaFlashDriver:
             self._image = image_bytes
             self._abort_requested = False
             self._pending_events.clear()
+            self._remote_error = None
+            self._rejoined = False
+            self._rx_last_chunk = -1
+            self._last_dongle_event = time.monotonic()
             self.state = OtaState(
                 phase=OtaPhase.SUBMITTED,
                 target_ident=ident,
@@ -422,6 +432,7 @@ class OtaFlashDriver:
                 file_name=file_name,
                 image_project=image_project,
                 image_version=image_version,
+                expected=expected,
                 running_version=running_version,
             )
 
@@ -438,70 +449,68 @@ class OtaFlashDriver:
                 OtaPhase.IDLE, OtaPhase.DONE, OtaPhase.ERROR, OtaPhase.ABORTED
             ):
                 return False, "no active OTA job"
+            if self._rejoined:
+                return False, "transfer complete, verifying receiver version"
             self._abort_requested = True
             self._event_cond.notify_all()
-        # Best-effort signal to the dongle. Even if it bounces the
-        # serial path the driver thread will tear down on the abort flag.
-        try:
-            self.parent.send_serial_command("flash_abort")
-        except Exception as e:
-            print(f"OTA abort: failed to send flash_abort: {e}")
+        # The worker owns the serial stream, including the final abort.
+        # An independent write here can overtake begin or race the next job.
         return True, "abort requested"
 
     def feed_event(self, evt: dict):
-        """Called from the daemon's ingestion path for every ota frame."""
-        with self._lock:
-            self._pending_events.append(evt)
-            self._last_dongle_event_ms = int(time.time() * 1000)
+        """Latch terminal events even during retry backoff or a ping."""
+        with self._event_cond:
+            stage = self.state.phase
+            if stage not in (OtaPhase.PREP, OtaPhase.STREAMING, OtaPhase.FINALIZING):
+                return
+            if evt.get("ident") and evt["ident"] != self.state.target_ident:
+                return
+            self._last_dongle_event = time.monotonic()
+            phase = evt.get("phase")
+            if self._rejoined:
+                return
+            if phase == "busy" and stage == OtaPhase.PREP:
+                self._remote_error = "dongle already in OTA mode"
+            elif phase == "error":
+                self._remote_error = evt.get("err") or "dongle error"
+            elif phase in ("ack", "nack") and evt.get("idx") != self.state.chunks_sent - 1:
+                return
+            elif phase == "nack" and evt.get("fatal") and stage == OtaPhase.STREAMING:
+                self._remote_error = f"chunk {evt.get('idx')}: {evt['fatal']}"
+            elif phase == "aborted" and stage != OtaPhase.PREP:
+                self._remote_error = "dongle aborted the transfer"
+            elif phase == "timeout" and stage == OtaPhase.FINALIZING:
+                self._remote_error = "receiver did not rejoin"
+            elif ((stage == OtaPhase.PREP and phase == "begin_ok") or
+                  (stage == OtaPhase.STREAMING and phase in ("ack", "nack")) or
+                  (stage == OtaPhase.FINALIZING and phase == "done")):
+                if phase == "done":
+                    self._rejoined = True
+                self._pending_events.append(evt)
             self._event_cond.notify_all()
 
     def feed_heartbeat(self, hb: dict):
-        """Called for the dongle's compact `OS ...` per-second heartbeat
-        emitted while OTA is active. Updates liveness only -- the driver
-        thread's main wait is still on the per-chunk OA/ON acks. Heartbeat
-        keeps `chunks_acked` etc. in sync if individual ack frames get
-        lost in serial backpressure.
-        """
+        """A live USB link is not a chunk ACK. Old firmware counts duplicates."""
         with self._lock:
-            self._last_dongle_event_ms = int(time.time() * 1000)
-            try:
-                self.state.chunks_acked = max(
-                    self.state.chunks_acked, int(hb.get('acked', 0))
-                )
-                # bytes_acked tracking off the heartbeat is a coarse
-                # estimate (chunks * chunk_size); the per-chunk ack path
-                # is still authoritative.
-            except (TypeError, ValueError):
-                pass
-            # H3: track the receiver-reported lastChunk for resume.
-            self._note_rx_last_chunk(hb.get('last'))
-
-    def _note_rx_last_chunk(self, last):
-        """Record the receiver's reported lastChunk (from ack/nack/heartbeat).
-        0xFFFF (65535) means 'no chunk yet'; anything else updates our
-        resume anchor monotonically forward."""
-        try:
-            v = int(last)
-        except (TypeError, ValueError):
-            return
-        if v == 0xFFFF:
-            return
-        if v > self._rx_last_chunk:
-            self._rx_last_chunk = v
+            self._last_dongle_event = time.monotonic()
+            if self.state.phase == OtaPhase.STREAMING:
+                self.state.serial_dropped = hb.get("dropped", 0)
 
     def feed_pong(self, pong: dict):
-        """Called for the dongle's `OP ...` reply to `flash_ping`. Wakes
-        any driver thread parked in _wait_for_pong()."""
-        with self._lock:
-            self._last_dongle_event_ms = int(time.time() * 1000)
+        with self._event_cond:
+            self._last_dongle_event = time.monotonic()
             self._last_pong = pong
-        self._pong_event.set()
+            if self.state.phase == OtaPhase.STREAMING:
+                self.state.serial_dropped = pong.get("dropped", 0)
+            self._event_cond.notify_all()
 
-    # ------------------------------------------------------------------
-    # Internal driver loop
-    # ------------------------------------------------------------------
     def _set_phase(self, phase: OtaPhase, error: Optional[str] = None):
         with self._lock:
+            if phase in (OtaPhase.ERROR, OtaPhase.DONE, OtaPhase.ABORTED):
+                # No further sends or shared state changes after publishing
+                # a terminal phase. The next job can start immediately.
+                self._image = None
+            self._pending_events.clear()
             self.state.phase = phase
             self.state.last_event_ms = int(time.time() * 1000)
             if error is not None:
@@ -517,29 +526,35 @@ class OtaFlashDriver:
         except Exception:
             pass
 
+    def _check_interrupted(self):
+        """Called under _lock before sends and while waiting."""
+        if self._abort_requested:
+            raise _HostAbort()
+        if self._remote_error:
+            raise _DongleEnded(self._remote_error)
+        if self.state.phase == OtaPhase.STREAMING:
+            now = time.monotonic()
+            if now - self._last_dongle_event >= DONGLE_SILENCE_ABORT_S:
+                raise TimeoutError(f"dongle silent for {DONGLE_SILENCE_ABORT_S:g}s")
+            if now - self._last_progress >= PROGRESS_TIMEOUT_S:
+                raise TimeoutError(f"no chunk progress for {PROGRESS_TIMEOUT_S:g}s")
+
     def _next_event(self, timeout_s: float) -> Optional[dict]:
-        deadline = time.time() + timeout_s
-        with self._lock:
-            while not self._pending_events:
-                remaining = deadline - time.time()
+        deadline = time.monotonic() + timeout_s
+        with self._event_cond:
+            while True:
+                self._check_interrupted()
+                if self._pending_events:
+                    return self._pending_events.pop(0)
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
-                if self._abort_requested:
-                    return {"phase": "_abort_local"}
-                self._event_cond.wait(timeout=remaining)
-                if self._abort_requested:
-                    return {"phase": "_abort_local"}
-            return self._pending_events.pop(0)
-
-    def _drain_events(self):
-        with self._lock:
-            self._pending_events.clear()
+                self._event_cond.wait(timeout=min(remaining, 1.0))
 
     def _send(self, cmd: str):
-        try:
-            self.parent.send_serial_command(cmd)
-        except Exception as e:
-            raise RuntimeError(f"serial send failed: {e}") from e
+        with self._lock:
+            self._check_interrupted()
+        self.parent.send_serial_command(cmd)
 
     def _run(self):
         ident = self.state.target_ident
@@ -557,400 +572,129 @@ class OtaFlashDriver:
             )
             # Phase 1: send flash_begin and wait for begin_ok
             self._set_phase(OtaPhase.PREP)
-            self._drain_events()
             self._send(
                 f"flash_begin {ident} {total_size} {total_chunks} {crc32_hex} {rate}"
             )
+            if not self._next_event(BEGIN_TIMEOUT_S):
+                raise TimeoutError("begin: no response from dongle")
 
-            evt = self._next_event(timeout_s=10.0)
-            if not self._handle_begin_response(evt):
-                return
-
-            # Phase 2: stream chunks, one at a time, gated on per-chunk ack.
-            # H3: idx is a cursor (not a simple range) so we can rewind to
-            # the receiver-reported lastChunk+1 and resume instead of
-            # restarting the whole transfer after a fade/dongle reboot.
+            self._last_progress = time.monotonic()
             self._set_phase(OtaPhase.STREAMING)
-            self._rx_last_chunk = -1
             stride = max(1, total_chunks // 200)
-            idx = 0
-            resumes = 0
+            idx = resumes = 0
             while idx < total_chunks:
-                if self._abort_requested:
-                    self._send("flash_abort")
-                    self._set_phase(OtaPhase.ABORTED, "host abort")
-                    return
                 start = idx * chunk_bytes
-                end = min(start + chunk_bytes, total_size)
-                hex_payload = image[start:end].hex()
-
-                outcome = self._send_chunk_with_retry(idx, hex_payload)
-                if outcome == "ack":
+                payload = image[start:start + chunk_bytes].hex()
+                if self._send_chunk_with_retry(idx, payload):
                     idx += 1
-                    # Periodic dirty-mark so the UI progress bar updates
-                    # without waiting for the next heartbeat. Cap to ~10Hz
-                    # so a fast transfer doesn't spam the state writer.
-                    if (idx % stride) == 0:
+                    if idx % stride == 0:
                         self._mark_dirty()
                     continue
-                if outcome in ("abort", "fatal", "dongle_gone"):
-                    # Terminal: _send_chunk_with_retry/_await_chunk_outcome
-                    # already recorded the precise phase + reason.
-                    return
-
-                # outcome == "exhausted": try an H3 resume before giving up.
                 if resumes >= OTA_MAX_RESUMES:
-                    self._set_phase(
-                        OtaPhase.ERROR,
-                        f"chunk {idx} failed after {CHUNK_HOST_RETRIES} "
-                        f"retries and {resumes} resume attempts; link too lossy",
-                    )
-                    try:
-                        self._send("flash_abort")
-                    except Exception:
-                        pass
-                    return
+                    raise TimeoutError(f"chunk {idx} exhausted retries and {resumes} resumes")
                 resumes += 1
-                resume_to = (
-                    self._rx_last_chunk + 1 if self._rx_last_chunk >= 0 else idx
-                )
-                resume_to = max(0, min(resume_to, total_chunks))
-                if resume_to != idx:
-                    print(
-                        f"OTA: H3 resume #{resumes} -- rewinding from chunk "
-                        f"{idx} to receiver-reported {resume_to} "
-                        f"(rx lastChunk={self._rx_last_chunk})"
-                    )
-                    idx = resume_to
-                else:
-                    print(
-                        f"OTA: H3 resume #{resumes} -- retrying chunk {idx} "
-                        f"(rx lastChunk={self._rx_last_chunk})"
-                    )
-                self._mark_dirty()
+                # A receiver may report a gap. Never skip unacknowledged
+                # data on the strength of a heartbeat or a future index.
+                idx = min(idx, self._rx_last_chunk + 1)
+                print(f"OTA: resume #{resumes} at chunk {idx}")
 
-            # Phase 3: flash_end + post-reboot rejoin
             self._set_phase(OtaPhase.FINALIZING)
-            self._drain_events()
             self._send("flash_end")
-            self._wait_for_finalization()
+            if not self._next_event(REJOIN_DEADLINE_S):
+                raise TimeoutError("rejoin timeout")
+            self._finalize_done_with_verify()
+        except _DongleEnded as e:
+            self._finish_error(str(e), release=False)
+        except _HostAbort:
+            self._finish_error("host abort", aborted=True)
         except Exception as e:
-            print(f"OTA: driver thread crashed: {e}")
-            self._set_phase(OtaPhase.ERROR, f"driver crashed: {e}")
-            try:
-                self._send("flash_abort")
-            except Exception:
-                pass
-        finally:
-            self._image = None
-            self._mark_dirty()
+            self._finish_error(str(e) or type(e).__name__, release=not self._rejoined)
 
-    def _handle_begin_response(self, evt: Optional[dict]) -> bool:
-        if not evt:
-            self._set_phase(OtaPhase.ERROR, "begin: no response from dongle")
-            return False
-        phase = evt.get("phase")
-        if phase == "_abort_local":
-            self._send("flash_abort")
-            self._set_phase(OtaPhase.ABORTED, "host abort")
-            return False
-        if phase == "begin_ok":
-            return True
-        if phase == "error":
-            err = evt.get("err") or "unknown"
-            self._set_phase(OtaPhase.ERROR, f"begin rejected: {err}")
-            return False
-        # Unexpected event shape (e.g. progress event from a prior
-        # job). Treat as fatal; the operator can retry.
-        self._set_phase(OtaPhase.ERROR, f"begin: unexpected phase {phase!r}")
-        return False
+    def _finish_error(self, reason: str, *, aborted=False, release=True):
+        # Even a missed begin_ok or complete USB silence can leave a live
+        # dongle pinned to the receiver. Try once before releasing the job.
+        if release:
+            try:
+                self.parent.send_serial_command("flash_abort")
+            except Exception as exc:
+                print(f"OTA: flash_abort failed: {exc}")
+        state = self.snapshot()
+        print(f"OTA: {state['target_ident']} {state['phase']} stopped at "
+              f"{state['chunks_acked']}/{state['total_chunks']} chunks, "
+              f"retries={state['chunks_retried']} serial_dropped={state['serial_dropped']}: {reason}")
+        self._set_phase(OtaPhase.ABORTED if aborted else OtaPhase.ERROR, reason)
 
     def _wait_for_pong(self, timeout_s: float) -> Optional[dict]:
-        """Send `flash_ping` and wait for an `OP` reply within timeout_s.
-
-        Returns the pong dict on success, None on timeout. Used as a
-        liveness probe between recovery escalations: if the dongle
-        doesn't reply quickly, we know its main loop is wedged and
-        further retries are unlikely to help -- but we try anyway,
-        because the dongle's hardware watchdog (20s in FW v14) will
-        eventually reset it and the host's 30s rejoin window kicks in.
-        """
-        self._pong_event.clear()
         with self._lock:
             self._last_pong = None
-        try:
-            self._send("flash_ping")
-        except Exception as e:
-            print(f"OTA: flash_ping send failed: {e}")
-            return None
-        if not self._pong_event.wait(timeout=timeout_s):
-            return None
-        with self._lock:
+        self._send("flash_ping")
+        with self._event_cond:
+            self._event_cond.wait_for(
+                lambda: self._last_pong or self._abort_requested or self._remote_error,
+                timeout=timeout_s,
+            )
+            self._check_interrupted()
             return self._last_pong
 
-    def _send_chunk_with_retry(self, idx: int, hex_payload: str) -> str:
-        """Send one OTA chunk and wait for ack, retrying nacks/timeouts.
-
-        The receiver de-duplicates by chunkIdx (silently re-acks if it has
-        already applied the chunk), so resending after a lost ACK is
-        always safe -- in the worst case we just waste a frame.
-
-        Retry strategy interleaves regular `flash_data` resends with
-        escalating `flash_recover` calls (FW v14):
-          attempts 0,1,2: normal flash_data resend
-          attempt 3:      flash_recover <idx> 0  (REPLAY)
-          attempts 4,5:   flash_data resend
-          attempt 6:      flash_recover <idx> 1  (SOFT)
-          attempts 7,8:   flash_data resend
-          attempt 9:      flash_recover <idx> 2  (FULL)
-          attempts 10,11: flash_data resend
-
-        Before each escalating recovery (attempts 3, 6, 9) we send
-        `flash_ping` to confirm the dongle's main loop is making progress.
-        If it isn't, we log the wedge but continue retrying -- the
-        dongle's hardware task watchdog (20s) is the backstop.
-
-        Returns one of:
-          "ack"        - chunk acked, advance to the next chunk.
-          "abort"      - host abort; phase set to ABORTED, flash_abort sent.
-          "fatal"      - receiver dropped OTA; phase set to ERROR.
-          "dongle_gone"- dongle went silent; phase set to ERROR.
-          "exhausted"  - retry budget burned but NOT terminal: the caller
-                         (H3 resume rung) decides whether to rewind to the
-                         receiver-reported lastChunk+1 or give up. State is
-                         left untouched so the caller owns the outcome.
-        """
-        last_err = "unknown"
+    def _send_chunk_with_retry(self, idx: int, hex_payload: str) -> bool:
+        """One chunk in flight. Only a matching ACK advances the cursor."""
         for attempt in range(CHUNK_HOST_RETRIES):
-            if self._abort_requested:
-                self._send("flash_abort")
-                self._set_phase(OtaPhase.ABORTED, "host abort")
-                return "abort"
-
-            # Drain any leftover events from a prior attempt before we
-            # send -- otherwise a stale nack from `idx-1` could be
-            # mistaken for *this* chunk's response.
-            if attempt > 0:
-                self._drain_events()
-
-            recovery_level = RECOVERY_SCHEDULE.get(attempt)
-            if recovery_level is None:
-                # Normal `flash_data` resend.
-                self._send(f"flash_data {idx} {hex_payload}")
-            else:
-                # Escalating recovery. First confirm the dongle is alive
-                # at the serial layer -- a fast pong tells us serial
-                # backpressure has cleared and the main loop is moving.
-                pong = self._wait_for_pong(PING_TIMEOUT_S)
-                if pong is None:
-                    print(
-                        f"OTA: chunk {idx}: dongle ping timeout before "
-                        f"level={recovery_level} recovery (loop wedged?); "
-                        f"sending recovery anyway"
-                    )
-                else:
-                    print(
-                        f"OTA: chunk {idx}: dongle alive (att={pong.get('att')} "
-                        f"acked={pong.get('acked')}), escalating to "
-                        f"flash_recover level={recovery_level}"
-                    )
-                self._drain_events()
-                self._send(f"flash_recover {idx} {recovery_level}")
-
             with self._lock:
                 self.state.chunks_sent = idx + 1
-                if attempt > 0:
+                if attempt:
                     self.state.chunks_retried += 1
 
-            outcome = self._await_chunk_outcome(idx)
-            if outcome == "ack":
-                return "ack"
-            if outcome == "abort":
-                return "abort"  # _await_chunk_outcome already set state
-            if outcome == "fatal":
-                return "fatal"
-            if outcome == "dongle_gone":
-                # Silence-based abort already set ERROR phase; no point
-                # sending flash_abort because the dongle isn't listening.
-                return "dongle_gone"
-            # outcome is "nack" or "timeout" -- back off and retry.
-            last_err = (
-                f"{outcome}{'+recover'+str(recovery_level) if recovery_level is not None else ''}"
-            )
-            print(
-                f"OTA: chunk {idx} {outcome} on host attempt "
-                f"{attempt+1}/{CHUNK_HOST_RETRIES} -- retrying"
-            )
-            self._mark_dirty()  # surface the rising chunks_retried counter
+            level = RECOVERY_SCHEDULE.get(attempt)
+            if level is None:
+                self._send(f"flash_data {idx} {hex_payload}")
+            else:
+                pong = self._wait_for_pong(PING_TIMEOUT_S)
+                print(f"OTA: chunk {idx} recovery level={level}, pong={pong}")
+                self._send(f"flash_recover {idx} {level}")
 
-            # Linear backoff capped at 1s so a long retry tail doesn't
-            # let the receiver's 30s OTA inactivity watchdog tear down
-            # the session out from under us.
-            time.sleep(min(1.0, NACK_BACKOFF_S * (attempt + 1)))
+            deadline = time.monotonic() + CHUNK_ACK_TIMEOUT_S
+            while True:
+                evt = self._next_event(deadline - time.monotonic())
+                if not evt:
+                    break
+                if int(evt.get("idx", -1)) != idx:
+                    continue  # Late response to another chunk.
+                if evt["phase"] == "ack":
+                    with self._lock:
+                        if idx >= self.state.chunks_acked:
+                            self._last_progress = time.monotonic()
+                        self.state.chunks_acked = max(self.state.chunks_acked, idx + 1)
+                        self.state.bytes_acked = min(self.state.total_bytes,
+                                                     self.state.chunks_acked * self.state.chunk_bytes)
+                        self.state.last_event_ms = int(time.time() * 1000)
+                    self._rx_last_chunk = idx
+                    return True
+                if evt.get("got_ack"):
+                    last = int(evt.get("last", 0xFFFF))
+                    if 0 <= last < idx:
+                        self._rx_last_chunk = last
+                break
 
-        # Out of per-chunk retries. NOT terminal -- hand control to the
-        # H3 resume rung in _run(), which may rewind to the receiver's
-        # reported lastChunk+1 and continue. We deliberately do not set
-        # ERROR or send flash_abort here.
-        print(
-            f"OTA: chunk {idx} exhausted {CHUNK_HOST_RETRIES} host retries "
-            f"(last={last_err}); deferring to resume logic"
-        )
-        return "exhausted"
-
-    def _dongle_silence_s(self) -> float:
-        """Seconds since we last heard *anything* from the dongle.
-
-        Used to distinguish "RF link lossy but dongle alive" (acks/
-        nacks/heartbeats still arriving) from "dongle rebooted" (silence
-        across all event types). The latter is unrecoverable mid-chunk,
-        so we bail rather than spin retries forever.
-        """
-        with self._lock:
-            if self._last_dongle_event_ms == 0:
-                return 0.0
-            return (int(time.time() * 1000) - self._last_dongle_event_ms) / 1000.0
-
-    def _await_chunk_outcome(self, idx: int) -> str:
-        """Wait for a single ack/nack/timeout for chunk `idx`.
-
-        Returns one of: "ack", "nack", "timeout", "abort", "fatal",
-        "dongle_gone". On "ack" the driver state is updated; on
-        "abort"/"fatal"/"dongle_gone" the phase is set and no further
-        retry should be attempted.
-        """
-        deadline = time.time() + CHUNK_ACK_TIMEOUT_S
-        while True:
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                return "timeout"
-            # Bail early if the dongle has been silent long enough that
-            # we're clearly past a reboot (WDT, USB drop, etc.). No
-            # point waiting out the full per-chunk timeout if the chip
-            # isn't there to answer.
-            silence = self._dongle_silence_s()
-            if silence > DONGLE_SILENCE_ABORT_S:
-                self._set_phase(
-                    OtaPhase.ERROR,
-                    f"dongle went silent for {silence:.0f}s "
-                    f"(rebooted? bridge disconnected?); aborting"
+            print(f"OTA: chunk {idx}, attempt {attempt + 1}/{CHUNK_HOST_RETRIES}, "
+                  f"serial_dropped={self.state.serial_dropped}, reply={evt or 'timeout'}")
+            self._mark_dirty()
+            with self._event_cond:
+                self._event_cond.wait_for(
+                    lambda: self._abort_requested or self._remote_error,
+                    timeout=min(1.0, NACK_BACKOFF_S * (attempt + 1)),
                 )
-                return "dongle_gone"
-            evt = self._next_event(timeout_s=min(remaining, 1.0))
-            if not evt:
-                continue
-            phase = evt.get("phase")
-            if phase == "_abort_local":
-                self._send("flash_abort")
-                self._set_phase(OtaPhase.ABORTED, "host abort")
-                return "abort"
-            if phase == "ack" and int(evt.get("idx", -1)) == idx:
-                with self._lock:
-                    self.state.chunks_acked = idx + 1
-                    self.state.bytes_acked = (idx + 1) * self.state.chunk_bytes
-                    if self.state.bytes_acked > self.state.total_bytes:
-                        self.state.bytes_acked = self.state.total_bytes
-                    self.state.last_event_ms = int(time.time() * 1000)
-                # H3: this chunk is applied; advance the resume anchor.
-                self._note_rx_last_chunk(idx)
-                return "ack"
-            if phase == "nack" and int(evt.get("idx", -1)) == idx:
-                # H3: a nack carries the receiver's lastChunk -- remember
-                # it so an exhausted retry budget can resume from there
-                # instead of restarting the whole transfer.
-                self._note_rx_last_chunk(evt.get("last"))
-                if evt.get("fatal"):
-                    self._set_phase(
-                        OtaPhase.ERROR,
-                        f"chunk {idx}: receiver dropped out of OTA "
-                        f"({evt.get('fatal')})",
-                    )
-                    return "fatal"
-                return "nack"
-            # Unrelated event (e.g. stale ack from a prior chunk that
-            # raced with our retry). Discard and keep waiting.
-            if phase in ("ack", "nack"):
-                # Silently drop -- common during retries when the
-                # original frame eventually got through after we'd
-                # already started the next attempt.
-                continue
-            print(f"OTA: ignoring stale event during chunk {idx}: {evt}")
-
-    def _wait_for_finalization(self):
-        deadline = time.time() + REJOIN_DEADLINE_S
-        while True:
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                self._set_phase(OtaPhase.ERROR, "rejoin timeout")
-                return
-            evt = self._next_event(timeout_s=remaining)
-            if not evt:
-                continue
-            phase = evt.get("phase")
-            if phase == "_abort_local":
-                self._send("flash_abort")
-                self._set_phase(OtaPhase.ABORTED, "host abort")
-                return
-            if phase == "end_sent":
-                # Just informational: receiver was told to commit.
-                # Keep waiting for done/timeout.
-                continue
-            if phase == "done":
-                self._finalize_done_with_verify()
-                return
-            if phase == "timeout":
-                self._set_phase(OtaPhase.ERROR, "receiver did not rejoin")
-                return
-            if phase == "error":
-                err = evt.get("err") or "unknown"
-                self._set_phase(OtaPhase.ERROR, f"finalization error: {err}")
-                return
-            # Anything else is informational; keep waiting.
+                self._check_interrupted()
+        return False
 
     def _finalize_done_with_verify(self):
-        """H2.1: the dongle confirmed the receiver rejoined. Now confirm the
-        NEW image is actually running by polling the receiver's reported FW
-        version until it changes from the pre-OTA baseline. If it never
-        changes, the flash "completed" but we can't prove the new image
-        took -- surface that as UNVERIFIED rather than a clean DONE.
-        """
         ident = self.state.target_ident
-        running = self.state.running_version
-        deadline = time.time() + POST_DONE_VERIFY_TIMEOUT_S
-        reported = None
-        while time.time() < deadline:
-            reported = self._receiver_reported_fw(ident)
-            if reported is not None and reported != running:
-                break
-            time.sleep(0.5)
-
-        if reported is None:
-            verified = False
-            note = "UNVERIFIED -- receiver did not report a version after rejoin"
-        elif running is None:
-            # No pre-OTA baseline (receiver hadn't reported a version yet);
-            # accept the post-reboot version at face value.
-            verified = True
-            note = f"verified fw v{reported}"
-        elif reported != running:
-            verified = True
-            note = f"verified fw v{reported}"
-        else:
-            verified = False
-            note = (
-                f"UNVERIFIED -- still reports v{reported} "
-                f"(staged {self.state.image_version or 'unknown'})"
-            )
-
+        result = confirm(
+            self.state.expected, self.state.running_version,
+            lambda: self.parent.protocol_handler.firmware_reports.get(ident),
+            lambda: self.parent.protocol_handler.fetch_receiver_config(ident),
+            timeout=POST_DONE_VERIFY_TIMEOUT_S,
+        )
         with self._lock:
-            self.state.reported_version = reported
-            self.state.verified = verified
-            # Clear any stale error on a verified result; carry the
-            # UNVERIFIED note as the error string otherwise.
-            self.state.error = None if verified else note
-        print(f"OTA: finalize done -- {note}")
-        # Phase is DONE either way; the receiver came back online. The
-        # verified flag + (on failure) the error string carry the nuance
-        # to the UI. We deliberately do NOT mark the job ERROR on an
-        # unverified result -- the transfer itself succeeded.
-        self._set_phase(OtaPhase.DONE)
+            self.state.reported_version = result["reported_version"]
+            self.state.verified = result["verified"]
+        self._set_phase(OtaPhase.DONE if result["verified"] else OtaPhase.ERROR, result["error"])

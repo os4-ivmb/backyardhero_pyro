@@ -15,6 +15,7 @@
 // in the cloud — the receivers repo is a no-op/empty here so config.js and the
 // (hardware-gated) receiver routes degrade cleanly.
 
+import { inventoryUsageRows } from '@/util/showInventoryUsage';
 import { createServerSupabase } from '@/util/supabase/server';
 
 const T_SHOWS = 'builder_shows';
@@ -118,6 +119,27 @@ export function createSupabaseRepo(ctx, req, res) {
 
   return {
     shows: {
+      async archive(id, deduct) {
+        const show = await this.getById(id);
+        if (!show) return null;
+        if (show.archived_at) return { archived_at: show.archived_at, inventoryUpdates: [] };
+        const inventory = deduct ? await createSupabaseRepo(ctx, req, res).inventory.list() : [];
+        const updates = deduct ? inventoryUsageRows(show.display_payload,
+          Object.fromEntries(inventory.map(row => [row.id, row]))) : [];
+        if (!updates.length) {
+          const archived_at = new Date().toISOString();
+          const { data, error } = await sb.from(T_SHOWS).update({ archived_at })
+            .eq('id', id).eq('user_id', uid).is('archived_at', null).select('id');
+          if (error) raise(error, 'Archive failed.');
+          if (!data?.length) throw new Error('Show changed. Refresh the library.');
+          return { archived_at, inventoryUpdates: [] };
+        }
+        const { data, error } = await sb.rpc('builder_archive_inventory', {
+          target: id, expected: JSON.parse(show.display_payload), updates,
+        });
+        if (error) raise(error, 'Could not atomically archive inventory.');
+        return data;
+      },
       async list() {
         const { data, error } = await sb.from(T_SHOWS).select('*').eq('user_id', uid);
         if (error) raise(error, 'Failed to list shows.');

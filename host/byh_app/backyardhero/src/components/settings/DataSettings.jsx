@@ -46,10 +46,10 @@ export default function DataSettings() {
       if (!response.ok) {
         throw new Error(payload.error || "Import failed.");
       }
-      setMessage(payload.message || "Database imported. Backyard Hero is restarting.");
+      setMessage(payload.message || "Database imported. Reloading the library.");
       setConfirmOpen(false);
       resetPicker();
-      setTimeout(() => window.location.reload(), 5000);
+      setTimeout(() => window.location.reload(), 750);
     } catch (err) {
       setError(err.message || "Import failed.");
     } finally {
@@ -62,7 +62,7 @@ export default function DataSettings() {
       <p className="text-xs text-fg-muted leading-snug">
         Export your Backyard Hero data as a SQLite database file, then import
         that file on another device. Importing replaces the current device&apos;s
-        data and restarts the app so it opens the new database cleanly.
+        library. Database exports exclude uploaded audio and images.
       </p>
 
       {message ? (
@@ -96,6 +96,13 @@ export default function DataSettings() {
           >
             Download database
           </Button>
+          <Button as="a" href={apiUrl("/api/system/data?media=1")} variant="outline" className="self-start">
+            Download with media (.tar)
+          </Button>
+          <p className="text-xs text-fg-muted">
+            Extract the archive, copy uploads into the destination data folder and import the .db file.
+            Check missing-media.json for unavailable files.
+          </p>
         </Card>
 
         <Card padding="md" tone="inset" className="flex flex-col gap-3">
@@ -154,7 +161,7 @@ export default function DataSettings() {
               onClick={handleImport}
               loading={importing}
             >
-              Import and restart
+              Import and reload
             </Button>
           </>
         }

@@ -14,6 +14,8 @@
 // throwing. Used by /api/system/host_update to drive the Settings version
 // footer's "update available" badge.
 
+import trust from './firmwareTrust.cjs';
+
 const BASE_URL = (
   process.env.BYH_DESKTOP_BASE_URL ||
   'https://backyard-hero.com/download/desktop'
@@ -31,9 +33,10 @@ async function fetchManifest() {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const resp = await fetch(url, { signal: controller.signal, cache: 'no-store' });
+    const resp = await fetch(url, { signal: controller.signal, cache: 'no-store', redirect: 'error' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
+    trust.verifyHost(data);
     const version = data && typeof data.version === 'string' ? data.version : null;
     if (!version) throw new Error('malformed manifest.json');
     return {

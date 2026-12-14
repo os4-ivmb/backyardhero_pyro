@@ -1,3 +1,4 @@
+import { rememberDraft, forgetDraft, recoverDraft } from "@/util/localDraft.mjs";
 import React, { useEffect, useState, useRef, useMemo } from "react";
 import axios from "axios";
 import {
@@ -4216,7 +4217,6 @@ const ShowBuilder = (props) => {
   }, [items, itemsFixed]);
 
   useEffect(() => {
-    console.log('items changed:', items);
     if(items.length > 0){
       setCurrentIndex(items.reduce((max, obj) => (obj.id > max.id ? obj : max), items[0]).id + 1);
     }
@@ -4246,29 +4246,35 @@ const ShowBuilder = (props) => {
       return;
     }
     lastHydratedIdRef.current = sid;
+    lastSavedFingerprintRef.current = null;
+    dirtyRef.current = false;
+    pendingSave.current = null;
     // Loading (or clearing) a show replaces `items` wholesale; the history
     // watcher below turns this into a clean baseline rather than an undo step.
     hydratingRef.current = true;
 
-    if (stagedShow?.id) {
-      setShowMetadata(stagedShow);
+    setSaveStatus("idle");
+    const recovered = recoverDraft(stagedShow);
+    if (recovered) {
+      dirtyRef.current = true;
+      setSaveStatus("dirty");
+    }
+    const source = recovered || stagedShow;
+    if (source?.id) {
+      setShowMetadata(source);
       let newItems = [];
       try {
-        const parsed = JSON.parse(stagedShow.display_payload || "[]");
+        const parsed = JSON.parse(source.display_payload || "[]");
         newItems = Array.isArray(parsed) ? parsed : [];
       } catch (e) {
-        console.error('Failed to parse display_payload for show:', stagedShow.id, e);
+        console.error('Failed to parse display_payload for show:', source.id, e);
       }
-      const maxId = newItems.length > 0
-        ? newItems.reduce((max, obj) => (obj.id > max.id ? obj : max), newItems[0]).id
-        : 0;
       refreshInventory(newItems);
-      console.log(`CURRENT INDEX IS ${maxId}`);
       // Multi-track hydration. The store normalises legacy single-track
       // audioFile payloads into a one-element array, so we just trust
       // audioTracks here. Each track already carries its own bpm fields.
-      const tracks = Array.isArray(stagedShow.audioTracks)
-        ? stagedShow.audioTracks
+      const tracks = Array.isArray(source.audioTracks)
+        ? source.audioTracks
         : [];
       setAudioTracks(tracks);
       setActiveTrackId(tracks[0]?.id || null);
@@ -4276,13 +4282,13 @@ const ShowBuilder = (props) => {
       setIsAudioPlaying(false);
 
       // Load existing receiver locations from show data
-      if (stagedShow.receiver_locations) {
+      if (source.receiver_locations) {
         try {
-          const parsedLocations = JSON.parse(stagedShow.receiver_locations);
+          const parsedLocations = JSON.parse(source.receiver_locations);
           setReceiverLocations(parsedLocations);
           setShowMetadata(prev => ({ ...prev, receiver_locations: parsedLocations }));
         } catch (e) {
-          console.error('Failed to parse receiver_locations for show:', stagedShow.id, e);
+          console.error('Failed to parse receiver_locations for show:', source.id, e);
           initializeDefaultLocations();
         }
       } else {
@@ -4300,22 +4306,22 @@ const ShowBuilder = (props) => {
       //      operator sees their old receivers; persistence happens on
       //      the next Save.
       let nextShowReceivers = null;
-      if (Array.isArray(stagedShow.showReceivers)) {
-        nextShowReceivers = stagedShow.showReceivers;
-      } else if (stagedShow.show_receivers) {
+      if (Array.isArray(source.showReceivers)) {
+        nextShowReceivers = source.showReceivers;
+      } else if (source.show_receivers) {
         try {
-          const parsed = JSON.parse(stagedShow.show_receivers);
+          const parsed = JSON.parse(source.show_receivers);
           if (Array.isArray(parsed)) nextShowReceivers = parsed;
         } catch (e) {
-          console.error('Failed to parse show_receivers for show:', stagedShow.id, e);
+          console.error('Failed to parse show_receivers for show:', source.id, e);
         }
       }
       if (!nextShowReceivers || nextShowReceivers.length === 0) {
         let legacyLabels = {};
-        if (stagedShow.receiverLabels && typeof stagedShow.receiverLabels === 'object') {
-          legacyLabels = stagedShow.receiverLabels;
-        } else if (stagedShow.receiver_labels) {
-          try { legacyLabels = JSON.parse(stagedShow.receiver_labels) || {}; }
+        if (source.receiverLabels && typeof source.receiverLabels === 'object') {
+          legacyLabels = source.receiverLabels;
+        } else if (source.receiver_labels) {
+          try { legacyLabels = JSON.parse(source.receiver_labels) || {}; }
           catch { legacyLabels = {}; }
         }
         nextShowReceivers = deriveShowReceiversFromLegacy({
@@ -5112,6 +5118,7 @@ const ShowBuilder = (props) => {
   // immediately fire again.
   const lastSavedFingerprintRef = useRef(null);
   const dirtyRef = useRef(false);
+  const pendingSave = useRef(null);
   // Concurrency guard. Two simultaneous PATCHes to the same row would
   // race -- and even if the API serialised them, we'd still flicker
   // saveStatus and double-prompt for an auth code. While a save is in
@@ -5134,7 +5141,10 @@ const ShowBuilder = (props) => {
   // that only fire-and-forget (auto-save, unmount flush) ignore the result.
   const handleSaveShow = async ({ silent = false } = {}) => {
     if (!showMetadata.name) return { ok: false, reason: "needs-setup" }; // UI gates this; defensive
-    if (isSavingRef.current) return { ok: false, reason: "in-flight" }; // a save is already in flight
+    if (isSavingRef.current) {
+      if (showMetadata.id) pendingSave.current = handleSaveShow;
+      return { ok: false, reason: "in-flight" };
+    } // a save is already in flight
 
     let authorization_code = showMetadata.authorization_code;
     if (!authorization_code) {
@@ -5199,15 +5209,31 @@ const ShowBuilder = (props) => {
       showConfig,
     };
 
+    const draftToken = rememberDraft(showMetadata, currentSaveFingerprint);
     setSaveStatus("saving");
     isSavingRef.current = true;
     try {
       let savedId;
       if (showMetadata.id) {
-        await updateShow(showMetadata.id, apiShowData);
+        const result = await updateShow(showMetadata.id, apiShowData);
+        if (!result?.ok) throw new Error(result?.error || "Update failed");
         savedId = showMetadata.id;
       } else {
         savedId = await createShow(apiShowData);
+        if (!savedId) throw new Error("Missing saved show ID");
+        stateShape.created_at = useAppStore.getState().showById[savedId]?.created_at;
+      }
+      forgetDraft(draftToken);
+      // Ignore responses belonging to a project the user has since left.
+      if (showMetadata.id && useAppStore.getState().stagedShowId !== showMetadata.id) {
+        return { ok: true, id: savedId };
+      }
+      // An older response must not overwrite edits made during the request.
+      if (handleSaveShowRef.current !== handleSaveShow && showMetadata.id) {
+        if (pendingSave.current || latestFingerprint.current !== currentSaveFingerprint) {
+          pendingSave.current = handleSaveShowRef.current;
+          return { ok: true, id: savedId };
+        }
       }
       setShowMetadata((md) => ({ ...md, ...stateShape, id: savedId }));
       setStagedShow({ ...stateShape, id: savedId, items });
@@ -5235,11 +5261,18 @@ const ShowBuilder = (props) => {
       return { ok: true, id: savedId };
     } catch (error) {
       console.error("Failed to save show:", error);
+      if (showMetadata.id && useAppStore.getState().stagedShowId !== showMetadata.id) {
+        return { ok: false, reason: "error" };
+      }
+      dirtyRef.current = true;
       setSaveStatus("error");
       if (!silent) await asyncAlert("Failed to save show. See console for details.");
       return { ok: false, reason: "error" };
     } finally {
       isSavingRef.current = false;
+      const queued = pendingSave.current;
+      pendingSave.current = null;
+      if (queued) void queued({ silent: true });
     }
   };
 
@@ -5375,6 +5408,9 @@ const ShowBuilder = (props) => {
     ],
   );
 
+  const latestFingerprint = useRef(null);
+  latestFingerprint.current = currentSaveFingerprint;
+
   // Debounced auto-save. Only fires once the show has an id (i.e.
   // the operator has done one explicit save) AND the fingerprint
   // diverges from the last-saved one. Dep changes within the debounce
@@ -5408,6 +5444,19 @@ const ShowBuilder = (props) => {
     }, 800);
     return () => clearTimeout(t);
   }, [currentSaveFingerprint, showMetadata.id]);
+
+  // Also capture the debounce window on reload and project changes.
+  useEffect(() => {
+    if (!showMetadata.id || showMetadata.id !== stagedShow?.id) return;
+    const capture = () => {
+      if (dirtyRef.current) rememberDraft(showMetadata, latestFingerprint.current);
+    };
+    window.addEventListener("pagehide", capture);
+    return () => {
+      window.removeEventListener("pagehide", capture);
+      capture();
+    };
+  }, [showMetadata.id, showMetadata.created_at, stagedShow?.id]);
 
   // Flush pending edits on unmount (typically when the user navigates
   // away from the editor tab — MainNav unmounts the builder, so without
@@ -5446,7 +5495,8 @@ const ShowBuilder = (props) => {
         receiver_locations: JSON.stringify(receiverLocations)
       };
       
-      await updateShow(stagedShow.id, updatedShowData);
+      const result = await updateShow(stagedShow.id, updatedShowData);
+      if (!result?.ok) throw new Error(result?.error || "Location save failed");
       await asyncAlert("Receiver locations saved successfully!");
     } catch (error) {
       console.error('Failed to save receiver locations:', error);

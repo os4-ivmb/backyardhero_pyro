@@ -110,6 +110,12 @@ async function buildReceiversMap(req) {
         enabled: row.enabled,
         metadata: row.metadata || {},
         configuration_version: row.configuration_version,
+        board_type: row.board_type ?? null,
+        board_version: row.board_version ?? null,
+        fw_version: row.fw_version ?? null,
+        radio: row.radio ?? null,
+        cues_available: row.cues_available ?? null,
+        config_data: row.config_data || {},
       };
     }
     return out;

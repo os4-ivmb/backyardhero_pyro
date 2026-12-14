@@ -89,7 +89,7 @@ def updateWebLEDState(value):
 DAEMON_INAC_SECONDS = 10
 # How often to force a full payload even if nothing changed, so a freshly
 # (re)connected client picks up state without waiting for a real change.
-HEARTBEAT_FORCE_SECONDS = 5
+HEARTBEAT_FORCE_SECONDS = 3
 # Cap how often we re-render and ship the full payload, even when state
 # changes faster than this. 30 Hz is generous for an operations console
 # and keeps a chatty daemon (or a pathological inotify storm) from
@@ -520,7 +520,7 @@ def _stable_signature(fw_state_live, aux):
     return hashlib.blake2b(encoded, digest_size=16).hexdigest()
 
 
-_RECEIVER_CONFIG_CACHE = (None, None)
+_RECEIVER_CONFIG_CACHE = (None, None, None)
 
 
 def _split_receivers(fw_state):
@@ -540,9 +540,11 @@ def _split_receivers(fw_state):
             continue
         config[ident] = {k: v for k, v in rcv.items() if k not in ("status", "drift")}
         live[ident] = {k: rcv[k] for k in ("status", "drift") if k in rcv}
-    config_json = json.dumps(config, sort_keys=True, default=str)
-    if config_json != _RECEIVER_CONFIG_CACHE[0]:
-        _RECEIVER_CONFIG_CACHE = (config_json, hashlib.sha1(config_json.encode("utf-8")).hexdigest()[:16])
+    # Keep an independent copy so an in-place edit also invalidates the cache.
+    if config != _RECEIVER_CONFIG_CACHE[2]:
+        config_json = json.dumps(config, sort_keys=True, default=str)
+        rev = hashlib.sha1(config_json.encode("utf-8")).hexdigest()[:16]
+        _RECEIVER_CONFIG_CACHE = (config_json, rev, json.loads(config_json))
     rev = _RECEIVER_CONFIG_CACHE[1]
     return config, live, rev
 
@@ -557,10 +559,10 @@ async def _encoded_state():
     built at most once per (state version, aux sample) for all clients."""
     global _ENCODED
     aux = await _get_aux_shared()
-    key = (STATE_VERSION, AUX_CACHE_TS)
+    fw_state = _augment_fw_state(dict(LATEST_FW_STATE)) if LATEST_FW_STATE else _read_fw_state_from_file()
+    key = (STATE_VERSION, AUX_CACHE_TS, fw_state.get("daemon_active"))
     if _ENCODED is not None and _ENCODED[0] == key:
         return _ENCODED[1:]
-    fw_state = LATEST_FW_STATE or _read_fw_state_from_file()
     config, live, rev = _split_receivers(fw_state)
     if live is not None:
         fw_state = dict(fw_state)
@@ -606,7 +608,7 @@ AUX_CACHE_TTL_S = 0.2
 
 async def _get_aux_shared():
     global AUX_CACHE, AUX_CACHE_TS
-    now = time.time()
+    now = time.monotonic()
     if AUX_CACHE is not None and (now - AUX_CACHE_TS) < AUX_CACHE_TTL_S:
         return AUX_CACHE
     # Serialize concurrent refreshes so a burst of clients triggers one
@@ -614,15 +616,15 @@ async def _get_aux_shared():
     if AUX_CACHE_LOCK is None:
         aux = await asyncio.to_thread(_gather_aux_blocking)
         AUX_CACHE = aux
-        AUX_CACHE_TS = time.time()
+        AUX_CACHE_TS = time.monotonic()
         return aux
     async with AUX_CACHE_LOCK:
-        now = time.time()
+        now = time.monotonic()
         if AUX_CACHE is not None and (now - AUX_CACHE_TS) < AUX_CACHE_TTL_S:
             return AUX_CACHE
         aux = await asyncio.to_thread(_gather_aux_blocking)
         AUX_CACHE = aux
-        AUX_CACHE_TS = time.time()
+        AUX_CACHE_TS = time.monotonic()
         return aux
 
 
@@ -654,10 +656,11 @@ async def file_update_server(websocket):
         # wait for a state mutation to render. Receiver config first, so
         # the store can join it into the first payload.
         sig, data, rev, rcfg_bytes, _aux = await _encoded_state()
+        initial_version = _ENCODED[0][0]
         await send_rcfg_if_needed(rev, rcfg_bytes)
         last_signature = sig
-        last_full_send_ts = time.time()
-        last_seen_version = STATE_VERSION
+        last_full_send_ts = time.monotonic()
+        last_seen_version = initial_version
         await websocket.send(data)
 
         while True:
@@ -677,13 +680,13 @@ async def file_update_server(websocket):
 
             # Rate-limit to MIN_SEND_INTERVAL_S so a daemon publishing at
             # > 30 Hz can't melt the WS frame budget.
-            since_last = time.time() - last_full_send_ts
+            since_last = time.monotonic() - last_full_send_ts
             if since_last < MIN_SEND_INTERVAL_S:
                 await asyncio.sleep(MIN_SEND_INTERVAL_S - since_last)
 
             last_seen_version = STATE_VERSION
             sig, data, rev, rcfg_bytes, aux = await _encoded_state()
-            now = time.time()
+            now = time.monotonic()
             unchanged = (sig == last_signature)
             within_force_window = (now - last_full_send_ts) < HEARTBEAT_FORCE_SECONDS
 
@@ -741,7 +744,11 @@ def _health_check(connection, request):
     """Answer GET /healthz with 200 instead of a WebSocket handshake, so the
     desktop app's liveness probe doesn't log a failed handshake each time."""
     if request.path == HEALTH_PATH:
-        return connection.respond(HTTPStatus.OK, "ok\n")
+        state = _augment_fw_state(dict(LATEST_FW_STATE))
+        return connection.respond(HTTPStatus.OK, json.dumps({
+            "websocket": "ok", "daemon_active": bool(state.get("daemon_active")),
+            "source_timestamp": state.get("daemon_lup"),
+        }))
     return None
 
 
@@ -763,7 +770,7 @@ async def main():
     # can outweigh the bandwidth saved now that payloads are compact (T19);
     # WS_COMPRESSION=none turns it off so the two can be compared on the Pi.
     compression = None if os.environ.get("WS_COMPRESSION", "deflate").lower() == "none" else "deflate"
-    server = await websockets.serve(file_update_server, WS_BIND, 8090,
+    server = await websockets.serve(file_update_server, WS_BIND, int(os.environ.get("BYH_WS_PORT", "8090")),
                                     compression=compression, ping_interval=10, ping_timeout=10,
                                     process_request=_health_check)
     print("WebSocket server is running")

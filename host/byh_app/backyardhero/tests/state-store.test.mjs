@@ -28,3 +28,18 @@ test('full snapshots retain unchanged receivers while live changes propagate', (
   assert.notEqual(after.fw_state.receivers.a, before.fw_state.receivers.a);
   assert.equal(after.fw_state.receivers.b, before.fw_state.receivers.b);
 });
+
+test('configuration and status change together and local edits do not renew network time', () => {
+  const store = useStateAppStore;
+  const send = store.getState().handleSocketMessage;
+  send({ _rcfg: { a: { label: 'Old' } }, rev: 'A' });
+  send({ fw_state: { receivers_rev: 'A', receivers: { a: { drift: 1 } } } });
+  const original = store.getState().stateData;
+  send({ _rcfg: { b: { label: 'New' } }, rev: 'B' });
+  assert.equal(store.getState().stateData, original);
+  send({ fw_state: { receivers_rev: 'B', receivers: { b: { drift: 2 } } } });
+  assert.deepEqual(store.getState().stateData.fw_state.receivers, { b: { label: 'New', drift: 2 } });
+  store.setState({clientRxAt: 0});
+  store.getState().setStateData({fw_state: {}});
+  assert.equal(store.getState().clientRxAt, 0);
+});

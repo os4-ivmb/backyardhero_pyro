@@ -23,6 +23,12 @@ export default async function handler(req, res) {
     return res.status(err?.status || 500).json({ error: err?.message || 'Failed to resolve data context.' });
   }
 
+  if (req.method === 'GET' && repo.shows.summaries) {
+    const show = await repo.shows.getById(id);
+    if (!show) return res.status(404).json({ error: 'Show not found.' });
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.status(200).json(show);
+  }
   if (req.method === 'DELETE') {
     try {
       const result = await repo.shows.remove(id); // Run the delete query

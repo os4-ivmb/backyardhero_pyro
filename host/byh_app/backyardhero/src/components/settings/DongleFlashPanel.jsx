@@ -15,6 +15,7 @@ import useAppStore from "@/store/useAppStore";
 import { Button, Card, Badge, Modal, cn } from "@/design";
 import {
   fwOutOfDate,
+  flashActive,
   firmwareProduct,
   latestForBoard,
   PRODUCT_BIN_PREFIX,
@@ -87,7 +88,7 @@ function fmtElapsed(startMs, endMs) {
 // ---------------------------------------------------------------------------
 
 export default function DongleFlashPanel() {
-  const stateData = useStateFields(["fw_state.device_is_armed", "fw_state.dongle_board_type", "fw_state.dongle_board_type_reported", "fw_state.dongle_fw_version", "fw_state.dongle_radio", "fw_state.dongle_ota", "fw_state.ota", "fw_state.show_loaded"]);
+  const stateData = useStateFields(["fw_state.firmware_requests", "fw_state.receiver_usb", "fw_state.device_is_armed", "fw_state.dongle_board_type", "fw_state.dongle_board_type_reported", "fw_state.dongle_fw_version", "fw_state.dongle_radio", "fw_state.dongle_ota", "fw_state.ota", "fw_state.show_loaded"]);
   const { latestFirmware, fetchLatestFirmware } = useAppStore();
   const [open, setOpen] = useState(false);
   const [latestBusy, setLatestBusy] = useState(false);
@@ -113,19 +114,25 @@ export default function DongleFlashPanel() {
   const receiverOtaActive = ["submitted", "prep", "streaming", "finalizing"]
     .includes(receiverOtaPhase);
 
-  const blockedReason = isShowLoaded
-    ? "Cannot flash the base while a show is loaded."
-    : isArmed
-      ? "Cannot flash the base while the system is armed."
-      : receiverOtaActive
-        ? "Cannot flash the base while a receiver OTA flash is in flight."
-        : null;
+  const blockedReason = flashActive(stateData?.fw_state?.receiver_usb)
+    ? "A USB receiver flash is in progress."
+    : isShowLoaded
+      ? "Cannot flash the base while a show is loaded."
+      : isArmed
+        ? "Cannot flash the base while the system is armed."
+        : receiverOtaActive
+          ? "Cannot flash the base while a receiver OTA flash is in flight."
+          : null;
 
-  const phase = dongleOta?.phase || "idle";
+  const request = stateData?.fw_state?.firmware_requests?.dongle;
+  const pending = request?.phase === "queued";
+  const phase = dongleOta?.phase === "done" && !dongleOta.verified ? "error" : dongleOta?.phase || "idle";
   const phaseMeta = PHASE_META[phase] || PHASE_META.idle;
-  const isActive = ACTIVE_PHASES.has(phase);
+  const isActive = pending || ACTIVE_PHASES.has(phase);
 
   const summary = useMemo(() => {
+    if (pending) return "Update queued. Waiting for the host…";
+    if (request?.phase === "rejected") return request.error;
     if (!dongleOta || phase === "idle") {
       if (dongleFw != null) {
         return `Base running v${dongleFw}. No update in progress.`;
@@ -146,7 +153,7 @@ export default function DongleFlashPanel() {
     }
     const pct = dongleOta.overall_pct ?? 0;
     return `${phaseMeta.label.toLowerCase()} (${pct}%)`;
-  }, [dongleOta, phase, phaseMeta.label, dongleFw]);
+  }, [dongleOta, phase, phaseMeta.label, dongleFw, pending, request]);
 
   // Latest published firmware for this dongle's product (os4_dongle or
   // byh_omni). null when offline / not fetched / board type unknown -- in
@@ -171,21 +178,22 @@ export default function DongleFlashPanel() {
       setLatestMsg({ tone: "warn", text: blockedReason });
       return;
     }
+    if (dongleTypeInferred && !confirmDedicated()) return;
     setLatestBusy(true);
     try {
-      const { data } = await axios.post("/api/system/flash_latest", {
+      await axios.post("/api/system/flash_latest", {
         device: "dongle",
+        confirmDedicated: dongleTypeInferred,
+        version: latestDongleVersion,
+        sha256: latestDongle?.sha256,
       });
-      setLatestMsg({
-        tone: "ok",
-        text: `Flashing base with ${PRODUCT_BIN_PREFIX[data.product] || "firmware"} v${data.version}…`,
-      });
+
     } catch (e) {
       setLatestMsg({ tone: "danger", text: e?.response?.data?.error || e.message });
     } finally {
       setLatestBusy(false);
     }
-  }, [blockedReason]);
+  }, [blockedReason, dongleTypeInferred, latestDongleVersion, latestDongle?.sha256]);
 
   return (
     <div className="flex flex-col gap-3" data-fw-version={FW_VERSION}>
@@ -203,7 +211,7 @@ export default function DongleFlashPanel() {
         the <code>flash_dongle.py --full</code> CLI on the host.
       </p>
 
-      <div className="flex items-start gap-3 text-sm">
+      <div className="flex flex-wrap items-start gap-3 text-sm">
         <div className="flex flex-col">
           <span className="eyebrow">Status</span>
           <span className="text-base text-fg-primary flex items-center gap-2 mt-0.5">
@@ -211,7 +219,7 @@ export default function DongleFlashPanel() {
             <span className="text-fg-muted text-xs">{summary}</span>
           </span>
         </div>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center gap-2">
           <Button
             variant="ghost"
             size="sm"
@@ -227,7 +235,7 @@ export default function DongleFlashPanel() {
               size="sm"
               onClick={handleFlashLatest}
               leading={<MdCloudDownload />}
-              disabled={latestBusy || isActive || !!blockedReason}
+              disabled={latestDongle?.stale || dongleFw > latestDongleVersion || latestBusy || isActive || !!blockedReason}
               loading={latestBusy}
               title={
                 blockedReason ||
@@ -260,6 +268,9 @@ export default function DongleFlashPanel() {
         </p>
       )}
 
+      {dongleProduct && latestFirmware?.[dongleProduct]?.available && !latestDongle && (
+        <p className="text-xs text-warn-fg">No compatible release for this radio.</p>
+      )}
       {dongleTypeInferred && latestDongleVersion != null && (
         <p className="text-xs text-warn-fg">
           This base&apos;s firmware doesn&apos;t report its board type, so it&apos;s
@@ -284,17 +295,25 @@ export default function DongleFlashPanel() {
       <FlashModal
         isOpen={open}
         onClose={() => setOpen(false)}
+        dongleTypeInferred={dongleTypeInferred}
         dongleOta={dongleOta}
         dongleFw={dongleFw}
         phase={phase}
         isActive={isActive}
-        blockedReason={blockedReason}
+        blockedReason={pending ? "Waiting for the host to accept the update." : blockedReason}
+        request={request}
       />
     </div>
   );
 }
 
+function confirmDedicated() {
+  return window.confirm("The base did not report its type. Continue only if you have a dedicated base. For an Omni, cancel and use USB recovery.");
+}
+
 function FlashModal({
+  request,
+  dongleTypeInferred,
   isOpen,
   onClose,
   dongleOta,
@@ -306,6 +325,10 @@ function FlashModal({
   const [file, setFile] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState(null);
+  useEffect(() => {
+    if (request?.phase === "rejected") setSubmitError(request.error);
+    if (request?.phase === "accepted") setSubmitError(null);
+  }, [request?.job_id, request?.phase, request?.error]);
   const [confirmDisruptive, setConfirmDisruptive] = useState(false);
   const [selectedPort, setSelectedPort] = useState("");
   const fileInputRef = useRef(null);
@@ -388,10 +411,12 @@ function FlashModal({
       return;
     }
 
+    if (dongleTypeInferred && !confirmDedicated()) return;
     setSubmitting(true);
     try {
       const buf = await file.arrayBuffer();
       await axios.post("/api/system/dongle_flash", {
+        confirmDedicated: dongleTypeInferred,
         name: file.name,
         image_b64: arrayBufferToBase64(buf),
       });
@@ -400,7 +425,7 @@ function FlashModal({
     } finally {
       setSubmitting(false);
     }
-  }, [blockedReason, confirmDisruptive, file]);
+  }, [blockedReason, confirmDisruptive, file, dongleTypeInferred]);
 
   const handleAbort = useCallback(async () => {
     try {
@@ -657,7 +682,7 @@ function FlashModal({
             )}
             {phase === "done" && (
               <div className="mt-3 flex items-center gap-2 text-sm text-ok-fg">
-                <MdCheckCircle /> Base rebooted; bridge has reattached.
+                <MdCheckCircle /> Base reported v{dongleOta.reported_version} after restart.
               </div>
             )}
           </Card>

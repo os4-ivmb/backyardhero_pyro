@@ -21,6 +21,7 @@ from protocol_handler.BYHProtocolHandler import (
     BYHProtocolHandler, START_SEQUENCE_STEPS, RF433_REPEAT_DEFAULT, clamp_rf433_repeat,
 )
 from protocol_handler.CommandWindow import CommandWindow
+from protocol_handler.DongleFlashDriver import DongleFlashDriver
 from protocol_handler import rf_key
 from protocol_handler.rf_stage import RfStage, RfStageError
 
@@ -39,13 +40,13 @@ LED_FILE_PATH_WEB = os.path.join(_DATA_DIR, "webactstate")
 COMMAND_DIR = os.path.join(_RUN_DIR, "d_cmd")
 COMMAND_POLL_INTERVAL_S = 0.05
 COMMAND_MAX_AGE_S = 5.0
-AGE_EXEMPT_COMMANDS = {"stop_show", "stop_schedule", "abort_show_load", "ota_flash_abort", "dongle_flash_abort"}
+AGE_EXEMPT_COMMANDS = {"stop_show", "stop_schedule", "abort_show_load", "ota_flash_abort", "dongle_flash_abort", "receiver_usb_abort"}
 # Command types that can run for seconds (cue sends, DB reloads, flash
 # staging). They run one at a time on the slow lane so stop, abort and
 # manual fire are never queued behind them (T16).
 SLOW_LANE_COMMANDS = {
     'load_show', 'unload_show', 'reload_receivers',
-    'ota_flash_start', 'dongle_flash_start',
+    'ota_flash_start', 'dongle_flash_start', 'receiver_usb_start',
 }
 CURSOR_FILE = os.path.join(_RUN_DIR, "fw_cursor")
 FIRING_FILE = os.path.join(_RUN_DIR, "fw_firing")
@@ -71,6 +72,7 @@ BRIDGE_HOST = os.environ.get("BYH_BRIDGE_HOST", "host.docker.internal")
 BRIDGE_PORT = int(os.environ.get("BYH_BRIDGE_PORT", "9000"))
 DB_PATH = os.path.join(_DATA_DIR, "backyardhero.db")
 STATE_FILE_PATH = os.path.join(_DATA_DIR, "state")
+PREFERENCES_PATH = os.path.join(_DATA_DIR, "host_preferences.json")
 # M1: minimum wall-clock interval between /data/state FILE writes. The
 # in-RAM unix-socket push to the WS server is unthrottled (sub-ms, no SD
 # wear); the file is only a crash-recovery snapshot + the WS server's
@@ -448,6 +450,7 @@ class FireworkDaemon:
         # on the dongle, so this also sets the minimum spacing between
         # back-to-back Bilusocn cues. Persisted as settings.rf433_repeat_ct.
         self.rf433_repetition = RF433_REPEAT_DEFAULT
+        self._preferences_lock = threading.Lock()
         self.led_brightness = 10
         self.bad_serial_ct = 0
         self.serial_baud = BAUD_RATE
@@ -474,6 +477,8 @@ class FireworkDaemon:
         self.receiver_ignored = []
         self.time_cursor = None
         self.protocol_handler = None
+        # USB setup also works on a bench without a connected base.
+        self.receiver_usb = DongleFlashDriver(self, receiver=True)
         self.delegate_start_to_client = True
         self.waiting_for_client_start = False
         # W5(perf): last command the daemon actually consumed off the
@@ -484,6 +489,7 @@ class FireworkDaemon:
         # building a second back-channel. Reject *reasons* still flow via
         # the error log -> WS aux channel.
         self.last_command_ack = None
+        self.firmware_requests = {}
         self.fire_check_failures = []
         self.tcp_buffer = ""
         # Bytes carried over from the previous recv() that didn't end on a
@@ -578,6 +584,8 @@ class FireworkDaemon:
         # file is picked up immediately instead of on the next 50ms poll.
         # Long-running commands go to a single slow-lane worker.
         self._cmd_wake = threading.Event()
+        self._metadata_cv = threading.Condition()
+        self._metadata_pending = {}
         self._slow_cv = threading.Condition()
         self._slow_queue = deque()
         self._slow_running_type = None
@@ -668,6 +676,40 @@ class FireworkDaemon:
             if not (show_loaded or show_thread):
                 os._exit(70)
 
+    def queue_receiver_metadata(self, handler, ident, fields):
+        # Bound pending work by distinct receivers. Partial reports merge
+        # only within one source identity, never across a board replacement.
+        with self._metadata_cv:
+            if not self.running:
+                return
+            prior = self._metadata_pending.get(ident)
+            if prior is None and len(self._metadata_pending) >= 256:
+                self.write_error("Receiver metadata backlog full. Refresh configuration later.")
+                return
+            if prior and prior[0] is handler:
+                previous = prior[1]
+                if all(fields.get(k, v) == v for k, v in previous.items()
+                       if k in ('bt', 'radio', 'bv')):
+                    fields = {**previous, **fields}
+            self._metadata_pending[ident] = (handler, fields)
+            self._metadata_cv.notify()
+
+    def metadata_writer(self):
+        while True:
+            with self._metadata_cv:
+                self._metadata_cv.wait_for(lambda: self._metadata_pending or not self.running)
+                if not self._metadata_pending:
+                    return
+                ident = next(iter(self._metadata_pending))
+                handler, fields = self._metadata_pending.pop(ident)
+            if handler is not self.protocol_handler:
+                continue
+            try:
+                handler._persist_rxcfg_to_db(ident, **fields)
+                self.mark_state_dirty()
+            except Exception as exc:
+                self.write_error(f"Receiver metadata write failed for {ident}: {exc}")
+
     def mark_state_dirty(self):
         """Signal the flusher that a snapshot needs to be published.
 
@@ -720,7 +762,7 @@ class FireworkDaemon:
         except (FileNotFoundError, ConnectionRefusedError, BlockingIOError):
             # Most common case: WS server hasn't bound yet. The file
             # write is the fallback; don't spam the log.
-            pass
+            return False
         except OSError as e:
             if e.errno == errno.EMSGSIZE:
                 # Snapshot bigger than the socket send buffer. Live updates
@@ -738,10 +780,12 @@ class FireworkDaemon:
             if not self._state_pub_warned:
                 print(f"State socket publish failed (will keep trying): {e}")
                 self._state_pub_warned = True
+            return False
         except Exception as e:
             if not self._state_pub_warned:
                 print(f"State socket publish failed (will keep trying): {e}")
                 self._state_pub_warned = True
+            return False
         return True
 
     def _publish_show_state_marker(self, show_loaded, show_running):
@@ -860,9 +904,25 @@ class FireworkDaemon:
         except Exception as e:
             print(f"Error loading LED state: {e}")
 
+    def _save_preferences(self):
+        # Preserve preferences independently of the disposable status cache.
+        with self._preferences_lock:
+            record = {"settings": {
+                "led_brightness": self.led_brightness,
+                "rf433_repeat_ct": self.rf433_repetition,
+                "receiver_scope": self.receiver_scope,
+                "receiver_scope_show_id": self.receiver_scope_show_id,
+                "receiver_ignored": self.receiver_ignored,
+            }}
+            try:
+                atomic_write(PREFERENCES_PATH, json.dumps(record))
+            except OSError as exc:
+                self.write_error(f"Could not save preferences: {exc}")
+
     def setup_settings(self):
         try:
-            with open(STATE_FILE_PATH, 'r', encoding='utf-8') as file:
+            source = PREFERENCES_PATH if os.path.exists(PREFERENCES_PATH) else STATE_FILE_PATH
+            with open(source, 'r', encoding='utf-8') as file:
                 data = json.load(file)
 
                 cfg_file = data.get('settings')
@@ -877,6 +937,8 @@ class FireworkDaemon:
                         self.receiver_scope_show_id = cfg_file.get("receiver_scope_show_id")
                     self.receiver_ignored = self._clean_receiver_scope(
                         cfg_file.get("receiver_ignored")) or []
+                    if source == STATE_FILE_PATH:
+                        self._save_preferences()
 
 
             
@@ -1075,6 +1137,10 @@ class FireworkDaemon:
                         # complete newline-terminated lines. Anything after
                         # the last \n stays for the next read.
                         self.tcp_recv_buffer.extend(data)
+                        if len(self.tcp_recv_buffer) > 1024 * 1024:
+                            self._close_tcp_socket()
+                            self.write_error("Bridge input exceeds the line size limit")
+                            continue
                         last_nl = self.tcp_recv_buffer.rfind(b"\n")
                         if last_nl < 0:
                             # No complete line yet; wait for more bytes.
@@ -1095,7 +1161,8 @@ class FireworkDaemon:
                             if line.startswith('TR '):
                                 continue
                             if line:
-                                if self.debug_enabled():
+                                # Keep the serial reader moving during large OTA transfers.
+                                if self.debug_enabled() and not line.startswith(("OA ", "ON ")):
                                     print(line)
                                 bypass=False
                                 if line[0] == '{':
@@ -1177,6 +1244,8 @@ class FireworkDaemon:
                                         if(self.debug_enabled()):
                                             print("Could not process assumedly TCP. Building backup buffer")
                                         self.tcp_buffer = (self.tcp_buffer or "") + line
+                                        if len(self.tcp_buffer) > 1024 * 1024:
+                                            self.tcp_buffer = ""
                                 elif line[-1] == '}' and self.tcp_buffer:
                                     line = self.tcp_buffer + line 
                                     if(self.debug_enabled()):
@@ -1537,7 +1606,19 @@ class FireworkDaemon:
         # Fetching every receiver's config sends one query per receiver.
         return ctype == 'fetch_receiver_config' and not command.get('ident')
 
+    def _firmware_request(self, command, phase, error=None):
+        role = {"ota_flash_start": "receiver", "dongle_flash_start": "dongle",
+                "receiver_usb_start": "receiver_usb"}.get(command.get("type"))
+        if role and command.get("cmd_id"):
+            with self._slow_cv:
+                prior = self.firmware_requests.get(role, {})
+                if phase == "queued" or prior.get("job_id") == command["cmd_id"]:
+                    self.firmware_requests = {**self.firmware_requests, role: {
+                        "job_id": command["cmd_id"], "phase": phase, "error": error,
+                    }}
+
     def _enqueue_slow(self, command):
+        self._firmware_request(command, "queued")
         with self._slow_cv:
             if command.get('type') == 'load_show' and (
                 self._slow_running_type == 'load_show'
@@ -1566,7 +1647,9 @@ class FireworkDaemon:
                 self._slow_running_type = command.get('type')
             try:
                 self._handle_command_now(command)
+                self._firmware_request(command, "accepted")
             except Exception as e:
+                self._firmware_request(command, "rejected", str(e))
                 tb = traceback.format_exc()
                 print(f"Slow-lane command {command.get('type')} failed: {e}\n{tb}")
                 self.write_error(f"Command {command.get('type')} failed: {e}")
@@ -1699,6 +1782,25 @@ class FireworkDaemon:
         else:
             self.protocol_handler.handle_manual_fire(zone, target, kind=kind)
 
+    def start_receiver_usb(self, command):
+        driver = self.receiver_usb
+        handler = self.protocol_handler
+        expected = command.get("expected") or {}
+        report = getattr(self, "base_firmware_report", None)
+        if driver.is_busy():
+            return False, "A USB receiver flash is already in progress."
+        if self.is_armed or getattr(handler, "show_loaded", False) or getattr(handler, "load_waiting", False):
+            return False, "Disarm and unload the show before flashing a receiver."
+        if any(d and d.is_busy() for d in (getattr(handler, "ota_driver", None),
+                                          getattr(handler, "dongle_flash_driver", None))):
+            return False, "Another firmware update is in progress."
+        if expected.get("releaseBase") and report and time.monotonic() - report[0] < 10:
+            return False, "The base was just online. Check the USB port and retry."
+        if not expected.get("job_id") or expected["job_id"] != command.get("cmd_id"):
+            return False, "Invalid USB job ID."
+        return driver.start_job(mode=command.get("mode"), files=command.get("files"),
+                                file_names=command.get("file_names") or {}, expected=expected)
+
     def handle_command(self, command):
         """Handle a single command: long-running ones are queued on the slow
         lane, everything else runs here on the intake thread."""
@@ -1816,6 +1918,7 @@ class FireworkDaemon:
                 if(int(brightness)==0):
                     brightness=1
                 self.led_brightness = brightness
+                self._save_preferences()
                 self.led_handler.update("led_brightness", int(brightness))
             elif command['type'] == 'set_receiver_timeout':
                 self.led_handler.update("receiver_timeout_ms", int(command.get('timeout_ms', 30000)))
@@ -1828,6 +1931,7 @@ class FireworkDaemon:
                 self.debug_mode = int(command.get('debug_mode', 0))
             elif command['type'] == 'set_rf433_repeat':
                 self.rf433_repetition = clamp_rf433_repeat(command.get('repeat_ct'))
+                self._save_preferences()
             elif command['type'] == 'set_gpio_override':
                 # Software override for a physical dongle switch input
                 # (arm / switch / manfire). `active` toggles the override
@@ -2042,13 +2146,13 @@ class FireworkDaemon:
                 image_path = command.get('image_path')
                 rate = int(command.get('rate', 2))
                 if not ident or not image_path:
-                    self.write_error(
+                    raise ValueError(
                         "ota_flash_start refused: missing ident or image_path"
                     )
                 elif self.dongle_link == 'wireless':
                     # The hub link carries the same line protocol as USB,
                     # but receiver OTA is not supported over it.
-                    self.write_error(
+                    raise ValueError(
                         "ota_flash_start refused: receiver OTA is not "
                         "supported over a wireless hub connection. Switch "
                         "the dongle connection to USB."
@@ -2056,13 +2160,14 @@ class FireworkDaemon:
                 elif not (self.protocol_handler and hasattr(
                     self.protocol_handler, 'start_ota_flash'
                 )):
-                    self.write_error("ota_flash_start: protocol handler not ready.")
+                    raise ValueError("ota_flash_start: protocol handler not ready.")
                 else:
                     ok, msg = self.protocol_handler.start_ota_flash(
-                        ident=ident, image_path=image_path, rate=rate
+                        ident=ident, image_path=image_path, rate=rate,
+                        expected=command.get("expected"),
                     )
                     if not ok:
-                        self.write_error(f"ota_flash_start: {msg}")
+                        raise ValueError(f"ota_flash_start: {msg}")
                     else:
                         print(f"ota_flash_start: queued ({msg})")
             elif command['type'] == 'ota_flash_abort':
@@ -2074,6 +2179,15 @@ class FireworkDaemon:
                     ok, msg = self.protocol_handler.abort_ota_flash()
                     if not ok:
                         self.write_error(f"ota_flash_abort: {msg}")
+            elif command['type'] == 'receiver_usb_start':
+                ok, msg = self.start_receiver_usb(command)
+                if not ok:
+                    raise ValueError(f"receiver_usb_start: {msg}")
+            elif command['type'] == 'receiver_usb_abort':
+                snap = self.receiver_usb.snapshot()
+                if (self.receiver_usb.is_busy() and command.get('job_id')
+                        and (snap.get('expected') or {}).get('job_id') == command['job_id']):
+                    self.receiver_usb.abort()
             elif command['type'] == 'dongle_flash_start':
                 # UI-driven dongle update. The Next.js handler stages
                 # the .bin set under /tmp/ota_staging/<job>/ (which is
@@ -2086,23 +2200,24 @@ class FireworkDaemon:
                 files = command.get('files') or {}
                 file_names = command.get('file_names') or {}
                 if mode not in ('app', 'full'):
-                    self.write_error(
+                    raise ValueError(
                         f"dongle_flash_start refused: mode must be 'app' or 'full' (got {mode!r})"
                     )
                 elif not isinstance(files, dict) or not files:
-                    self.write_error(
+                    raise ValueError(
                         "dongle_flash_start refused: files must be a non-empty {offset: path} dict"
                     )
                 elif not (self.protocol_handler and hasattr(
                     self.protocol_handler, 'start_dongle_flash'
                 )):
-                    self.write_error("dongle_flash_start: protocol handler not ready.")
+                    raise ValueError("dongle_flash_start: protocol handler not ready.")
                 else:
                     ok, msg = self.protocol_handler.start_dongle_flash(
-                        mode=mode, files=files, file_names=file_names
+                        mode=mode, files=files, file_names=file_names,
+                        expected=command.get("expected"),
                     )
                     if not ok:
-                        self.write_error(f"dongle_flash_start: {msg}")
+                        raise ValueError(f"dongle_flash_start: {msg}")
                     else:
                         print(f"dongle_flash_start: queued ({msg})")
             elif command['type'] == 'dongle_flash_continue':
@@ -2220,6 +2335,7 @@ class FireworkDaemon:
                   if handler is not None and hasattr(handler, '_scoped_receiver_idents') else None)
         self.receiver_scope = scope
         self.receiver_scope_show_id = show_id if scope is not None else None
+        self._save_preferences()
         if before is not None and hasattr(handler, 'apply_receiver_scope'):
             try:
                 handler.apply_receiver_scope(before)
@@ -2263,6 +2379,7 @@ class FireworkDaemon:
         else:
             current = [i for i in current if i != ident]
         self.receiver_ignored = current
+        self._save_preferences()
         if handler is not None:
             rcv = (getattr(handler, 'receivers', None) or {}).get(ident)
             if ignored and rcv is not None:
@@ -2644,6 +2761,7 @@ class FireworkDaemon:
             # cmd_id against the id it generated on POST to clear the
             # "pending" spinner / fall back to a timeout warning.
             "last_command_ack": self.last_command_ack,
+            "firmware_requests": self.firmware_requests,
             "sst": self.protocol_handler is not None and self.protocol_handler.show_start_time,
             # Beat sync flash plan for the loaded show ({count, first_ms,
             # interval_ms, bpm, supported}) or None.
@@ -2669,6 +2787,7 @@ class FireworkDaemon:
             # /flash_dongle/status, with a small driver-side wrapper
             # for HTTP-layer errors. Same shape contract as `ota` so
             # the UI's progress widget logic is reusable.
+            "receiver_usb": self.receiver_usb.snapshot(),
             "dongle_ota": (
                 self.protocol_handler.get_dongle_flash_state()
                 if self.protocol_handler is not None
@@ -2811,8 +2930,6 @@ class FireworkDaemon:
         due = (now_ts - self._last_state_file_write_ts) >= STATE_FILE_MIN_INTERVAL_S
         if not (force_file or show_state_changed or due):
             return
-        self._last_state_file_write_ts = now_ts
-        self._last_state_file_show_state = cur_show_state
 
         # Atomic file publish for any out-of-process reader and for the
         # WS server's inotify fallback. We deliberately do NOT fsync()
@@ -2832,6 +2949,8 @@ class FireworkDaemon:
                 # No fsync: we publish via os.replace below, which is
                 # atomic on POSIX, and the data is regenerated each tick.
             replace_with_retry(tmp_path, STATE_FILE_PATH)
+            self._last_state_file_write_ts = now_ts
+            self._last_state_file_show_state = cur_show_state
             tmp_path = None  # successfully published, nothing to clean up
         except Exception as e:
             print(f"Error updating state file: {e}")
@@ -2870,6 +2989,8 @@ class FireworkDaemon:
     def stop(self):
         """Stop the daemon."""
         self.running = False
+        with self._metadata_cv:
+            self._metadata_cv.notify_all()
         self._cmd_wake.set()
         with self._slow_cv:
             self._slow_cv.notify_all()
@@ -2920,6 +3041,7 @@ class FireworkDaemon:
             threading.Thread(target=self.poll_command_dir, daemon=True),
             threading.Thread(target=self.watch_command_dir, daemon=True),
             threading.Thread(target=self.slow_lane_worker, daemon=True),
+            threading.Thread(target=self.metadata_writer, daemon=True),
             threading.Thread(target=self.read_from_tcp, daemon=True),
             #threading.Thread(target=self.listen_serial),
             threading.Thread(target=self.monitor_switch, daemon=True),

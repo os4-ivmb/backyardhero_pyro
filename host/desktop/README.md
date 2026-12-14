@@ -84,7 +84,7 @@ Outputs land in `host/desktop/dist/` (`.dmg` on macOS, `.exe` on Windows).
 `.github/workflows/build-desktop.yml` builds all three targets on matching
 runners (macOS arm64, macOS x64, Windows x64 — native bits can't
 cross-compile) and uploads the installers. Trigger via **workflow_dispatch**
-or by pushing a `desktop-v*` tag.
+for unpublished candidates. A `host-X.Y.Z` tag coordinates installers and Docker promotion. The packaged updater checks the signed release manifest against the installer feed before downloading.
 
 ### Signing / notarization
 

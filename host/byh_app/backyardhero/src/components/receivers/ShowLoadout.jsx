@@ -410,7 +410,8 @@ function ShowLoadout({ setCurrentTab }) {
             : null,
       };
 
-      await updateShow(stagedShow.id, updatedShowData);
+      const result = await updateShow(stagedShow.id, updatedShowData);
+      if (!result?.ok) throw new Error(result?.error || 'Location save failed');
       await asyncAlert("Receiver locations saved successfully!");
     } catch (error) {
       console.error('Failed to save receiver locations:', error);

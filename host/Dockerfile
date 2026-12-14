@@ -1,4 +1,6 @@
 FROM node:22-slim
+ARG BYH_HOST_VERSION
+ENV BYH_HOST_VERSION=$BYH_HOST_VERSION
 
 # Borrow a real CA bundle from the full node:22 image (same Debian release,
 # pulled from Docker Hub over 443). node:22-slim ships WITHOUT a system CA

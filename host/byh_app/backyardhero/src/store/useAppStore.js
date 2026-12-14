@@ -22,6 +22,7 @@ const receiverRowToStoreEntry = (row) => ({
   // os4_receiver, 1 = omni. Null until the first rxcfg after the host
   // learned about board types. Picks the OTA image.
   board_type: row.board_type ?? null,
+  radio: row.radio ?? null,
   cues_available: row.cues_available ?? null,
   config_data: row.config_data || {},
 });
@@ -116,6 +117,7 @@ const normalizeShowRow = (show) => {
 // the cache matches SQLite without a round-trip.
 const cacheRowFromSave = (base, payload, id) => {
   const merged = { ...base, ...payload, id };
+  for (const key of ['summary', 'stats', 'manual', 'imported', 'hasAudio']) delete merged[key];
   merged.audio_file = payload.audioFile ? JSON.stringify(payload.audioFile) : null;
   // `audioFile` in the payload is the multi-track blob; normalizeShowRow
   // re-derives the single-track alias from `audio_file`, so drop the blob.
@@ -129,6 +131,7 @@ const cacheRowFromSave = (base, payload, id) => {
 // data on rehydration. That avoids the classic persistence trap where an
 // inventory or show edit silently goes stale because a snapshot of it was
 // frozen in localStorage.
+const detailRequests = new Map();
 const useAppStore = create(persist((set, get) => ({
   // Shows state
   shows: [],
@@ -136,7 +139,7 @@ const useAppStore = create(persist((set, get) => ({
 
   fetchShows: async () => {
     try {
-      const { data } = await axios.get('/api/shows');
+      const { data } = await axios.get('/api/shows?summary=1');
       const showById = data.reduce((acc, show) => {
         normalizeShowRow(show);
         acc[show.id] = show;
@@ -147,18 +150,32 @@ const useAppStore = create(persist((set, get) => ({
       console.error('Failed to fetch shows:', error);
     }
   },
-  createShow: async (showData) => {
-    try {
-      const { data } = await axios.post('/api/shows', showData);
-      const newShow = cacheRowFromSave({}, showData, data.id);
-      set((state) => ({
-        shows: [...state.shows, newShow],
-        showById: { ...state.showById, [data.id]: newShow },
-      }));
-      return data.id
-    } catch (error) {
-      console.error('Failed to create show:', error);
+  fetchShowDetail: async (row) => {
+    if (!row?.summary) return row;
+    const { id } = row;
+    if (!detailRequests.has(row)) {
+      const request = axios.get(`/api/shows/${encodeURIComponent(id)}`).then(({ data }) => {
+        if (get().showById[id] !== row) return get().showById[id];
+        const detail = normalizeShowRow(data);
+        set(state => ({
+          shows: state.shows.map(s => s === row ? detail : s),
+          showById: { ...state.showById, [id]: detail },
+        }));
+        return detail;
+      }).finally(() => detailRequests.delete(row));
+      detailRequests.set(row, request);
     }
+    return detailRequests.get(row);
+  },
+  createShow: async (showData) => {
+    const { data } = await axios.post('/api/shows', showData);
+    if (!data?.id) throw new Error('Missing saved show ID');
+    const newShow = cacheRowFromSave({ created_at: data.created_at }, showData, data.id);
+    set((state) => ({
+      shows: [...state.shows, newShow],
+      showById: { ...state.showById, [data.id]: newShow },
+    }));
+    return data.id;
   },
   deleteShow: async (id) => {
     try {
@@ -280,6 +297,10 @@ const useAppStore = create(persist((set, get) => ({
       set({ stagedShowId: null, stagedShow: {} });
       return;
     }
+    if (found.summary) {
+      get().fetchShowDetail(found).catch(error => console.error('Could not restore show', error));
+      return;
+    }
     let items = [];
     try {
       items = JSON.parse(found.display_payload || '[]').map((pi) => applySegmentToCue({ ...inventoryById[pi.itemId], ...pi }, inventoryById[pi.itemId]));
@@ -399,12 +420,8 @@ const useAppStore = create(persist((set, get) => ({
     try {
       const { data } = await axios.get('/api/system/config');
       set({ systemConfig: data });
-      // Mirror the receivers block (already overlaid from DB by the API) into
-      // the dedicated `receivers` slice so the receivers admin UI doesn't
-      // need a second round-trip.
-      if (data && data.receivers) {
-        set({ receivers: data.receivers });
-      }
+      // Never replace a full receiver record with a partial projection.
+      if (data?.receivers) set({ receivers: data.receivers });
     } catch (error) {
       console.error('Failed to fetch system Config:', error);
     }

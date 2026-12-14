@@ -25,16 +25,13 @@ def test_mock_bridge_end_to_end(tmp_path):
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
         bridge_port = probe.getsockname()[1]
-    # WS currently has a fixed application port. Avoid interference with a live stack.
+    # Use a separate loopback endpoint even when a desktop host is running.
     with socket.socket() as probe:
-        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            probe.bind(('127.0.0.1', 8090))
-        except OSError:
-            import pytest
-            pytest.skip('WebSocket application port already in use')
+        probe.bind(('127.0.0.1', 0))
+        ws_port = probe.getsockname()[1]
     env = {**os.environ, 'BYH_DATA_DIR': str(data), 'BYH_CONFIG_DIR': str(ROOT / 'config'),
-           'BYH_RUN_DIR': str(run), 'BYH_BRIDGE_HOST': '127.0.0.1', 'BYH_BRIDGE_BIND': '127.0.0.1',
+           'BYH_RUN_DIR': str(run), 'BYH_WS_BIND': '127.0.0.1', 'BYH_WS_PORT': str(ws_port),
+            'BYH_BRIDGE_HOST': '127.0.0.1', 'BYH_BRIDGE_BIND': '127.0.0.1',
            'BYH_BRIDGE_PORT': str(bridge_port), 'PYTHONUNBUFFERED': '1'}
     processes, streams = [], []
     def start(script):
@@ -75,8 +72,8 @@ def test_mock_bridge_end_to_end(tmp_path):
         assert state()['settings']['led_brightness'] == 40
         assert not list((run / 'd_cmd').glob('*.json'))
         async def check_clients():
-            async with websockets.connect('ws://127.0.0.1:8090') as first:
-                async with websockets.connect('ws://127.0.0.1:8090') as second:
+            async with websockets.connect(f'ws://127.0.0.1:{ws_port}') as first:
+                async with websockets.connect(f'ws://127.0.0.1:{ws_port}') as second:
                     await asyncio.wait_for(second.recv(), 3)
                 await asyncio.sleep(.1)
                 assert (data / 'webactstate').read_text() == '1'

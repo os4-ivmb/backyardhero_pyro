@@ -28,6 +28,12 @@
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
 //
+// v49: One dual-radio app for all Omni boards and roles.
+//
+// v48: 2026-12-11 - Default fire pulse 250 ms (was 1000 ms) on receivers
+//   with no fire_duration_ms stored. Receivers set from the host keep their
+//   stored value.
+//
 // v47: 2026-12-11 - RF trace for diagnosing receivers the dongle hears
 //   badly (e.g. message LED flashing but the host never sees contact).
 //   * Receiver: `TRACE <0|1|2>` on USB serial. 1 = a `TR S` line a second
@@ -312,10 +318,12 @@ static const char* CONFIG_KEY_SX_PWR    = "sx_pwr";
 static const char* CONFIG_KEY_SX_PCAP   = "sx_pcap";
 static const char* CONFIG_KEY_RF_KEY    = "rf_key";   // v45: RF2 network key (16 bytes)
 
-// Default fire-pulse width if NVS is empty (matches the legacy
-// FIRE_MS_DURATION #define so unflashed-config receivers behave
-// identically to older firmware).
-#define DEFAULT_FIRE_DURATION_MS 1000
+// Default fire-pulse width if NVS is empty. 1000 ms (the legacy
+// FIRE_MS_DURATION) until v48; e-matches fire in a few ms at rated
+// current, so 250 ms still leaves wide margin for long leads or a sagging
+// battery while holding a shorted match on the supply for a quarter as
+// long. A receiver given a value from the host keeps it.
+#define DEFAULT_FIRE_DURATION_MS 250
 // Sanity bounds for incoming fire_duration_ms set requests. Anything
 // shorter than 50ms is unlikely to reliably fire an e-match; anything
 // longer than 5s holds the cue line in the firing state long enough
@@ -334,18 +342,12 @@ const bool RECEIVER_USES_V1_CUES = false;
 // Set to 1 for verbose serial logging (helpful for bringup, costs ms per cmd).
 // 1 = print the longest loop pass (us) once a second over USB serial.
 #define LOOP_TIMING_PRINT 0
-#define DEBUG_PRINT 1
+#define DEBUG_PRINT 0
 #define DBG_PRINT(x)   do { if (DEBUG_PRINT) Serial.print(x);   } while (0)
 #define DBG_PRINTLN(x) do { if (DEBUG_PRINT) Serial.println(x); } while (0)
 
-// OTA-specific debug logging. Independent from DEBUG_PRINT because OTA
-// flash mode is the most common thing operators want serial visibility
-// into (the radio link is opaque from the UI), but it's also useless
-// chatter during normal show operation. Defaults ON in this build so
-// that anyone watching a USB serial console while OTA-flashing this
-// receiver gets a per-event trace of state, errors, and progress
-// without recompiling. Set to 0 if you want a quieter receiver.
-#define OTA_DEBUG 1
+// USB CDC can block when a connected host stops reading. Opt in on the bench.
+#define OTA_DEBUG 0
 #define OTA_LOG(x)   do { if (OTA_DEBUG) Serial.print(x);   } while (0)
 #define OTA_LOGLN(x) do { if (OTA_DEBUG) Serial.println(x); } while (0)
 
@@ -368,7 +370,7 @@ const uint16_t SYNC_LED_FADE_TIME_MS = 1250;
 const uint32_t ACK_PAYLOAD_REFRESH_MS = 250;
 
 bool targetFiring[128] = { false };
-uint64_t fireStartTime[128] = { 0 };
+uint32_t fireStartTime[128] = { 0 };
 bool targetFired[128] = { false };
 
 bool gotCommand = false;
@@ -378,10 +380,10 @@ bool everConnected = false;
 // clock_offset. (Previously this was stored in synchronized-clock units
 // and a CLOCK_SYNC arrival could shift it relative to `now` by the
 // clock-offset delta -- which trips the 5s threshold on clock jumps.)
-uint64_t lastCmdReceivedMs = 0;
-uint64_t lastInputModeRunTime = 0;
-uint64_t lastMessageReceivedTime = 0;
-uint64_t lastAckPayloadRefresh = 0;
+uint32_t lastCmdReceivedMs = 0;
+uint32_t lastInputModeRunTime = 0;
+uint32_t lastMessageReceivedTime = 0;
+uint32_t lastAckPayloadRefresh = 0;
 
 // Rolling estimate of the inter-poll gap so the disconnect threshold can
 // adapt to the dongle's clockSyncIntervalMs without us being told. We
@@ -396,7 +398,7 @@ uint64_t lastAckPayloadRefresh = 0;
 uint32_t pollGapSamples[POLL_GAP_SAMPLES] = { 0 };
 uint8_t  pollGapNextIdx = 0;
 uint8_t  pollGapCount   = 0;
-uint64_t prevPollMs     = 0;
+uint32_t prevPollMs     = 0;
 
 // Floor / ceiling around the adaptive disconnect threshold. The floor
 // keeps fast pollers from triggering a false disconnect after a single
@@ -700,6 +702,7 @@ static_assert(sizeof(ReceiverConfigResponseMessage) == 17, "config response wire
 enum AnimType { ANIM_NONE = 0, ANIM_PULSING_YELLOW, ANIM_FLASHING_PURPLE, ANIM_SMOOTH_WAVE, ANIM_SMOOTHER_SWEEP };
 AnimType currentAnim = ANIM_NONE;
 uint32_t animStartMs = 0;
+uint32_t lastAnimStep = UINT32_MAX;
 
 // ---------------------------------------------------------------------------
 // OTA runtime state. Populated on OTA_BEGIN, consumed by OTA_DATA / OTA_END.
@@ -721,7 +724,8 @@ uint32_t otaCrc32Expected = 0;
 // polynomial / init / final-XOR below must match it exactly.
 uint32_t otaCrc32Running = 0xFFFFFFFF;
 uint8_t  otaPendingDataRate = 0;       // applied after we ACK OTA_BEGIN
-uint64_t otaLastActivityMs = 0;
+uint32_t otaStartedMs = 0;
+uint32_t otaProgressMs = 0;
 
 // True between handling a RECEIVER_CONFIG_QUERY and the next inbound
 // command. While set, refreshAckPayload() and the periodic 250ms
@@ -757,22 +761,14 @@ static uint32_t rftLastFrameMs = 0;
 // Last RECEIVER_STATUS written to the ACK FIFO (refreshAckPayloadIfChanged).
 ReceiverStatusMessage lastAckPayload;
 bool lastAckPayloadValid = false;
-// Watchdog for stuck OTA: if we go this long without any inbound radio
-// activity in flash mode, abort and return to normal operation so a
-// hung host doesn't strand the receiver.
+// Only successfully appended bytes extend the inactivity window.
 #define OTA_INACTIVITY_TIMEOUT_MS 30000UL
+#define OTA_MAX_DURATION_MS (30UL * 60 * 1000)
 
 RF24 radio;
 // v37: which radio this board has (from omniSelectHardware()).
 OmniRadioKind radioKind = OMNI_RADIO_NRF24;
-#if OMNI_FW_NRF24
 static inline bool isSx() { return radioKind == OMNI_RADIO_SX1280; }
-#else
-// SX1280-only image (omni_version.h): setup() stops early on any other board.
-static inline bool isSx() { return true; }
-#endif
-// v45: set on an SX1280-only image booted on a board without an SX1280.
-bool radioUnsupported = false;
 // v45 (T13) staged RF switch state; see serviceRfSwitch().
 uint8_t  rfGen = 0;
 uint8_t  rfPendingGen = RF_STAGE_CLEAR, rfPendingCh = 0, rfPendingProf = 0;
@@ -894,6 +890,7 @@ uint64_t getSynchronizedTime() {
 void requestAnim(AnimType a) {
   currentAnim = a;
   animStartMs = millis();
+  lastAnimStep = UINT32_MAX;
 }
 
 // Non-blocking animation tick. Returns true if it touched the strip this frame
@@ -901,6 +898,12 @@ void requestAnim(AnimType a) {
 bool updateNonBlockingAnim() {
   if (currentAnim == ANIM_NONE) return false;
   uint32_t elapsed = millis() - animStartMs;
+  // Skip identical strip transfers. All animation durations end on a step.
+  uint32_t interval = currentAnim == ANIM_PULSING_YELLOW ? 10 :
+                      currentAnim == ANIM_SMOOTHER_SWEEP ? 15 : 50;
+  uint32_t frame = elapsed / interval;
+  if (frame == lastAnimStep) return false;
+  lastAnimStep = frame;
 
   switch (currentAnim) {
     case ANIM_PULSING_YELLOW: {
@@ -1047,14 +1050,14 @@ void handleStartLoad(StartLoadMessage* msg) {
   DBG_PRINTLN(" targets.");
 }
 
-// Bounds-checked single-cue add (used by both SHOW_LOAD and SHOW_LOADN).
+// NUM_BOARDS includes a storage fallback when detection finds no hardware.
+bool validPosition(uint8_t position) {
+  return !noBoardsDetected && position < sizeof(targetFiring) / sizeof(targetFiring[0])
+      && position < NUM_BOARDS * 8;
+}
+
 void loadOneCue(uint32_t time, uint8_t position) {
-  if (position >= 128) return;
-  // L2: positions are 0-indexed, so the valid range is [0, NUM_BOARDS*8).
-  // The old `>` admitted position == NUM_BOARDS*8 (e.g. 64 with 8 boards),
-  // a ghost slot with no physical output that still counted toward load
-  // completion.
-  if (position >= (NUM_BOARDS * 8)) {
+  if (!validPosition(position)) {
     DBG_PRINTLN("LOAD ERR: TARGET EXCEEDS AVAILABLE.");
     return;
   }
@@ -1066,7 +1069,7 @@ void loadOneCue(uint32_t time, uint8_t position) {
 void recheckLoadComplete() {
   uint8_t cnt = 0;
   for (uint8_t i = 0; i < 128; i++) if (targetLoaded[i]) cnt++;
-  if (cnt >= expectedTargets) {
+  if (expectedTargets && cnt >= expectedTargets) {
     if (!loadComplete) DBG_PRINTLN("Show load complete.");
     loadComplete = true;
   }
@@ -1082,7 +1085,7 @@ void handleShowLoadN(ShowLoadNMessage* msg, uint8_t msgSize) {
   uint8_t count = msg->count;
   // v37: an SX1280 frame can carry more than the nRF24's 6 cues.
   uint8_t maxCues = isSx() ? SHOW_LOADN_MAX_CUES_BIG : SHOW_LOADN_MAX_CUES;
-  if (count > maxCues) count = maxCues;
+  if (!count || count > maxCues) return;
   // Each cue is sizeof(ShowLoadNCue); the wire size is 2 + count*sizeof(cue).
   uint16_t expected = 2 + (uint16_t)count * sizeof(ShowLoadNCue);
   if (msgSize < expected) {
@@ -1234,6 +1237,7 @@ void resetSystem() {
 }
 
 void fireTarget(uint8_t target_pos) {
+  if (!validPosition(target_pos)) return;
   targetFiring[target_pos] = true;
   fireStartTime[target_pos] = millis();
   refreshFiring();
@@ -1246,9 +1250,8 @@ void handleGeneric(GenericMessage* msg, uint8_t msgSize) {
   switch (msg->type) {
     case GENERIC_PLAY:
       if (isPlaying) { DBG_PRINTLN("dup play"); break; }
-      // Only a confirmed SHOW_START or a pause can be (re)started. A PLAY that
-      // was queued behind a STOP must not re-arm the show.
-      if (!startReady && !isPaused) { DBG_PRINTLN("play ignored: not armed"); break; }
+      // Both initial PLAY and resume require a still-valid SHOW_START.
+      if (!startReady || showStartTime == 0) { DBG_PRINTLN("play ignored: not armed"); break; }
       isPlaying = true;
       if (isPaused) {
         // Resume at `at` when given. If it is still in the future the
@@ -1265,6 +1268,8 @@ void handleGeneric(GenericMessage* msg, uint8_t msgSize) {
       isPaused = false;
       timePaused = 0;
       startReady = false;
+      showStartTime = 0;
+      showPauseTimeAcc = 0;
       beatFlashCount = 0;
       break;
     case GENERIC_RESET:
@@ -1272,7 +1277,7 @@ void handleGeneric(GenericMessage* msg, uint8_t msgSize) {
       break;
     case GENERIC_PAUSE:
       // A duplicate PAUSE must not move the pause point later.
-      if (isPaused) { DBG_PRINTLN("dup pause"); break; }
+      if (!isPlaying || isPaused || !startReady || showStartTime == 0) break;
       isPlaying = false;
       isPaused = true;
       timePaused = at ? at : getSynchronizedTime();
@@ -1563,25 +1568,14 @@ void handleOtaBegin(OtaBeginMessage* msg) {
     otaTeardown(OTA_ERR_BAD_BEGIN);
     return;
   }
-  // Idempotent fast-path: the dongle's OTA_BEGIN handshake intentionally
-  // sends OTA_BEGIN twice (once at 250kbps, once at the target rate) so
-  // it can read a fresh PREP_OK ACK out of the second auto-ACK. If we're
-  // already in PREP_OK with matching params, just bump the watchdog --
-  // re-running Update.abort+begin would burn ~10ms of flash erase work
-  // for nothing.
-  if (otaState == OTA_STATE_PREP_OK
-      && otaTotalSize == msg->totalSize
-      && otaTotalChunks == msg->totalChunks
-      && otaCrc32Expected == msg->crc32) {
-    otaPendingDataRate = msg->dataRate;
-    otaLastActivityMs = (uint64_t)millis();
+  // BEGIN is repeated during rate negotiation. Never reset a transfer or
+  // extend its deadline on a retry. A different image requires ABORT first.
+  if (otaIsActive()) {
+    if (otaState == OTA_STATE_PREP_OK && otaTotalSize == msg->totalSize &&
+        otaTotalChunks == msg->totalChunks && otaCrc32Expected == msg->crc32) {
+      otaPendingDataRate = msg->dataRate;
+    }
     return;
-  }
-  // If we were already in OTA mode (different params, or further along),
-  // abort the in-flight write before starting fresh. Lets the operator
-  // re-trigger an OTA without a reboot.
-  if (otaState != OTA_STATE_IDLE) {
-    Update.abort();
   }
   otaTotalSize     = msg->totalSize;
   otaTotalChunks   = msg->totalChunks;
@@ -1605,7 +1599,7 @@ void handleOtaBegin(OtaBeginMessage* msg) {
   // written chunk (otaCrc32Running) and compare against otaCrc32Expected
   // in handleOtaEnd before committing the image (H1).
   otaState = OTA_STATE_PREP_OK;
-  otaLastActivityMs = (uint64_t)millis();
+  otaStartedMs = otaProgressMs = millis();
   OTA_LOG(F("[OTA] BEGIN ok size="));
   OTA_LOG(otaTotalSize);
   OTA_LOG(F(" chunks="));
@@ -1641,7 +1635,6 @@ void handleOtaData(OtaDataMessage* hdr, uint8_t* data, uint8_t dataLen) {
       // lost, OR a stale frame from the radio FIFO). Re-ack with current
       // state and ignore -- writing it again would corrupt the
       // append-only Update stream.
-      otaLastActivityMs = (uint64_t)millis();
       return;
     }
     // Future gap (chunkIdx > expectedIdx): we missed one or more chunks.
@@ -1653,7 +1646,6 @@ void handleOtaData(OtaDataMessage* hdr, uint8_t* data, uint8_t dataLen) {
     OTA_LOG(expectedIdx);
     OTA_LOG(F(" lastApplied="));
     OTA_LOGLN(otaLastChunk);
-    otaLastActivityMs = (uint64_t)millis();
     return;
   }
 
@@ -1688,9 +1680,9 @@ void handleOtaData(OtaDataMessage* hdr, uint8_t* data, uint8_t dataLen) {
   otaCrc32Running = otaCrc32Update(otaCrc32Running, data, dataLen);
 
   otaBytesReceived += dataLen;
+  otaProgressMs = millis();
   otaLastChunk = hdr->chunkIdx;
   otaState = OTA_STATE_RUNNING;
-  otaLastActivityMs = (uint64_t)millis();
 
   // Periodic progress. Every 256 chunks (~7KB) is light enough not to
   // dominate the serial bandwidth even at 2Mbps OTA throughput.
@@ -1711,7 +1703,6 @@ void handleOtaData(OtaDataMessage* hdr, uint8_t* data, uint8_t dataLen) {
 // OTA status reply).
 void handleOtaData2(OtaData2Message* hdr, uint8_t* data, uint8_t dataLen) {
   if (otaState != OTA_STATE_PREP_OK && otaState != OTA_STATE_RUNNING) return;
-  otaLastActivityMs = (uint64_t)millis();
   if (hdr->offset != otaBytesReceived) return;
   if ((uint32_t)otaBytesReceived + dataLen > otaTotalSize) {
     otaTeardown(OTA_ERR_OVERSIZE);
@@ -1728,6 +1719,7 @@ void handleOtaData2(OtaData2Message* hdr, uint8_t* data, uint8_t dataLen) {
   }
   otaCrc32Running = otaCrc32Update(otaCrc32Running, data, dataLen);
   otaBytesReceived += dataLen;
+  otaProgressMs = millis();
   // lastChunk counts frames applied; the SX1280 dongle tracks bytes.
   otaLastChunk = (otaLastChunk == 0xFFFF) ? 0 : (uint16_t)(otaLastChunk + 1);
   otaState = OTA_STATE_RUNNING;
@@ -1794,6 +1786,15 @@ void handleOtaAbort() {
   otaTeardown(OTA_ERR_HOST_ABORT);
 }
 
+void rollbackPendingOnRadioFailure() {
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  esp_ota_img_states_t state;
+  if (running && esp_ota_get_state_partition(running, &state) == ESP_OK &&
+      state == ESP_OTA_IMG_PENDING_VERIFY) {
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+  }
+}
+
 // H2.2: boot self-test / rollback confirmation. When the bootloader is built
 // with CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE, a freshly-flashed OTA image
 // boots in ESP_OTA_IMG_PENDING_VERIFY. If the app never marks itself valid,
@@ -1823,19 +1824,34 @@ void otaMarkAppValidIfPending() {
   }
 }
 
+bool otaTimedOut(uint32_t now) {
+  return now - otaProgressMs >= OTA_INACTIVITY_TIMEOUT_MS ||
+         now - otaStartedMs >= OTA_MAX_DURATION_MS;
+}
+
+bool receiverIdleForOta() {
+  if (isPlaying || isPaused || startReady || currentShowId || expectedTargets || loadComplete) return false;
+  for (bool active : targetFiring) if (active) return false;
+  return true;
+}
+
 // Hot-path tick called from loop() while otaState != IDLE. We service
 // the radio aggressively (most frames are OTA_DATA), refresh the OTA
 // ACK after each one, and skip every other expensive thing the normal
 // loop does.
 void serviceOtaLoopIteration() {
-  bool sawAny = false;
+  // Bound each pass even if traffic never stops.
+  uint8_t budget = 8;
+  if (otaTimedOut(millis())) {
+    otaTeardown(OTA_ERR_HOST_ABORT);
+    return;
+  }
   uint8_t buf[RX_FRAME_CAP];
   uint8_t msgSize = 0;
   bool isBcast = false;
   uint32_t rxMs = 0;
-  while (radioNextFrame(buf, sizeof(buf), &msgSize, &isBcast, &rxMs)) {
+  while (otaIsActive() && budget-- && radioNextFrame(buf, sizeof(buf), &msgSize, &isBcast, &rxMs)) {
     if (isBcast) continue;
-    sawAny = true;
     uint8_t mType = buf[0];
     switch (mType) {
       case OTA_BEGIN:
@@ -1892,19 +1908,6 @@ void serviceOtaLoopIteration() {
         break;
     }
   }
-  if (sawAny) {
-    otaLastActivityMs = (uint64_t)millis();
-  }
-
-  // Watchdog: if the host wedges mid-transfer we don't want to be
-  // permanently parked at 2Mbps with no fleet polling. Tear down
-  // gracefully and resume normal operation.
-  if (otaState == OTA_STATE_PREP_OK || otaState == OTA_STATE_RUNNING) {
-    if ((uint64_t)millis() - otaLastActivityMs > OTA_INACTIVITY_TIMEOUT_MS) {
-      otaTeardown(OTA_ERR_HOST_ABORT);
-    }
-  }
-
   updateOtaStatusLEDs();
   // Tight wait so we don't busy-spin the CPU while idle between chunks.
   delay(1);
@@ -1938,6 +1941,21 @@ uint8_t currentStateFlags() {
   return f;
 }
 
+// Share only the physical input scan across closely spaced status/display
+// updates. Rebuild all software state flags for every response.
+uint8_t* inputSnapshot() {
+  static uint8_t inputs[sizeof(targetFiring) / sizeof(targetFiring[0]) / 8];
+  static bool sampled = false;
+  static uint32_t sampledAt = 0;
+  uint32_t now = micros();
+  if (!sampled || now - sampledAt >= 1000) {
+    readInputShiftRegister(inputs, NUM_BOARDS);
+    sampledAt = now;
+    sampled = true;
+  }
+  return inputs;
+}
+
 void buildStatus(ReceiverStatusMessage* msg) {
   uint32_t buildStartUs = micros();
   uint8_t bval = calculateBatteryLevel();
@@ -1953,8 +1971,7 @@ void buildStatus(ReceiverStatusMessage* msg) {
   msg->ident[sizeof(msg->ident) - 1] = '\0';
   msg->stateFlags = currentStateFlags();
 
-  uint8_t shiftInput[NUM_BOARDS];
-  readInputShiftRegister(shiftInput, NUM_BOARDS);
+  uint8_t* shiftInput = inputSnapshot();
   msg->cont64_0 = 0;
   msg->cont64_1 = 0;
   for (uint8_t i = 0; i < 8; i++) {
@@ -2094,8 +2111,8 @@ void handleConfigQuery(const uint8_t* buf, uint8_t len) {
   const ReceiverConfigSetMessage* m = (const ReceiverConfigSetMessage*)buf;
   if (m->flags & CFG_FLAG_SET_FIRE_DURATION) {
     saveFireDurationToNVS(m->fire_duration_ms);
-    Serial.print(F("Config: fire_duration_ms set to "));
-    Serial.println(fireDurationMs);
+    DBG_PRINT(F("Config: fire_duration_ms set to "));
+    DBG_PRINTLN(fireDurationMs);
   }
   if (len >= sizeof(ReceiverConfigSetMessageV44) &&
       (m->flags & (CFG_FLAG_SET_TX_POWER | CFG_FLAG_SET_RX_GAIN))) {
@@ -2121,10 +2138,8 @@ void handleConfigQuery(const uint8_t* buf, uint8_t len) {
       applyNrfRadioPower(true);
     }
     saveRadioPowerToNVS(setTx, txStore, setRx, rfRxGainRaw);
-    Serial.print(F("Config: tx_power_dbm="));
-    Serial.print(txPowerAppliedDbm());
-    Serial.print(F(" rx_gain=0x"));
-    Serial.println(rfRxGainNow(), HEX);
+    if (DEBUG_PRINT) Serial.printf("Config: tx_power_dbm=%d rx_gain=0x%X\n",
+                                   txPowerAppliedDbm(), rfRxGainNow());
   }
   // v45: SX1280 regional power cap (CFG_FLAG_SET_POWER_CAP). The cap is
   // clamped to the hardware limit, the TX power to the new cap, and both are
@@ -2195,9 +2210,9 @@ uint32_t adaptiveDisconnectMs() {
 // Record that we just heard a command from the dongle. Updates the
 // rolling gap estimate so adaptiveDisconnectMs() tracks the dongle's
 // current poll cadence.
-void notePollContact(uint64_t nowMs) {
+void notePollContact(uint32_t nowMs) {
   if (prevPollMs != 0) {
-    uint64_t delta = nowMs - prevPollMs;
+    uint32_t delta = nowMs - prevPollMs;
     // Guard against a >1 minute gap (we were probably actually
     // disconnected) corrupting the estimate. Anything beyond the cap
     // is itself a sign of trouble; we just don't let it skew the
@@ -2437,7 +2452,7 @@ void fillSxConfig(omni_sx::Config& sc) {
 }
 
 // nRF24 only. The nRF24 takes register writes only in standby or power
-// down, so leave RX around the write. startListening() flushes the ACK
+// down, so leave RX around the write. stopListening() flushes the ACK
 // FIFO; callers load the next ACK payload afterwards.
 void applyNrfRadioPower(bool listening) {
   if (listening) radio.stopListening();
@@ -2515,6 +2530,39 @@ bool readSerialLine(char* out, size_t outCap) {
 // provisioning command (whether or not it succeeded). Dongle mode routes
 // USB serial lines through here first so the same commissioning commands
 // work regardless of role.
+// A trace summary exceeds the USB FIFO. Keep one complete line and drain
+// only the space advertised by CDC per pass. Never wait for a reader.
+static char traceLine[384];
+static size_t traceOffset = 0, traceLength = 0;
+static uint32_t traceDropped = 0;
+
+void drainReceiverTrace() {
+  if (traceOffset == traceLength) return;
+  int space = Serial.availableForWrite();
+  if (space <= 0) return;
+  size_t n = traceLength - traceOffset;
+  if (n > (size_t)space) n = space;
+  traceOffset += Serial.write((const uint8_t*)traceLine + traceOffset, n);
+}
+
+void receiverTrace(const char* fmt, ...) {
+  if (traceOffset != traceLength) {
+    ++traceDropped;
+    return;
+  }
+  va_list args;
+  va_start(args, fmt);
+  int n = vsnprintf(traceLine, sizeof(traceLine), fmt, args);
+  va_end(args);
+  if (n <= 0 || (size_t)n >= sizeof(traceLine)) {
+    ++traceDropped;
+    return;
+  }
+  traceOffset = 0;
+  traceLength = n;
+  drainReceiverTrace();
+}
+
 // v47: once-a-second RF trace summary (TRACE 1 or 2). Counters reset after
 // each line, so every field is "in the last second" unless noted:
 //   rx / bc     addressed / broadcast frames received
@@ -2532,9 +2580,12 @@ void serviceRfTraceSummary() {
   uint32_t nowMs = millis();
   if (nowMs - lastMs < 1000) return;
   lastMs = nowMs;
-  Serial.printf("TR S %lu id=%u rx=%u bc=%u sent=%u empty=%u stuck=%u cfg=%u "
+  char rssi[24] = {};
+  if (isSx() && omni_sx::lastRxRssi() != SX_LQ_NONE)
+    snprintf(rssi, sizeof(rssi), " rssi=%d", omni_sx::lastRxRssi());
+  receiverTrace("TR S %lu id=%u rx=%u bc=%u sent=%u empty=%u stuck=%u cfg=%u "
                 "loads=%u same=%u hold=%u loop=%lu build=%lu proc=%lu "
-                "since=%lu gapest=%lu disc=%lu conn=%u nb=%d nbd=%u play=%u ch=%u",
+                "since=%lu gapest=%lu disc=%lu conn=%u nb=%d nbd=%u play=%u ch=%u%s disconnects=%u dropped=%lu\n",
                 (unsigned long)nowMs, (unsigned)NODE_ID, rft.rx, rft.bcast, rft.ackSent,
                 rft.ackEmpty, rft.ackStuck, rft.ackCfg, rft.loads, rft.loadsSame, rft.cfgHold,
                 (unsigned long)rft.loopMaxUs, (unsigned long)rft.buildMaxUs,
@@ -2542,10 +2593,7 @@ void serviceRfTraceSummary() {
                 (unsigned long)(rftLastFrameMs ? nowMs - rftLastFrameMs : 0),
                 (unsigned long)pollGapEstimateMs(), (unsigned long)adaptiveDisconnectMs(),
                 gotCommand ? 1 : 0, NUM_BOARDS, noBoardsDetected ? 1 : 0,
-                isPlaying ? 1 : 0, rfChannel);
-  if (isSx() && omni_sx::lastRxRssi() != SX_LQ_NONE) Serial.printf(" rssi=%d", omni_sx::lastRxRssi());
-  if (rft.disconnects) Serial.printf(" disconnects=%u", rft.disconnects);
-  Serial.println();
+                isPlaying ? 1 : 0, rfChannel, rssi, rft.disconnects, (unsigned long)traceDropped);
   memset(&rft, 0, sizeof(rft));
 }
 
@@ -2581,8 +2629,6 @@ bool handleProvisioningLine(const char* line) {
     Serial.print(boardVersion);
     // v37: flash_omni.py reads RADIO= to pick / guard the image.
     Serial.print(F(" RADIO="));
-    // The fitted radio, not isSx(): an SX1280-only image on an nRF24
-    // board (wrong-radio state) must still say nrf24.
     Serial.print(radioKind == OMNI_RADIO_SX1280 ? F("sx1280") : F("nrf24"));
     Serial.print(F(" FW="));
     Serial.print(FW_VERSION);
@@ -2633,8 +2679,6 @@ bool handleProvisioningLine(const char* line) {
     Serial.print(F(" RF_SYSTEM_ID="));
     Serial.print(rfSystemId);
     Serial.print(F(" RADIO="));
-    // The fitted radio, not isSx(): an SX1280-only image on an nRF24
-    // board (wrong-radio state) must still say nrf24.
     Serial.print(radioKind == OMNI_RADIO_SX1280 ? F("sx1280") : F("nrf24"));
     if (isSx()) {
       Serial.print(F(" SX_CHANNEL="));
@@ -3057,10 +3101,10 @@ void updateStatusLEDs() {
   uint32_t before[3];
   for (uint8_t i = 0; i < 3; i++) before[i] = statusStrip.getPixelColor(i);
   uint64_t now = getSynchronizedTime();
-  uint64_t currentMillis = millis();
+  uint32_t currentMillis = millis();
 
   if (lastMessageReceivedTime > 0) {
-    uint64_t timeSinceMessage = currentMillis - lastMessageReceivedTime;
+    uint32_t timeSinceMessage = currentMillis - lastMessageReceivedTime;
     uint16_t totalFadeDuration = 100 + RX_MESSAGE_FADE_TIME_MS;
     if (timeSinceMessage < 100) {
       statusStrip.setPixelColor(0, statusStrip.Color(255, 255, 255));
@@ -3300,18 +3344,23 @@ void displayInputStates(uint8_t *shiftInput) {
 }
 
 void refreshFiring() {
+  bool stripChanged = false;
   int targetCount = 0;
   for (int i = 0; i < 128; i++) if (targetFiring[i]) targetCount++;
   uint8_t targets[targetCount > 0 ? targetCount : 1];
   int index = 0;
   for (int i = 0; i < 128; i++) {
     if (targetFiring[i]) {
-      if (i < NUM_LEDS) strip.setPixelColor(i, COLOR_FIRING);
+      if (i < NUM_LEDS && strip.getPixelColor(i) != COLOR_FIRING) {
+        strip.setPixelColor(i, COLOR_FIRING);
+        stripChanged = true;
+        lastAnimStep = UINT32_MAX;
+      }
       targets[index++] = i;
     }
   }
-  strip.show();
   writeOutputShiftRegister(targets, targetCount);
+  if (stripChanged) strip.show();
 }
 
 void handleInputMode() {
@@ -3320,8 +3369,7 @@ void handleInputMode() {
   // flash that is lit (serviceBeatFlash repaints when it ends).
   if (currentAnim != ANIM_NONE) return;
   if (beatFlashLit) return;
-  uint8_t shiftInput[NUM_BOARDS];
-  readInputShiftRegister(shiftInput, NUM_BOARDS);
+  uint8_t* shiftInput = inputSnapshot();
   displayInputStates(shiftInput);
 }
 
@@ -3354,12 +3402,8 @@ void setup() {
   // Dongle mode pipelines OTA `flash_data` lines over USB; the default 256B
   // CDC RX buffer drops bytes between loop iterations. Must precede begin().
   Serial.setRxBufferSize(2048);
-  // Same TX-timeout reasoning as the dongle: prevent any Serial.print
-  // (incl. OTA_LOGLN inside the OTA hot path) from blocking the main
-  // loop indefinitely when the host isn't draining USB CDC. 50ms is
-  // long enough to never drop bytes in normal operation, short enough
-  // to keep the radio responsive even if the operator pulled the
-  // serial cable mid-OTA.
+  // CDC's timeout bounds lock acquisition only. Keep verbose logging
+  // disabled in production even when a host is connected.
   Serial.begin(115200);
   Serial.setTxTimeoutMs(50);
   delay(100);
@@ -3375,21 +3419,6 @@ void setup() {
   loadRfConfigFromNVS();
   loadRfKeyFromNVS();
   loadRfGenFromNVS();
-
-#if !OMNI_FW_NRF24
-  // v45: this image drives only the SX1280. On any other board, stay up on
-  // USB serial (GETID / SETRADIO / reflash all work) with a distinct LED
-  // pattern, and never mark an OTA image valid, so the bootloader rolls an
-  // OTA install back at the next reset.
-  if (omniPins->radio != OMNI_RADIO_SX1280) {
-    radioUnsupported = true;
-    statusStrip.begin();
-    Serial.println(F("ERROR: this firmware drives only the SX1280 radio and this board "
-                     "has none (or SETRADIO 1 forces nRF24). Flash the dual-radio "
-                     "image (byh_omni_v<N>-dual) or send SETRADIO 0."));
-    return;
-  }
-#endif
 
   pinMode(SHIFT_IN_CLOCK, OUTPUT);
   pinMode(SHIFT_IN_LATCH, OUTPUT);
@@ -3497,6 +3526,7 @@ void setup() {
   if (boardVersion < 6) SPI.begin(36, 37, 35);
   else                  SPI.begin(35, 33, 34);
 
+  uint8_t radioFailures = 0;
   bool radioStarted = false;
   while (!radioStarted) {
     if (boardVersion < 6) {
@@ -3505,6 +3535,7 @@ void setup() {
       radioStarted = radio.begin(&SPI, RF24_CE_PIN_V6_PLUS, RF24_CSN_PIN_V6_PLUS);
     }
     if (radioStarted) break;
+    if (radioFailures < 3 && ++radioFailures == 3) rollbackPendingOnRadioFailure();
     Serial.println(F("ERROR: Radio not responding!"));
     delay(5000);
   }
@@ -3526,8 +3557,6 @@ void setup() {
 
   radio.openReadingPipe(0, receiverReadAddress());
   radio.openReadingPipe(1, broadcastAddress());
-  radio.startListening();
-
   Serial.print(F("Receiver address: 0x"));
   Serial.println((uint32_t)receiverReadAddress(), HEX);
   }  // nRF24
@@ -3545,9 +3574,12 @@ void setup() {
     Serial.println("DEBUG_PRINT is enabled");
   }
 
-  // Pre-load an initial ACK payload so the very first command we receive can
-  // ACK back with current status.
+  // Load the first reply before the nRF24 starts accepting requests.
   refreshAckPayload();
+  if (!isSx()) radio.startListening();
+
+  // Arduino feeds the loop watchdog on each pass after setup.
+  enableLoopWDT();
 
   // H2.2: we've proven radio hardware + NVS identity are healthy, so confirm
   // this OTA image as valid (cancels a pending bootloader rollback). If the
@@ -3556,29 +3588,13 @@ void setup() {
   otaMarkAppValidIfPending();
 }
 
-// v45: wrong-radio state (SX1280-only image, no SX1280): status LEDs
-// alternate red / blue once a second.
-void updateWrongRadioStatusLEDs() {
-  bool phase = (millis() / 500) & 1;
-  for (int i = 0; i < STATUS_LED_COUNT; i++) {
-    bool red = ((i & 1) == 0) == phase;
-    statusStrip.setPixelColor(i, red ? statusStrip.Color(160, 0, 0) : statusStrip.Color(0, 0, 160));
-  }
-  statusStrip.show();
-}
-
 void loop() {
-  if (radioUnsupported) {
-    serviceSerialProvisioning();
-    updateWrongRadioStatusLEDs();
-    delay(10);
-    return;
-  }
   if (omniRole != OMNI_ROLE_RECEIVER) {
     omni_dongle::loop();
     return;
   }
 
+  drainReceiverTrace();
   // Serial provisioning is always live -- this is the only way to recover
   // a unit whose NODE_ID got wiped, and the only way to re-ID a unit in
   // the field without re-flashing.
@@ -3592,12 +3608,7 @@ void loop() {
 
   serviceRfSwitch();   // v45 (T13)
 
-  // While we're in OTA flash mode, run a tight inner loop dedicated to
-  // ingesting OTA frames + repainting the OTA status LEDs. Skip the
-  // normal show / poll-gap / disconnect machinery -- if a show was
-  // running it stays running on its loaded schedule (see runPlayLoop
-  // notes in v12), and the operator already gated this off "no show
-  // loaded" on the host side anyway.
+  // OTA exclusively owns dispatch after a locally verified idle transition.
   if (otaIsActive()) {
     serviceOtaLoopIteration();
     return;
@@ -3639,19 +3650,19 @@ void loop() {
     refreshAckPayload();
   }
 
-  uint64_t now = getSynchronizedTime();
-
   uint8_t buf[RX_FRAME_CAP];
   uint8_t msgSize = 0;
   bool isBcast = false;
   uint32_t rxMs = 0;
-  while (radioNextFrame(buf, sizeof(buf), &msgSize, &isBcast, &rxMs)) {
+  // Yield to housekeeping between bursts even if the FIFO keeps refilling.
+  uint8_t frameBudget = 8;
+  while (frameBudget-- && radioNextFrame(buf, sizeof(buf), &msgSize, &isBcast, &rxMs)) {
     uint8_t mType = buf[0];
     uint32_t procStartUs = micros();
     if (isBcast) {
       rft.bcast++;
       if (rfTraceLevel >= 2) {
-        Serial.printf("TR b %lu t=%u l=%u\n", (unsigned long)rxMs, mType, msgSize);
+        receiverTrace("TR b %lu t=%u l=%u\n", (unsigned long)rxMs, mType, msgSize);
       }
       // Broadcast control (T27): no ACK went out, so the ACK payload and
       // the poll-contact bookkeeping are left alone.
@@ -3664,7 +3675,7 @@ void loop() {
     lastMessageReceivedTime = millis();
     // Feed the adaptive-cadence estimator so the disconnect threshold
     // tracks whatever clockSyncIntervalMs the dongle is running on.
-    notePollContact((uint64_t)millis());
+    notePollContact(millis());
 
     // v47 trace: what did this frame's auto-ACK carry?
     {
@@ -3684,12 +3695,12 @@ void loop() {
       }
       if (rftReplyArmed && rftReplyType == RECEIVER_CONFIG_RESPONSE) rft.ackCfg++;
       if (rfTraceLevel >= 2) {
-        Serial.printf("TR r %lu t=%u l=%u gap=%lu ack=%s rt=%u fifo=%c\n",
+        receiverTrace("TR r %lu t=%u l=%u gap=%lu ack=%s rt=%u fifo=%c\n",
                       (unsigned long)rxMs, mType, msgSize,
                       (unsigned long)(rftLastFrameMs ? rxMs - rftLastFrameMs : 0),
                       ack, rftReplyArmed ? rftReplyType : 0, fifo);
       }
-      if (isSx() || radio.isFifo(true) == RF24_FIFO_EMPTY) rftReplyArmed = false;
+      if (isSx() || fifo == 'E') rftReplyArmed = false;
       rftLastFrameMs = rxMs;
     }
 
@@ -3726,12 +3737,11 @@ void loop() {
         resetSystem();
         break;
       case OTA_BEGIN:
-        if (msgSize >= sizeof(OtaBeginMessage)) {
+        if (receiverIdleForOta() && msgSize >= sizeof(OtaBeginMessage)) {
           handleOtaBegin((OtaBeginMessage*)buf);
-          // Refresh the ACK payload right now so the dongle's read of
-          // this very command carries the OTA prep status. Then hop the
-          // radio data rate to whatever the dongle asked for -- the
-          // ACK has already gone out at the previous (negotiated) rate.
+          // This frame already consumed the previous reply. Prepare the
+          // next reply before switching rates and hand off immediately.
+          configResponsePending = false;
           refreshOtaAckPayload();
           if (otaState == OTA_STATE_PREP_OK) {
             delay(2);  // let the radio drain the ACK before we hop
@@ -3739,8 +3749,8 @@ void loop() {
           }
           // Skip the normal status refresh / disconnect bookkeeping
           // below; we're now in OTA mode for the next iteration.
-          lastCmdReceivedMs = (uint64_t)millis();
-          continue;
+          lastCmdReceivedMs = millis();
+          return;
         }
         break;
       case OTA_QUERY:
@@ -3755,7 +3765,7 @@ void loop() {
           // already loaded in the ACK FIFO; the next inbound command
           // (the dongle queues a CLOCK_SYNC right after) will ride it
           // out and clear the flag.
-          lastCmdReceivedMs = (uint64_t)millis();
+          lastCmdReceivedMs = millis();
           continue;
         }
         break;
@@ -3781,7 +3791,7 @@ void loop() {
 
     // Stamp in raw millis (monotonic) so the disconnect math is
     // unaffected by handleClockSync mutating clock_offset above.
-    lastCmdReceivedMs = (uint64_t)millis();
+    lastCmdReceivedMs = millis();
     uint32_t procUs = micros() - procStartUs;
     if (procUs > rft.procMaxUs) rft.procMaxUs = procUs;
   }
@@ -3816,12 +3826,12 @@ void loop() {
   // mid-show to stop firing for the rest of the show, which is much
   // worse than the alternative of firing through the blackout. If the
   // operator wants a hard stop, they can hit the stop button.
-  uint64_t nowMs = (uint64_t)millis();
+  uint32_t nowMs = millis();
   uint32_t discMs = adaptiveDisconnectMs();
   if (nowMs - lastCmdReceivedMs > discMs && gotCommand) {
     rft.disconnects++;
     if (rfTraceLevel >= 1) {
-      Serial.printf("TR D %lu disc=%lu since=%lu gapest=%lu\n", (unsigned long)nowMs,
+      receiverTrace("TR D %lu disc=%lu since=%lu gapest=%lu\n", (unsigned long)nowMs,
                     (unsigned long)discMs, (unsigned long)(nowMs - lastCmdReceivedMs),
                     (unsigned long)pollGapEstimateMs());
     }

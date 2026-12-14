@@ -5,6 +5,7 @@ import {
   MdOutlineRocketLaunch,
   MdOutlineRouter,
   MdOutlineWifi,
+  MdUsb,
   MdStorage,
   MdOutlineCloudSync,
 } from "react-icons/md";
@@ -21,8 +22,7 @@ import GpioOverridePanel from "./GpioOverridePanel";
 import ProtocolConfig from "./ProtocolConfig";
 import RFScanPanel from "./RFScanPanel";
 import RfTracePanel from "./RfTracePanel";
-import OtaFlashPanel from "./OtaFlashPanel";
-import DongleFlashPanel from "./DongleFlashPanel";
+import FlashSection from "./FlashSection";
 import ReceiverConfigSettings from "./ReceiverConfigSettings";
 import RadioPowerSettings from "./RadioPowerSettings";
 import HostAudioSettings from "./HostAudioSettings";
@@ -41,6 +41,7 @@ import VersionFooter from "./VersionFooter";
 //               dongle FW v16+): broadcast fire_duration_ms, refresh
 //               every receiver's reported config, etc. Per-receiver
 //               overrides happen on the Receivers admin page.
+//   Flash     — receiver USB installs, receiver OTA and base updates.
 //   Debug     — diagnostics surface: RF spectrum scan + daemon timing
 //               knobs (receiver / command / clock-sync timeouts). This
 //               tab is "you only touch this if something is wrong."
@@ -58,6 +59,7 @@ import VersionFooter from "./VersionFooter";
 const TABS = [
   { key: "dongle", label: "Base", icon: <MdOutlineSettingsRemote />, visible: () => true },
   { key: "receivers", label: "Receivers", icon: <MdOutlineRouter />, visible: () => true },
+  { key: "flash", label: "Flash", icon: <MdUsb />, visible: (_, caps) => caps?.hardware === true },
   { key: "network", label: "Network", icon: <MdOutlineWifi />, visible: (host) => !!host?.is_raspberry_pi },
   { key: "data", label: "Data", icon: <MdStorage />, visible: () => true },
   { key: "cloud", label: "Cloud", icon: <MdOutlineCloudSync />, visible: () => true },
@@ -68,6 +70,7 @@ const TABS = [
 const SUBTITLES = {
   dongle: "Brightness, USB or wireless hub connection, retransmit count, debug mode.",
   receivers: "Fleet-wide receiver runtime knobs (fire pulse width, radio power, etc.).",
+  flash: "Install receiver firmware over USB, update over the air, or update the base.",
   network: "WiFi access point + system update.",
   data: "Export or import your Backyard Hero database.",
   cloud: "Push inventory, receivers, and shows to your cloud editor.",
@@ -89,14 +92,15 @@ function SettingCard({ title, eyebrow, className, children }) {
 export default function SettingsPanel() {
   const [tab, setTab] = useState("dongle");
   const host = useAppStore((s) => s.systemConfig?.host);
+  const caps = useAppStore((s) => s.systemConfig?.caps);
 
-  // Filter tabs through `visible(host)` so Pi-only sections drop out
+  // Filter tabs through `visible(host, caps)` so Pi-only sections drop out
   // entirely on dev laptops. `host` is undefined until the first
   // fetchSystemConfig() resolves; treat that as "not a Pi" so we don't
   // briefly flash a tab that's about to disappear.
   const visibleTabs = useMemo(
-    () => TABS.filter((t) => t.visible(host)),
-    [host]
+    () => TABS.filter((t) => t.visible(host, caps)),
+    [host, caps]
   );
 
   // If we're parked on a tab that just got hidden (e.g. user was on
@@ -119,7 +123,7 @@ export default function SettingsPanel() {
         <div
           role="tablist"
           aria-label="Settings sections"
-          className="flex items-stretch gap-1 border-b border-border-subtle mb-5"
+          className="flex items-stretch gap-1 overflow-x-auto whitespace-nowrap border-b border-border-subtle mb-5"
         >
           {visibleTabs.map((t) => {
             const active = t.key === tab;
@@ -145,6 +149,7 @@ export default function SettingsPanel() {
 
         {tab === "dongle" ? <DongleTab /> : null}
         {tab === "receivers" ? <ReceiversTab /> : null}
+        {tab === "flash" ? <FlashSection /> : null}
         {tab === "network" ? <NetworkTab /> : null}
         {tab === "data" ? <DataTab /> : null}
         {tab === "cloud" ? <CloudTab /> : null}
@@ -287,22 +292,6 @@ function DebugTab() {
         className="lg:col-span-2"
       >
         <RfTracePanel />
-      </SettingCard>
-
-      <SettingCard
-        title="OTA firmware flash"
-        eyebrow="Receiver update"
-        className="lg:col-span-2"
-      >
-        <OtaFlashPanel />
-      </SettingCard>
-
-      <SettingCard
-        title="Base firmware update"
-        eyebrow="Host-side flash"
-        className="lg:col-span-2"
-      >
-        <DongleFlashPanel />
       </SettingCard>
     </div>
   );

@@ -62,6 +62,8 @@ timeout /t 2 /nobreak > nul
 goto waitdocker
 :dockerready
 echo Docker engine is ready.
+python "%HOST_DIR%\run\preserve_data.py"
+if errorlevel 1 goto :end
 
 if not exist "%BRIDGE_VENV%\Scripts\activate.bat" (
     echo Creating bridge venv at %BRIDGE_VENV%...

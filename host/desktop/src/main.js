@@ -33,7 +33,7 @@ const { logger } = logmod;
 const { isWin, resources, userDirs } = require('./paths');
 const { Supervisor } = require('./supervisor');
 const { detectDonglePort } = require('./serial');
-const { initAutoUpdates } = require('./updater');
+const { initAutoUpdates, confirmStartup } = require('./updater');
 const { syncBaseConfig } = require('./config_sync');
 const { prepareUpgrade, writeHostVersion } = require('./upgrade');
 const { readShowState, showActive } = require('./showstate');
@@ -784,7 +784,12 @@ async function main() {
       return;
     }
   }
-  writeHostVersion(dirs.dataDir, app.getVersion(), upgrade.previous);
+  if (upgrade.error) {
+    dialog.showErrorBox('Database backup failed', upgrade.error + '\nStartup stopped to protect your data. Check free space and try again.');
+    quitConfirmed = true;
+    app.quit();
+    return;
+  }
 
   // Something else on our ports (a Docker copy, a dev server): say so (T16).
   if (!(await ensurePortsFree())) {
@@ -848,6 +853,8 @@ async function main() {
   });
 
   await showUiWhenReady({ reason: 'start' });
+  confirmStartup(uiReady);
+  if (uiReady) writeHostVersion(dirs.dataDir, app.getVersion(), upgrade.previous);
 }
 
 app.on('child-process-gone', (_e, details) => {

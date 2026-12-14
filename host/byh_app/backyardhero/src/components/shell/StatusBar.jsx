@@ -479,7 +479,7 @@ export default function StatusBar() {
                 <Badge
                   tone="warn"
                   size="xs"
-                  title={`Base firmware v${latestDongleVersion} available (running v${dongleFwVersion}). Update in Settings → Debug → Base firmware update.`}
+                  title={`Base firmware v${latestDongleVersion} available (running v${dongleFwVersion}). Update in Settings → Flash → Base firmware update.`}
                 >
                   Update v{latestDongleVersion}
                 </Badge>

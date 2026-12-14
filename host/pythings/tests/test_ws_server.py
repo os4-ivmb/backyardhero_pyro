@@ -103,3 +103,42 @@ def test_heartbeat_expires_daemon_liveness(modules):
     ws = modules[1]
     ws.LATEST_FW_STATE = {'daemon_lup': int((time.time() - 20) * 1000), 'daemon_active': True}
     assert json.loads(ws._heartbeat_bytes({}))['daemon_active'] is False
+
+
+def test_full_state_expires_without_a_version_change(modules, monkeypatch):
+    ws = modules[1]
+
+    async def aux():
+        return {}
+
+    monkeypatch.setattr(ws, '_get_aux_shared', aux)
+    ws.LATEST_FW_STATE = {'daemon_lup': int(time.time() * 1000), 'daemon_active': True}
+    assert json.loads(asyncio.run(ws._encoded_state())[1])['fw_state']['daemon_active']
+    monkeypatch.setattr(ws, 'DAEMON_INAC_SECONDS', -1)
+    assert not json.loads(asyncio.run(ws._encoded_state())[1])['fw_state']['daemon_active']
+
+
+def test_publish_errors_mark_channel_unavailable(modules):
+    class BadSocket:
+        def sendto(self, *_):
+            raise BlockingIOError()
+
+    daemon = modules[0].FireworkDaemon()
+    daemon._state_pub_sock = BadSocket()
+    assert daemon._publish_state_to_socket(b'{}') is False
+
+
+def test_metadata_queue_coalesces_and_discards_replaced_identity(modules):
+    from types import SimpleNamespace
+    daemon = modules[0].FireworkDaemon()
+    writes = {}
+    handler = SimpleNamespace(_persist_rxcfg_to_db=lambda ident, **fields: writes.update({ident: fields}))
+    daemon.protocol_handler = handler
+    daemon.queue_receiver_metadata(handler, 1, {'bv': 10, 'fw': 42})
+    daemon.queue_receiver_metadata(handler, 1, {'fw': 43})
+    daemon.queue_receiver_metadata(handler, 2, {'bv': 11, 'fw': 45})
+    daemon.queue_receiver_metadata(handler, 2, {'bv': 9})
+    daemon.queue_receiver_metadata(object(), 3, {'bv': 11})
+    daemon.running = False
+    daemon.metadata_writer()
+    assert writes == {1: {'bv': 10, 'fw': 43}, 2: {'bv': 9}}

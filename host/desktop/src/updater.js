@@ -68,7 +68,10 @@ const PROMPT_IDLE_MS = 30 * 1000;
 // not proceed.
 const INSTALL_WATCHDOG_MS = 20 * 1000;
 const MANIFEST_URL = 'https://backyard-hero.com/download/desktop/manifest.json';
-const DOWNLOAD_PAGE_URL = 'https://backyard-hero.com/download/';
+const { checkUpdate, installationResult } = require('./release');
+let releaseKey = null;
+let previousUpdate = null;
+let checkingRelease = false;
 
 let dataDir = null;
 let statusPath = null;
@@ -134,10 +137,16 @@ function fetchJson(url, timeoutMs = 10000) {
   });
 }
 
-async function manualDownloadUrl() {
-  const manifest = await fetchJson(MANIFEST_URL);
-  const key = `mac-${process.arch}`;
-  return manifest?.platforms?.[key]?.link || manifest?.platforms?.['mac-arm64']?.link || DOWNLOAD_PAGE_URL;
+function confirmStartup(ready) {
+  if (!app.isPackaged) return;
+  const result = installationResult(previousUpdate, app.getVersion(), ready);
+  if (!result) return;
+  const patch = { last_install: result, pending_version: null };
+  if (!result.verified) {
+    ulog.error(result.error);
+    Object.assign(patch, { phase: 'error', error: result.error });
+  }
+  writeStatus(patch);
 }
 
 function bindEvents() {
@@ -147,8 +156,18 @@ function bindEvents() {
 
   autoUpdater.on('update-available', async (info) => {
     const version = info?.version || null;
+    checkingRelease = true;
+    let downloadUrl;
+    try {
+      const platform = process.platform === 'darwin' ? 'mac-' + process.arch : 'win-' + process.arch;
+      downloadUrl = checkUpdate(await fetchJson(MANIFEST_URL), info, platform, releaseKey);
+    } catch (err) {
+      writeStatus({ phase: 'error', error: err.message });
+      return;
+    } finally {
+      checkingRelease = false;
+    }
     if (manualMode) {
-      const downloadUrl = await manualDownloadUrl();
       ulog.info(`v${version} available; manual download (unsigned macOS build): ${downloadUrl}`);
       writeStatus({
         phase: 'manual',
@@ -161,6 +180,8 @@ function bindEvents() {
       return;
     }
     writeStatus({ phase: 'downloading', available_version: version, progress_pct: 0, error: null, message: null });
+    try { await autoUpdater.downloadUpdate(); }
+    catch (err) { writeStatus({ phase: 'error', error: err.message }); }
   });
 
   autoUpdater.on('update-not-available', (info) => {
@@ -181,6 +202,7 @@ function bindEvents() {
     ulog.info(`update downloaded: v${info?.version}`);
     writeStatus({
       phase: 'downloaded',
+      pending_version: info?.version || null,
       available_version: info?.version || null,
       progress_pct: 100,
       error: null,
@@ -293,7 +315,7 @@ async function quitAndInstall() {
 }
 
 function checkForUpdates({ periodic = false } = {}) {
-  if (!autoUpdater || !app.isPackaged) return;
+  if (!autoUpdater || !app.isPackaged || checkingRelease || installing || lastStatus.phase === 'downloading') return;
   if (periodic && showState() !== 'idle') {
     ulog.info('periodic update check skipped: show loaded');
     return;
@@ -385,7 +407,10 @@ function initAutoUpdates(dirs, opts = {}) {
     return;
   }
 
-  autoUpdater.autoDownload = !manualMode;
+  releaseKey = opts.runtimeConfig?.releaseKey;
+  try { previousUpdate = JSON.parse(fs.readFileSync(statusPath, 'utf8')); } catch { previousUpdate = null; }
+  if (previousUpdate?.pending_version) lastStatus.pending_version = previousUpdate.pending_version;
+  autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = !manualMode;
   autoUpdater.logger = ulog;
   if (manualMode) {
@@ -400,4 +425,4 @@ function initAutoUpdates(dirs, opts = {}) {
   periodicTimer = setInterval(() => checkForUpdates({ periodic: true }), PERIODIC_CHECK_MS);
 }
 
-module.exports = { initAutoUpdates, checkForUpdates, quitAndInstall };
+module.exports = { initAutoUpdates, checkForUpdates, quitAndInstall, confirmStartup };

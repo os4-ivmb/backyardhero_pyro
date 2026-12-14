@@ -14,6 +14,7 @@ from .OtaFlashDriver import (
     OtaFlashDriver, OTA_CHUNK_BYTES, RADIO_NRF24, RADIO_SX1280, image_radios,
 )
 from .CommandWindow import RESULT_NAMES
+from .firmware_confirmation import report
 from .DongleFlashDriver import DongleFlashDriver
 from .beat_flash import beat_flash_plan
 
@@ -340,19 +341,15 @@ class BYHProtocolHandler:
         # Host RF trace (`TR h` lines): last online state logged per
         # receiver, as (daemon view, UI view).
         self._htrace_online = {}
+        self.firmware_reports = {}  # Only fresh rxcfg replies can confirm an OTA.
 
-        # OTA flash driver (firmware push from host -> dongle -> receiver).
-        # Single in-flight job at a time; the driver thread enforces this
-        # internally. Lives on the protocol handler so it can share the
-        # dongle's serial connection and pipe events from process_serial_in.
-        self.ota_driver = OtaFlashDriver(parent)
-
-        # Dongle-update driver. Talks HTTP to the host-side bridge's
-        # /flash_dongle endpoint -- the dongle's USB-CDC port is owned
-        # by the bridge process, so this driver can't drive esptool
-        # directly. It mirrors the bridge's per-job snapshot into
-        # fw_state.dongle_ota for the UI.
-        self.dongle_flash_driver = DongleFlashDriver(parent)
+        # A bridge reconnect replaces the handler while the worker may
+        # still be in flight. Keep one owner of the wire and route replies
+        # back to that same job, including across handler replacement.
+        previous = getattr(parent, "protocol_handler", None)
+        self.ota_driver = getattr(previous, "ota_driver", None) or OtaFlashDriver(parent)
+        self.dongle_flash_driver = (getattr(previous, "dongle_flash_driver", None)
+                                    or DongleFlashDriver(parent))
 
         self.load_initial_receiver_cfg()
         print(f"Initialized Protocol {self.protocol}")
@@ -699,7 +696,7 @@ class BYHProtocolHandler:
                 'total': len(new_map)}
 
     # ----- OTA flashing ------------------------------------------------
-    def start_ota_flash(self, ident, image_path, rate=2):
+    def start_ota_flash(self, ident, image_path, rate=2, expected=None):
         """Kick off an OTA flash job for the given receiver.
 
         image_path is a host filesystem path (typically dropped under
@@ -717,6 +714,10 @@ class BYHProtocolHandler:
                 "OTA refused: receiver OTA is not supported over a "
                 "wireless hub connection."
             )
+        if getattr(self.parent, "receiver_usb", None) and self.parent.receiver_usb.is_busy():
+            return False, "OTA refused: a USB receiver flash is in progress."
+        if self.dongle_flash_driver.is_busy():
+            return False, "OTA refused: a USB dongle update is in progress."
         if self.show_loaded:
             return False, "OTA refused: a show is currently loaded."
         if self.parent.is_armed:
@@ -760,7 +761,14 @@ class BYHProtocolHandler:
                     f"receiver's config (rxcfg) first."
                 )
 
+        if expected is not None:
+            radio = receiver_radio if receiver_radio is not None else dongle_radio
+            if (expected.get("ident") != ident or expected.get("role") != "receiver"
+                    or board_type != int(expected.get("product") == "omni")
+                    or expected.get("radio") != radio):
+                return False, "Receiver identity or radio changed since queueing."
         ok, msg = self.ota_driver.start_job(
+            expected=expected,
             ident=ident,
             image_bytes=image,
             rate=int(rate),
@@ -832,7 +840,7 @@ class BYHProtocolHandler:
         return self.ota_driver.snapshot()
 
     # ----- Dongle update (UI-driven host-side esptool flash) -----------
-    def start_dongle_flash(self, *, mode, files, file_names):
+    def start_dongle_flash(self, *, mode, files, file_names, expected=None):
         """Submit a dongle update job to the host-side flasher.
 
         Refuses if a show is loaded or the system is armed (same gating
@@ -845,6 +853,8 @@ class BYHProtocolHandler:
         validated existence + size before staging; we trust those checks
         and just hand the paths to the bridge.
         """
+        if getattr(self.parent, "receiver_usb", None) and self.parent.receiver_usb.is_busy():
+            return False, "Dongle update refused: a USB receiver flash is in progress."
         if self.show_loaded:
             return False, "Dongle update refused: a show is currently loaded."
         if self.parent.is_armed:
@@ -867,7 +877,13 @@ class BYHProtocolHandler:
                         f"'{version}' only drives {', '.join(sorted(image_radios(version)))}."
                     )
 
+        if expected is not None:
+            if (expected.get("role") != "dongle"
+                    or self.parent.dongle_board_type != int(expected.get("product") == "omni")
+                    or expected.get("radio") != self.parent.dongle_radio):
+                return False, "Base type or radio changed since queueing."
         ok, msg = self.dongle_flash_driver.start_job(
+            expected=expected,
             mode=mode, files=files, file_names=file_names,
         )
         if ok:
@@ -1263,6 +1279,11 @@ class BYHProtocolHandler:
             return True
 
         full_receiver = dict(self.receivers[ident].get('status') or {})
+        if any(abbr_dict.get(k) is not None and full_receiver.get(field) is not None
+               and str(abbr_dict[k]) != str(full_receiver[field])
+               for k, field in (('rd', 'radio'), ('bv', 'boardVersion'), ('bt', 'boardType'))):
+            full_receiver = {}
+            getattr(self, 'latency_samples', {}).pop(ident, None)
         for abbr_key, full_key in self._ABBR_KEY_MAP.items():
             if abbr_key not in abbr_dict:
                 continue
@@ -1473,7 +1494,7 @@ class BYHProtocolHandler:
                     raise
         BYHProtocolHandler._board_type_column_ready = True
 
-    def _persist_rxcfg_to_db(self, ident, fw, bv, ca, fire_dur, bt=None, rf_ch=None, rf_sid=None,
+    def _persist_rxcfg_to_db(self, ident, fw=None, bv=None, ca=None, fire_dur=None, bt=None, rf_ch=None, rf_sid=None,
                              radio=None, tx_power_dbm=None, rx_gain=None):
         """Mirror the receiver-reported config into the Receivers table.
 
@@ -1497,8 +1518,9 @@ class BYHProtocolHandler:
                 conn.row_factory = sqlite3.Row
                 cur = conn.cursor()
                 self._ensure_board_type_column(cur)
+                conn.execute("BEGIN IMMEDIATE")
                 cur.execute(
-                    "SELECT type, cues_data, config_data FROM Receivers WHERE id = ?",
+                    "SELECT * FROM Receivers WHERE id = ?",
                     (ident,),
                 )
                 row = cur.fetchone()
@@ -1524,20 +1546,13 @@ class BYHProtocolHandler:
                 if rx_gain is not None:
                     cfg['rx_gain'] = int(rx_gain)
 
-                # Board type picks the OTA image (os4_receiver vs byh_omni).
-                # An rxcfg without `bt` comes from a dongle that predates
-                # board-type reporting; every receiver it can describe is
-                # treated as type 0 (dedicated), same as a zeroed reserved[1].
-                try:
-                    board_type = int(bt) if bt is not None else 0
-                except (TypeError, ValueError):
-                    board_type = 0
-                # v37 radio. Absent from older dongles, which only drive
-                # nRF24 receivers.
-                try:
-                    radio_val = int(radio) if radio is not None else RADIO_NRF24
-                except (TypeError, ValueError):
-                    radio_val = RADIO_NRF24
+                # Missing legacy fields are unknown. Never turn an omitted
+                # observation into an explicit product or radio change.
+                def observed(value, column):
+                    try:
+                        return int(value) if value is not None else row[column]
+                    except (ValueError, TypeError):
+                        return row[column]
 
                 # Auto-derive cues_data from the receiver-reported
                 # cues_available count. Only touch cues_data when:
@@ -1579,52 +1594,23 @@ class BYHProtocolHandler:
                     if existing_cues != new_cues_obj:
                         cues_data_param = json.dumps(new_cues_obj)
 
-                if cues_data_param is not None:
-                    cur.execute(
-                        """UPDATE Receivers SET
-                              fw_version = ?,
-                              board_version = ?,
-                              board_type = ?,
-                              radio = ?,
-                              cues_available = ?,
-                              config_data = ?,
-                              cues_data = ?,
-                              configuration_version = configuration_version + 1,
-                              updated_at = CURRENT_TIMESTAMP
-                           WHERE id = ?""",
-                        (
-                            int(fw) if fw is not None else None,
-                            int(bv) if bv is not None else None,
-                            board_type,
-                            radio_val,
-                            int(ca) if ca is not None else None,
-                            json.dumps(cfg),
-                            cues_data_param,
-                            ident,
-                        ),
-                    )
-                else:
-                    cur.execute(
-                        """UPDATE Receivers SET
-                              fw_version = ?,
-                              board_version = ?,
-                              board_type = ?,
-                              radio = ?,
-                              cues_available = ?,
-                              config_data = ?,
-                              configuration_version = configuration_version + 1,
-                              updated_at = CURRENT_TIMESTAMP
-                           WHERE id = ?""",
-                        (
-                            int(fw) if fw is not None else None,
-                            int(bv) if bv is not None else None,
-                            board_type,
-                            radio_val,
-                            int(ca) if ca is not None else None,
-                            json.dumps(cfg),
-                            ident,
-                        ),
-                    )
+                values = {
+                    'fw_version': observed(fw, 'fw_version'),
+                    'board_version': observed(bv, 'board_version'),
+                    'board_type': observed(bt, 'board_type'),
+                    'radio': observed(radio, 'radio'),
+                    'cues_available': observed(ca, 'cues_available'),
+                    'config_data': json.dumps(cfg),
+                    'cues_data': cues_data_param or row['cues_data'],
+                }
+                if any(row[key] != value for key, value in values.items()):
+                    cur.execute("""UPDATE Receivers SET fw_version=:fw_version,
+                        board_version=:board_version, board_type=:board_type,
+                        radio=:radio, cues_available=:cues_available,
+                        config_data=:config_data, cues_data=:cues_data,
+                        configuration_version=configuration_version+1,
+                        updated_at=CURRENT_TIMESTAMP WHERE id=:ident""",
+                        dict(values, ident=ident))
                 conn.commit()
 
                 # Also reflect the new cues into our in-memory map so
@@ -1640,7 +1626,7 @@ class BYHProtocolHandler:
             finally:
                 conn.close()
         except sqlite3.Error as e:
-            print(f"ERROR: persist rxcfg for {ident} failed: {e}")
+            self.parent.write_error(f"Could not save receiver metadata for {ident}: {e}")
 
     def process_rxcfg_msg(self, msg_obj):
         """Ingest a `rxcfg` JSON line emitted by the dongle (FW v16+) in
@@ -1658,6 +1644,8 @@ class BYHProtocolHandler:
         if ident in self.receivers:
             self._note_dongle_t(msg_obj)
             self._merge_receiver(msg_obj, lmtoffset=0)
+            if 'fw' in msg_obj:
+                self.firmware_reports[ident] = report(msg_obj)
             if 'ch' in msg_obj:
                 self.receivers[ident].setdefault('status', {})['rfChannel'] = msg_obj.get('ch')
             if 'rg' in msg_obj and 'rpg' not in msg_obj:
@@ -1671,22 +1659,14 @@ class BYHProtocolHandler:
         else:
             print(f"rxcfg from unknown ident {ident}; ignoring")
 
-        # Persist to DB. Cast through process_rxcfg_msg's input so a
-        # missing key (older dongle FW or partial parse) drops gracefully
-        # to NULL/None instead of crashing.
-        self._persist_rxcfg_to_db(
-            ident,
-            msg_obj.get('fw'),
-            msg_obj.get('bv'),
-            msg_obj.get('ca'),
-            msg_obj.get('fd'),
-            msg_obj.get('bt'),
-            msg_obj.get('ch'),
-            msg_obj.get('sid'),
-            msg_obj.get('rd'),
-            msg_obj.get('txp'),
-            msg_obj.get('rxg'),
-        )
+        fields = {
+            'fw': 'fw', 'bv': 'bv', 'ca': 'ca', 'fd': 'fire_dur', 'bt': 'bt',
+            'ch': 'rf_ch', 'sid': 'rf_sid', 'rd': 'radio', 'txp': 'tx_power_dbm',
+            'rxg': 'rx_gain',
+        }
+        self.parent.queue_receiver_metadata(self, ident, {
+            column: msg_obj[key] for key, column in fields.items() if msg_obj.get(key) is not None
+        })
 
     def fetch_receiver_config(self, ident, fire_duration_ms=None,
                               tx_power_dbm=None, rx_gain=None,
@@ -1918,6 +1898,14 @@ class BYHProtocolHandler:
             if msg.startswith('CV forget') and 'RNF' in msg:
                 print(f"INFO: forget no-op (already absent): {msg.strip()}")
                 return True
+            # After a reboot the dongle responds to every chunk with CV.
+            # A pong still works in this state, so waiting for silence can
+            # otherwise keep the host retrying for minutes.
+            if msg == "CV BUSY OTA":
+                self.ota_driver.feed_event({"phase": "busy"})
+            elif msg.startswith(("CV flash_begin:", "CV flash_data: not in OTA",
+                                 "CV flash_recover: not in OTA", "CV flash_end: not in OTA")):
+                self.ota_driver.feed_event({"phase": "error", "err": msg.strip()})
             self.parent.write_error(f"Dongle rejected command: {msg.strip()}")
             return True
 
@@ -1939,6 +1927,7 @@ class BYHProtocolHandler:
                     if 'fw' in msg_obj:
                         try:
                             self.parent.dongle_fw_version = int(msg_obj['fw'])
+                            self.parent.base_firmware_report = report(msg_obj)
                         except (TypeError, ValueError):
                             pass
                     # Board type / version of the dongle itself (os4_dongle

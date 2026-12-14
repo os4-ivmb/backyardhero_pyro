@@ -58,3 +58,10 @@ test('latestForBoard picks the image line for the board radio', () => {
   // A catalog without per-radio pointers (older publish) still works.
   assert.equal(latestForBoard({ omni: { available: true, version: 44, link: 'x' } }, 1, 'receiver', RADIO_NRF24).version, 44);
 });
+
+test('a partial catalog cannot advertise the SX-only default for NRF', () => {
+  const entry = {available: true, version: 48, radios: ['sx1280'], byRadio: {}};
+  assert.equal(latestForBoard({omni: entry}, 1, 'receiver', RADIO_NRF24), null);
+  entry.byRadio.nrf24 = {version: 48, link: 'dual'};
+  assert.equal(latestForBoard({omni: entry}, 1, 'receiver', RADIO_NRF24).link, 'dual');
+});

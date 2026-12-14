@@ -45,7 +45,12 @@ export function getDb() {
       console.warn('WAL unavailable, staying on rollback journal:', error.message);
     }
   }
-  initializeDatabase(_db);
+  try {
+    initializeDatabase(_db);
+  } catch (error) {
+    closeDb();
+    throw error;
+  }
   return _db;
 }
 
@@ -121,7 +126,7 @@ function migrateInventoryRemoveLegacyTypeCheck(db) {
   console.log('Inventory type CHECK migration finished.');
 }
 
-function initializeDatabase(db) {
+function initializeDatabase(db, seed = true) {
   const createShowTable = `
     CREATE TABLE IF NOT EXISTS Show (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -247,7 +252,7 @@ function initializeDatabase(db) {
     } catch (err) {
       // Column already exists, ignore error
       if (!err.message.includes('duplicate column name')) {
-        console.error("Error adding receiver_labels column:", err.message);
+        throw err;
       }
     }
 
@@ -261,7 +266,7 @@ function initializeDatabase(db) {
       console.log("Added show_receivers column to Show table.");
     } catch (err) {
       if (!err.message.includes('duplicate column name')) {
-        console.error("Error adding show_receivers column:", err.message);
+        throw err;
       }
     }
 
@@ -272,7 +277,7 @@ function initializeDatabase(db) {
       console.log("Added show_config column to Show table.");
     } catch (err) {
       if (!err.message.includes('duplicate column name')) {
-        console.error("Error adding show_config column:", err.message);
+        throw err;
       }
     }
 
@@ -283,7 +288,7 @@ function initializeDatabase(db) {
       console.log("Added archived_at column to Show table.");
     } catch (err) {
       if (!err.message.includes('duplicate column name')) {
-        console.error("Error adding archived_at column:", err.message);
+        throw err;
       }
     }
     
@@ -297,7 +302,7 @@ function initializeDatabase(db) {
     } catch (err) {
       // Column already exists, ignore error
       if (!err.message.includes('duplicate column name')) {
-        console.error("Error adding metadata column:", err.message);
+        throw err;
       }
     }
     
@@ -310,7 +315,7 @@ function initializeDatabase(db) {
     } catch (err) {
       // Column already exists, ignore error
       if (!err.message.includes('duplicate column name')) {
-        console.error("Error adding source column:", err.message);
+        throw err;
       }
     }
 
@@ -319,7 +324,7 @@ function initializeDatabase(db) {
       console.log("Added unit_cost column to inventory table.");
     } catch (err) {
       if (!err.message.includes('duplicate column name')) {
-        console.error("Error adding unit_cost column:", err.message);
+        throw err;
       }
     }
 
@@ -340,7 +345,7 @@ function initializeDatabase(db) {
     } catch (err) {
       // Column already exists, ignore error
       if (!err.message.includes('duplicate column name')) {
-        console.error("Error adding show_id column:", err.message);
+        throw err;
       }
     }
 
@@ -368,14 +373,14 @@ function initializeDatabase(db) {
         console.log(`Migration applied: ${sql}`);
       } catch (err) {
         if (!err.message.includes('duplicate column name')) {
-          console.error(`Receivers migration failed (${sql}):`, err.message);
+          throw err;
         }
       }
     }
 
-    seedReceiversFromSystemCfgIfEmpty(db);
+    if (seed) seedReceiversFromSystemCfgIfEmpty(db);
   } catch (err) {
-    console.error("Error initializing database tables:", err.message);
+    throw err;
   }
 }
 
@@ -443,8 +448,11 @@ function seedReceiversFromSystemCfgIfEmpty(db) {
  */
 export function getQueries() {
   if (_queries) return _queries;
-  const db = getDb();
+  _queries = prepareQueries(getDb());
+  return _queries;
+}
 
+function prepareQueries(db) {
   const showQueries = {
     insert: db.prepare(`INSERT INTO Show (name, duration, version, runtime_version, display_payload, runtime_payload, authorization_code, protocol, audio_file, receiver_locations, receiver_labels, show_receivers, show_config)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
@@ -586,6 +594,50 @@ export function getQueries() {
     delete: (id) => _receiverStmts.delete.run(id),
   };
 
-  _queries = { showQueries, inventoryQueries, firingProfileQueries, rackQueries, receiverQueries };
-  return _queries;
+  return { showQueries, inventoryQueries, firingProfileQueries, rackQueries, receiverQueries };
+}
+// Restore application data through SQLite so readers see either the complete
+// old snapshot or the complete new one, even with a second WAL connection.
+const restoreTables = ['Show', 'inventory', 'Receivers', 'racks', 'inventoryFiringProfile'];
+
+export function prepareImport(file) {
+  const staged = new Database(file, { fileMustExist: true });
+  try {
+    staged.pragma('trusted_schema = OFF');
+    const tables = staged.prepare("SELECT name FROM sqlite_master WHERE type='table'").pluck().all();
+    if (!['Show', 'inventory'].every((name) => tables.includes(name))) {
+      throw new Error('Missing required application tables.');
+    }
+    if (staged.prepare("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','view')").get()) {
+      throw new Error('Unexpected custom schema in backup.');
+    }
+    initializeDatabase(staged, false);
+    prepareQueries(staged);
+    if (staged.pragma('integrity_check', { simple: true }) !== 'ok' ||
+        staged.pragma('foreign_key_check').length) throw new Error('Backup failed consistency checks.');
+  } finally {
+    staged.close();
+  }
+}
+
+export function restoreImport(db, file) {
+  db.prepare('ATTACH DATABASE ? AS incoming').run(file);
+  try {
+    db.transaction(() => {
+      for (const table of [...restoreTables].reverse()) db.exec('DELETE FROM main.' + table);
+      for (const table of restoreTables) {
+        const columns = db.pragma('main.table_info(' + table + ')').map(({ name }) => {
+          if (!/^[a-z_][a-z_0-9]*$/i.test(name)) throw new Error('Invalid column name');
+          return name;
+        }).join(',');
+        db.exec('INSERT INTO main.' + table + ' (' + columns + ') SELECT ' + columns + ' FROM incoming.' + table);
+      }
+      if (db.prepare("SELECT 1 FROM main.sqlite_master WHERE name='sync_state'").get()) {
+        db.exec('DELETE FROM main.sync_state');
+      }
+      if (db.pragma('main.foreign_key_check').length) throw new Error('Invalid references after import.');
+    }).immediate();
+  } finally {
+    db.exec('DETACH DATABASE incoming');
+  }
 }

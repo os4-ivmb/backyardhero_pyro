@@ -1,37 +1,22 @@
-name: Build host image
-
-# Builds and pushes the host Docker image (Next.js UI + Python daemon + ws +
-# bridge) to Docker Hub whenever a host release tag is pushed:
-#
-#   host-<version>   -> push os4ivmb/backyardhero:latest and :v<version>
-#
-# This is the CI equivalent of host/run/osx/build_and_push_docker.sh -- the
-# same multi-arch (amd64 + arm64) image, just built on a runner instead of a
-# maintainer's laptop. ownerutils/deploy_host creates + pushes the host-<version>
-# tag (alongside desktop-v<version>), so a single `deploy_host <version>` now
-# fans out to this workflow for the image and build-desktop.yml for installers.
-#
-# workflow_dispatch (re)builds whatever host_version systemcfg.json currently
-# declares, without a tag.
-#
-# Required repo secrets:
-#   DOCKERHUB_USERNAME   Docker Hub account that owns the image repo
-#   DOCKERHUB_TOKEN      a Docker Hub access token with write scope
-
+name: Host release
 on:
   push:
-    tags:
-      - "host-*"
+    tags: ['host-*']
   workflow_dispatch:
 
-# Don't let two host releases race on the :latest tag.
-concurrency:
-  group: build-host-image
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
+  desktop:
+    uses: ./.github/workflows/build-desktop.yml
+    secrets: inherit
+
   build:
-    name: Build + push host image
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      image: ${{ vars.HOST_IMAGE || 'os4ivmb/backyardhero' }}@${{ steps.image.outputs.digest }}
+    name: Build host candidate
     runs-on: ubuntu-latest
     # Forks won't have the Docker Hub secrets; skip rather than fail.
     if: github.repository == 'os4-ivmb/backyardhero_pyro'
@@ -66,6 +51,8 @@ jobs:
               echo "::error::tag ${ref} says v${tagver} but systemcfg.json host_version is ${version}"; exit 1
             fi
           fi
+          test "$version" = "$(node -p "require('./host/desktop/package.json').version")"
+          test "$version" = "$(node -p "require('./host/desktop/package-lock.json').version")"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "Building host image v${version}"
 
@@ -76,20 +63,62 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to Docker Hub
+        if: github.event_name == 'push'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build + push multi-arch image
+      - name: Build multi-arch candidate
+        id: image
         uses: docker/build-push-action@v6
         with:
           context: host
           file: host/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:v${{ steps.meta.outputs.version }}
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ env.IMAGE }}:candidate-${{ github.sha }}
+          build-args: BYH_HOST_VERSION=${{ steps.meta.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  publish:
+    needs: [build, desktop]
+    if: github.event_name == 'push' && github.repository == 'os4-ivmb/backyardhero_pyro'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-downloads
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --prefix "$RUNNER_TEMP/release" --ignore-scripts --no-audit yaml@2.7.0
+      - name: Test desktop promotion
+        run: NODE_PATH="$RUNNER_TEMP/release/node_modules" node .github/scripts/test-release.cjs desktop
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          pattern: backyardhero-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Promote complete host release
+        env:
+          NODE_PATH: ${{ runner.temp }}/release/node_modules
+          VERSION: ${{ needs.build.outputs.version }}
+          FIRMWARE_SIGNING_KEY: ${{ secrets.FIRMWARE_SIGNING_KEY }}
+          HOST_IMAGE_DIGEST: ${{ needs.build.outputs.image }}
+          SRC_DIR: dist-artifacts
+          DEPLOY_KEY: ${{ secrets.DOWNLOAD_DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DOWNLOAD_DEPLOY_KNOWN_HOSTS }}
+          REMOTE_HOST: ${{ secrets.DOWNLOAD_DEPLOY_HOST }}
+          REMOTE_USER: ${{ secrets.DOWNLOAD_DEPLOY_USER }}
+          REMOTE_PORT: ${{ vars.DOWNLOAD_DEPLOY_PORT }}
+          DOWNLOAD_BASE_URL: ${{ vars.FIRMWARE_DOWNLOAD_BASE_URL }}
+          DESKTOP_BASE_URL: ${{ vars.DESKTOP_DOWNLOAD_BASE_URL }}
+        run: ./.github/scripts/publish_desktop.sh

@@ -51,14 +51,16 @@ export default async function handler(req, res) {
         authorization_code, protocol, audio_file,
         receiver_locations, receiver_labels, show_receivers, show_config,
       });
-      return res.status(201).json({ id: result.id });
+      return res.status(201).json({ id: result.id, created_at: result.created_at });
     } catch (error) {
       console.error(error);
       return res.status(500).json({ error: 'Failed to create show.' });
     }
   } else if (req.method === 'GET') {
     try {
-      const shows = await repo.shows.list();
+      const shows = req.query.summary === '1' && repo.shows.summaries
+        ? await repo.shows.summaries()
+        : await repo.shows.list();
       // W3 (SYSTEM_REVIEW): the show "authorization code" must not ride along
       // in list responses on the public internet. We only strip it in the
       // cloud profile — the local single-operator client still uses it for

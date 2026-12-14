@@ -2,18 +2,21 @@ import formidable from 'formidable';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { randomUUID } from 'node:crypto';
+import { writeLibraryArchive, prepareExport } from '@/util/libraryArchive';
 
-import { DB_PATH, getDb, closeDb } from '@/util/sqldb';
+import { DB_PATH, getDb, prepareImport, restoreImport } from '@/util/sqldb';
 import { ensureLocalDb } from '@/util/apiGuards';
 
 export const config = {
   api: {
+    responseLimit: false,
     bodyParser: false,
   },
 };
 
 const MAX_IMPORT_SIZE = 200 * 1024 * 1024;
-const REQUIRED_TABLES = new Set(['Show', 'inventory', 'Receivers', 'racks']);
+let importing = false;
 
 function timestampForFilename() {
   return new Date().toISOString().replace(/[:.]/g, '-');
@@ -63,7 +66,7 @@ function validateBackyardHeroDb(filePath) {
       .all()
       .map((row) => row.name);
 
-    if (!tables.some((name) => REQUIRED_TABLES.has(name))) {
+    if (!['Show', 'inventory'].every((name) => tables.includes(name))) {
       throw new Error('Uploaded file does not look like a Backyard Hero database.');
     }
   } finally {
@@ -74,11 +77,19 @@ function validateBackyardHeroDb(filePath) {
 async function handleExport(req, res) {
   const exportPath = path.join(
     os.tmpdir(),
-    `backyardhero-export-${process.pid}-${Date.now()}.db`,
+    `backyardhero-export-${randomUUID()}.db`,
   );
 
   try {
     await getDb().backup(exportPath);
+    const media = prepareExport(exportPath);
+    if (req.query.media === '1') {
+      res.setHeader('Content-Type', 'application/x-tar');
+      res.setHeader('Content-Disposition', `attachment; filename="backyardhero-${timestampForFilename()}.tar"`);
+      try { await writeLibraryArchive(exportPath, media, res); }
+      finally { cleanupFile(exportPath); }
+      return;
+    }
     const stat = await fs.promises.stat(exportPath);
     const filename = `backyardhero-${timestampForFilename()}.db`;
 
@@ -109,13 +120,6 @@ async function handleImport(req, res) {
   let uploadedPath = null;
   let stagedPath = null;
   const backupPath = `${DB_PATH}.backup-${timestampForFilename()}`;
-  // W4b: track whether we've closed the live connection / swapped the
-  // file so the catch block can restore from backup if anything fails
-  // mid-swap, instead of leaving a half-overwritten live DB behind.
-  let dbClosed = false;
-  let swapStarted = false;
-  let swapCompleted = false;
-
   try {
     const { files } = await parseUpload(req);
     const file = firstFile(files.database);
@@ -126,35 +130,13 @@ async function handleImport(req, res) {
 
     validateBackyardHeroDb(uploadedPath);
 
-    // Back up the current DB first so we always have a restore point.
-    await getDb().backup(backupPath);
-
-    // Stage the import as a sibling temp file on the SAME filesystem as
-    // the live DB so the final swap can be an atomic rename(2). Validate
-    // the staged copy too (defense against a copy that silently
-    // truncated).
-    stagedPath = `${DB_PATH}.import-${process.pid}-${Date.now()}.tmp`;
+    stagedPath = backupPath + '.tmp';
     await fs.promises.copyFile(uploadedPath, stagedPath);
-    validateBackyardHeroDb(stagedPath);
-
-    // Close the live connection only once we're about to swap. Anything
-    // that failed above left the live DB and its open connection intact.
-    // closeDb() also drops the memoized handle so a failed-swap restore
-    // path can reopen cleanly without a process restart.
-    closeDb();
-    dbClosed = true;
-    swapStarted = true;
-
-    // Remove stale WAL/SHM sidecars so the freshly-swapped main DB file
-    // isn't reinterpreted through a previous database's write-ahead log.
-    for (const sidecar of [`${DB_PATH}-wal`, `${DB_PATH}-shm`]) {
-      try { await fs.promises.unlink(sidecar); } catch { /* may not exist */ }
-    }
-
-    // Atomic publish.
-    await fs.promises.rename(stagedPath, DB_PATH);
-    stagedPath = null;
-    swapCompleted = true;
+    prepareImport(stagedPath);
+    const db = getDb();
+    await db.backup(backupPath);
+    validateBackyardHeroDb(backupPath);
+    restoreImport(db, stagedPath);
 
     // Backup retention is best effort: cleanup failure must not roll back a valid import.
     try {
@@ -164,39 +146,18 @@ async function handleImport(req, res) {
       for (const name of backups.slice(5)) await fs.promises.unlink(path.join(dir, name));
     } catch (error) { console.warn('Could not prune database backups:', error.message); }
 
-    // Only schedule the restart AFTER a verified, completed swap.
-    res.once('finish', () => {
-      setTimeout(() => process.exit(0), 500);
-    });
-
     res.status(200).json({
-      message: 'Database imported. Backyard Hero is restarting to load it.',
+      message: 'Database imported. Reloading the library.',
       backupPath,
-      restart: true,
+      restart: false,
     });
   } catch (error) {
     console.error('Failed to import database:', error);
 
-    // If we got far enough to disturb the live DB, restore it from the
-    // backup we took above so we never leave the operator with a broken
-    // database. (process.exit is only scheduled on the success path, so
-    // the restored DB will be picked up without a restart.)
-    if (swapStarted && !swapCompleted) {
-      try {
-        await fs.promises.copyFile(backupPath, DB_PATH);
-        for (const sidecar of [`${DB_PATH}-wal`, `${DB_PATH}-shm`]) {
-          try { await fs.promises.unlink(sidecar); } catch { /* may not exist */ }
-        }
-        console.error('Import failed mid-swap; restored DB from backup', backupPath);
-      } catch (restoreErr) {
-        console.error('CRITICAL: failed to restore DB from backup:', restoreErr);
-      }
-    }
-
     if (!res.headersSent) {
       res.status(500).json({
         error: error?.message || 'Failed to import database.',
-        backupPath: dbClosed ? backupPath : undefined,
+        backupPath: fs.existsSync(backupPath) ? backupPath : undefined,
       });
     }
   } finally {
@@ -214,7 +175,10 @@ export default async function handler(req, res) {
   }
 
   if (req.method === 'POST') {
-    return handleImport(req, res);
+    if (importing) return res.status(409).json({ error: 'Import already in progress.' });
+    importing = true;
+    try { return await handleImport(req, res); }
+    finally { importing = false; }
   }
 
   res.setHeader('Allow', ['GET', 'POST']);

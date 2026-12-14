@@ -91,7 +91,8 @@ export function latestForBoard(latestFirmware, boardType, role, radio = null) {
   // omnis before v37 don't report one and are all nRF24, and the dual image
   // runs on either radio. No per-radio pointers -> the product's latest.
   const name = RADIO_NAME[normalizeRadio(radio)] || 'nrf24';
-  const r = entry.byRadio ? entry.byRadio[name] : null;
+  const r = entry.byRadio?.[name];
+  if (!r && entry.radios?.length && !entry.radios.includes(name)) return null;
   return r ? { ...entry, version: r.version, link: r.link, radio: name } : entry;
 }
 
@@ -208,4 +209,28 @@ export function radioMismatchError(buf, radio, role) {
     `This ${role} has an ${RADIO_LABEL[rd] || `radio ${rd}`} radio, but ` +
     `'${v}' only drives ${have.join(', ')}. Use byh_omni v37 or newer.`
   );
+}
+
+export function flashActive(job) {
+  return !!job?.phase && !['idle', 'done', 'aborted', 'error'].includes(job.phase);
+}
+
+// Classify a local selection by the build's suffixes. The server validates
+// the actual bytes independently of filenames and browser-side hints.
+export function receiverUsbFiles(files, mode) {
+  const result = {};
+  let stem;
+  for (const file of files) {
+    const match = /^(.+?)(?:\.(bootloader|partitions|boot_app0))?\.bin$/i.exec(file.name);
+    if (!match || !file.size || file.size > 1310720) throw new Error('Select valid firmware .bin files.');
+    const kind = match[2]?.toLowerCase() || 'app';
+    if (result[kind] || (stem && stem !== match[1])) throw new Error('Select one matching build.');
+    result[kind] = file;
+    stem = match[1];
+  }
+  if (mode === 'app' && (!result.app || files.length !== 1))
+    throw new Error('Select only the application .bin for an update.');
+  if (mode === 'full' && Object.keys(result).length !== 4)
+    throw new Error('Select all four .bin files from one build.');
+  return result;
 }

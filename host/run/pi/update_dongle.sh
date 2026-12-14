@@ -1,23 +1,7 @@
 #!/usr/bin/env bash
-# update_dongle.sh -- one-button "update my dongle from the Pi" workflow.
-#
-# Run this on the Pi when you want to push the latest dongle firmware
-# from the upstream repo onto the physical dongle that's currently
-# plugged into the Pi.
-#
-# What it does:
-#   1. Stop byh-host.service so it releases the dongle's USB-CDC port
-#      (the running daemon holds /dev/byh_dongle open).
-#   2. `git pull` in the repo so we're building the latest sketch.
-#   3. devices/utils/build_dongle.sh -- compile, drop versioned
-#      artifacts into devices/os4_dongle/bin/.
-#   4. devices/utils/flash_dongle.py -- flash the freshly-built app
-#      (and boot_app0 pointer) to the dongle. Auto-picks
-#      /dev/byh_dongle thanks to the install_pi.sh udev rule.
-#   5. Restart byh-host.service so the daemon reconnects to the
-#      newly-flashed dongle.
-#
-# Flags:
+# Update a dedicated base from the signed release. Use --from-source for development.
+# Download and validate before pausing the host. Restore the previous service state on exit.
+#   --from-source      Build with the pinned local toolchain.
 #   --no-pull          Skip the git pull (use whatever's checked out now).
 #   --no-service       Don't stop/start byh-host (use if you've already
 #                      stopped it, or aren't running it as a service).
@@ -45,6 +29,7 @@ FLASH_SCRIPT="${REPO_DIR}/devices/utils/flash_dongle.py"
 SERVICE_NAME="byh-host.service"
 
 DO_PULL=1
+SOURCE=0
 DO_SERVICE=1
 DO_FULL=0
 ASSUME_YES=0
@@ -53,13 +38,14 @@ BRANCH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --no-pull)    DO_PULL=0; shift ;;
+    --from-source) SOURCE=1; shift ;;
+    --no-pull)    SOURCE=1; DO_PULL=0; shift ;;
     --no-service) DO_SERVICE=0; shift ;;
     --full)       DO_FULL=1; shift ;;
     --port)       PORT="$2"; shift 2 ;;
-    --branch)     BRANCH="$2"; shift 2 ;;
+    --branch)     SOURCE=1; BRANCH="$2"; shift 2 ;;
     -y|--yes)     ASSUME_YES=1; shift ;;
-    -h|--help)    sed -n '2,40p' "$0"; exit 0 ;;
+    -h|--help)    sed -n '2,/^$/p' "$0"; exit 0 ;;
     *)            echo "[update_dongle] unknown arg: $1" >&2; exit 1 ;;
   esac
 done
@@ -91,13 +77,12 @@ if [[ "${DO_SERVICE}" -eq 1 ]] && [[ "$(id -u)" -ne 0 ]]; then
   if command -v sudo >/dev/null 2>&1; then
     SUDO="sudo"
   else
-    warn "no sudo available; will skip service stop/start. Stop byh-host"
-    warn "manually before running this if it's currently driving the dongle."
-    DO_SERVICE=0
+    die "sudo required to manage the host service"
   fi
 fi
 
 # Confirmation prompt before we start ripping things up.
+if [[ "$SOURCE" == 0 ]]; then DO_PULL=0; fi
 if [[ "${ASSUME_YES}" -ne 1 ]]; then
   echo ""
   log "About to:"
@@ -107,7 +92,7 @@ if [[ "${ASSUME_YES}" -ne 1 ]]; then
   if [[ "${DO_PULL}" -eq 1 ]]; then
     log "  - git pull in ${REPO_DIR}${BRANCH:+ (branch ${BRANCH})}"
   fi
-  log "  - build dongle firmware (devices/utils/build_dongle.sh)"
+  if [[ "$SOURCE" == 1 ]]; then log "  - build from source"; else log "  - verify signed dongle release"; fi
   if [[ "${DO_FULL}" -eq 1 ]]; then
     log "  - FULL flash to dongle (bootloader + partitions + app)"
   else
@@ -124,27 +109,6 @@ if [[ "${ASSUME_YES}" -ne 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Step 1: free the dongle
-# ---------------------------------------------------------------------------
-
-WAS_RUNNING=0
-if [[ "${DO_SERVICE}" -eq 1 ]]; then
-  section "Stopping ${SERVICE_NAME} so the dongle's serial port is free"
-  # is-active returns "active" / "inactive" / "failed" -- we only care
-  # whether we need to restart it at the end.
-  if ${SUDO} systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
-    WAS_RUNNING=1
-  fi
-  ${SUDO} systemctl stop "${SERVICE_NAME}" 2>/dev/null || warn "couldn't stop ${SERVICE_NAME} (continuing anyway)"
-  # Give the host-side TCP-serial bridge time to actually close the fd
-  # so esptool doesn't trip over a 'Device or resource busy'.
-  sleep 1
-fi
-
-# ---------------------------------------------------------------------------
-# Step 2: pull
-# ---------------------------------------------------------------------------
-
 if [[ "${DO_PULL}" -eq 1 ]]; then
   section "Pulling latest from git"
   cd "${REPO_DIR}"
@@ -164,39 +128,32 @@ if [[ "${DO_PULL}" -eq 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Step 3: build
-# ---------------------------------------------------------------------------
-
-section "Building dongle firmware"
-"${BUILD_SCRIPT}"
-
-# ---------------------------------------------------------------------------
-# Step 4: flash
-# ---------------------------------------------------------------------------
-
-section "Flashing dongle"
-FLASH_ARGS=()
-[[ "${DO_FULL}" -eq 1 ]] && FLASH_ARGS+=(--full)
-[[ -n "${PORT}" ]]       && FLASH_ARGS+=(--port "${PORT}")
-[[ "${ASSUME_YES}" -eq 1 ]] && FLASH_ARGS+=(--yes)
-
-# flash_dongle.py self-bootstraps its own venv, so we just invoke it.
-"${FLASH_SCRIPT}" "${FLASH_ARGS[@]}"
-
-# ---------------------------------------------------------------------------
-# Step 5: bring the host back up
-# ---------------------------------------------------------------------------
-
-if [[ "${DO_SERVICE}" -eq 1 ]]; then
-  section "Restarting ${SERVICE_NAME}"
-  if [[ "${WAS_RUNNING}" -eq 1 ]]; then
-    ${SUDO} systemctl start "${SERVICE_NAME}" \
-      || warn "couldn't start ${SERVICE_NAME}; check 'journalctl -u ${SERVICE_NAME}'"
-  else
-    log "${SERVICE_NAME} wasn't running before -- leaving stopped."
-    log "Start it with: sudo systemctl start ${SERVICE_NAME}"
+WAS_RUNNING=0
+STAGE="$(mktemp -d)"
+restore() {
+  local rc=$?
+  if [[ "$WAS_RUNNING" == 1 ]]; then
+    ${SUDO} systemctl start "$SERVICE_NAME" || { err "could not restore $SERVICE_NAME"; rc=1; }
   fi
+  rm -rf -- "$STAGE"
+  exit "$rc"
+}
+trap restore EXIT
+if [[ "$SOURCE" == 1 ]]; then
+  "$BUILD_SCRIPT"
+  APP="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$REPO_DIR/devices/os4_dongle/bin/latest.bin")"
+else
+  APP="$(python3 "$REPO_DIR/devices/utils/release.py" dongle --dest "$STAGE")"
 fi
-
-section "Done"
-log "Dongle updated. Tail logs with:  journalctl -u ${SERVICE_NAME} -f"
+[[ -s "$APP" ]] || die "no app image"
+# Bootstrap the CLI dependencies while the service is still available.
+"$FLASH_SCRIPT" --help >/dev/null
+if [[ "$DO_SERVICE" == 1 ]]; then
+  if ${SUDO} systemctl is-active --quiet "$SERVICE_NAME"; then WAS_RUNNING=1; fi
+  ${SUDO} systemctl stop "$SERVICE_NAME" || die "cannot stop $SERVICE_NAME"
+fi
+FLASH_ARGS=(--bin "$APP")
+[[ "$DO_FULL" == 1 ]] && FLASH_ARGS+=(--full)
+[[ -n "$PORT" ]] && FLASH_ARGS+=(--port "$PORT")
+[[ "$ASSUME_YES" == 1 ]] && FLASH_ARGS+=(--yes)
+"$FLASH_SCRIPT" "${FLASH_ARGS[@]}"

@@ -250,6 +250,7 @@ async function writeRuntimeConfig() {
     bugReportSecret: process.env.BYH_BUGREPORT_SECRET || '',
     bugReportUrl: process.env.BYH_BUGREPORT_URL || '',
     // Only a signed macOS build can update itself (see updater.js).
+    releaseKey: JSON.parse(await readFile(path.join(APP_SRC, 'src/util/firmwareTrust.json'), 'utf8')).publicKey,
     macSelfUpdate: process.env.BYH_MAC_SELF_UPDATE === '1',
   };
   await mkdir(RES, { recursive: true });

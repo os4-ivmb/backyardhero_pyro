@@ -47,8 +47,20 @@ export default function ShowPicker({
   const activeShows = useMemo(() => filtered.filter((s) => !s.archived_at), [filtered]);
   const archivedShows = useMemo(() => filtered.filter((s) => s.archived_at), [filtered]);
 
-  const handleStage = (show) => {
-    const items = JSON.parse(show.display_payload || "[]").map((pi) => applySegmentToCue({ ...inventoryById[pi.itemId], ...pi }, inventoryById[pi.itemId]));
+  const selection = React.useRef(0);
+  React.useEffect(() => () => { selection.current++; }, []);
+  const handleStage = async (show) => {
+    const request = ++selection.current;
+    let items;
+    try {
+      show = await useAppStore.getState().fetchShowDetail(show);
+      if (selection.current !== request) return;
+      if (!show || show.summary) throw new Error('Missing show');
+      items = JSON.parse(show.display_payload || "[]").map((pi) => applySegmentToCue({ ...inventoryById[pi.itemId], ...pi }, inventoryById[pi.itemId]));
+    } catch {
+      if (selection.current === request) window.alert("Could not open the show. Refresh the library and try again.");
+      return;
+    }
     let audioTracks = [];
     let audioFile = null;
     let audioOffsetMs = 0;
@@ -80,7 +92,7 @@ export default function ShowPicker({
     <ShowTile
       key={show.id}
       show={show}
-      stats={computeShowStats(show, inventoryById)}
+      stats={show.stats ?? computeShowStats(show, inventoryById)}
       isLoaded={loadedShow?.id === show.id}
       stageLabel={stageLabel}
       onStage={() => handleStage(show)}
@@ -180,12 +192,12 @@ function ShowTile({ show, stats, isLoaded, stageLabel, onStage, onDelete, onUnar
             {show.name || "Untitled show"}
           </h3>
           <div className="flex items-center gap-2 mt-1 text-2xs text-fg-muted">
-            {isManualSequenceShow(show) ? (
+            {(show.manual ?? isManualSequenceShow(show)) ? (
               <span className="text-accent">Manual sequence</span>
             ) : (
               <span className="num">{formatDuration(show.duration)}</span>
             )}
-            {show.audio_file ? (
+            {(show.hasAudio || show.audio_file) ? (
               <>
                 <span>·</span>
                 <span className="inline-flex items-center gap-1 text-accent">
@@ -193,7 +205,7 @@ function ShowTile({ show, stats, isLoaded, stageLabel, onStage, onDelete, onUnar
                 </span>
               </>
             ) : null}
-            {isImportedShow(show) ? (
+            {(show.imported ?? isImportedShow(show)) ? (
               <>
                 <span>·</span>
                 <span

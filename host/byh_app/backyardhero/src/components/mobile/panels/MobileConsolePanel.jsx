@@ -65,8 +65,20 @@ function MobileShowPicker() {
     return shows.filter((s) => (s.name || "").toLowerCase().includes(q));
   }, [shows, filter]);
 
-  const handleStage = (show) => {
-    const items = JSON.parse(show.display_payload || "[]").map((pi) => applySegmentToCue({ ...inventoryById[pi.itemId], ...pi }, inventoryById[pi.itemId]));
+  const selection = React.useRef(0);
+  React.useEffect(() => () => { selection.current++; }, []);
+  const handleStage = async (show) => {
+    const request = ++selection.current;
+    let items;
+    try {
+      show = await useAppStore.getState().fetchShowDetail(show);
+      if (selection.current !== request) return;
+      if (!show || show.summary) throw new Error('Missing show');
+      items = JSON.parse(show.display_payload || "[]").map((pi) => applySegmentToCue({ ...inventoryById[pi.itemId], ...pi }, inventoryById[pi.itemId]));
+    } catch {
+      if (selection.current === request) window.alert("Could not open the show. Refresh the library and try again.");
+      return;
+    }
     let audioTracks = [];
     let audioFile = null;
     let audioOffsetMs = 0;
@@ -106,7 +118,7 @@ function MobileShowPicker() {
             </Card>
           ) : filtered.map((show) => {
             const isLoaded = loadedShow?.id === show.id;
-            const stats = computeShowStats(show, inventoryById);
+            const stats = show.stats ?? computeShowStats(show, inventoryById);
             return (
               <Card
                 key={show.id}
@@ -546,6 +558,10 @@ export default function MobileConsolePanel() {
     if (!stateData.fw_state?.loaded_show_id || !shows.length) return;
     const found = shows.find((s) => s.id === stateData.fw_state.loaded_show_id);
     if (!found) return;
+    if (found.summary) {
+      useAppStore.getState().fetchShowDetail(found).catch(error => console.error('Could not restore show', error));
+      return;
+    }
     let parsedItems = [];
     try {
       parsedItems = JSON.parse(found.display_payload).map((pi) => applySegmentToCue({ ...inventoryById[pi.itemId], ...pi }, inventoryById[pi.itemId]));

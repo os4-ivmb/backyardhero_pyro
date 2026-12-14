@@ -21,6 +21,7 @@ import {
 } from "@/design";
 import {
   fwOutOfDate,
+  flashActive,
   firmwareProduct,
   latestForBoard,
   PRODUCT_BIN_PREFIX,
@@ -105,11 +106,11 @@ function useFlashableReceivers() {
         label: def.label || id,
         online,
         battery: liveRow?.status?.battery ?? null,
-        fw_version: def.fw_version ?? null,
+        fw_version: liveRow?.status?.fwVersion ?? def.fw_version ?? null,
         // 0 = dedicated os4_receiver, 1 = omni; null until reported.
         // Picks which firmware product applies (see firmwareProduct).
-        board_type: def.board_type ?? null,
-        // 0 nRF24 / 1 SX1280; picks the image line for omnis (v45+ SX only).
+        board_type: liveRow?.status?.boardType ?? def.board_type ?? null,
+        // 0 nRF24 / 1 SX1280; check release compatibility.
         radio: liveRow?.status?.radio ?? def.radio ?? null,
       });
     }
@@ -128,7 +129,7 @@ function hasReceiverLatest(latestFirmware) {
 // Component ----------------------------------------------------------------
 
 export default function OtaFlashPanel() {
-  const stateData = useStateFields(["fw_state.device_is_armed", "fw_state.ota", "fw_state.receivers", "fw_state.settings", "fw_state.show_loaded"]);
+  const stateData = useStateFields(["fw_state.firmware_requests", "fw_state.receiver_usb", "fw_state.device_is_armed", "fw_state.ota", "fw_state.receivers", "fw_state.settings", "fw_state.show_loaded"]);
   const { latestFirmware, fetchLatestFirmware } = useAppStore();
   const [open, setOpen] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -153,31 +154,37 @@ export default function OtaFlashPanel() {
   const isShowLoaded = !!stateData?.fw_state?.show_loaded;
   const isArmed = !!stateData?.fw_state?.device_is_armed;
   const wirelessLink = stateData?.fw_state?.settings?.rf?.link === "wireless";
-  const blockedReason = wirelessLink
-    ? "Receiver OTA is not supported over a wireless hub connection. Switch Settings → Base → Connection to USB."
-    : isShowLoaded
-      ? "Cannot OTA flash while a show is loaded."
-      : isArmed
-        ? "Cannot OTA flash while the system is armed."
-        : null;
+  const blockedReason = flashActive(stateData?.fw_state?.receiver_usb)
+    ? "A USB receiver flash is in progress."
+    : wirelessLink
+      ? "Receiver OTA is not supported over a wireless hub connection. Switch Settings → Base → Connection to USB."
+      : isShowLoaded
+        ? "Cannot OTA flash while a show is loaded."
+        : isArmed
+          ? "Cannot OTA flash while the system is armed."
+          : null;
 
-  const phase = ota?.phase || "idle";
+  const request = stateData?.fw_state?.firmware_requests?.receiver;
+  const pending = request?.phase === "queued";
+  const phase = ota?.phase === "done" && !ota.verified ? "error" : ota?.phase || "idle";
   const phaseMeta = PHASE_META[phase] || PHASE_META.idle;
-  const isActive = ACTIVE_PHASES.has(phase);
+  const isActive = pending || ACTIVE_PHASES.has(phase);
 
   // Live one-line summary in the settings card. Once the modal is closed
   // mid-flash this lets the operator see something is in progress without
   // re-opening the dialog.
   const summary = useMemo(() => {
+    if (pending) return "Update queued. Waiting for the host…";
+    if (request?.phase === "rejected") return request.error;
     if (!ota || phase === "idle") return "No firmware push in progress.";
     if (phase === "done") {
-      return `${ota.target_ident}: flashed ${fmtBytes(ota.total_bytes)} OK.`;
+      return `${ota.target_ident}: confirmed running v${ota.reported_version}.`;
     }
     if (phase === "error" || phase === "aborted") {
       return `${ota.target_ident}: ${phase} – ${ota.error || "see logs"}`;
     }
     return `${ota.target_ident}: ${phaseMeta.label.toLowerCase()} (${ota.progress_pct ?? 0}%)`;
-  }, [ota, phase, phaseMeta.label]);
+  }, [ota, phase, phaseMeta.label, pending, request]);
 
   return (
     <div className="flex flex-col gap-3">
@@ -194,7 +201,7 @@ export default function OtaFlashPanel() {
         </p>
       ) : null}
 
-      <div className="flex items-start gap-3 text-sm">
+      <div className="flex flex-wrap items-start gap-3 text-sm">
         <div className="flex flex-col">
           <span className="eyebrow">Status</span>
           <span className="text-base text-fg-primary flex items-center gap-2 mt-0.5">
@@ -202,7 +209,7 @@ export default function OtaFlashPanel() {
             <span className="text-fg-muted text-xs">{summary}</span>
           </span>
         </div>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center gap-2">
           <Button
             variant="ghost"
             size="sm"
@@ -237,7 +244,8 @@ export default function OtaFlashPanel() {
         ota={ota}
         phase={phase}
         isActive={isActive}
-        blockedReason={blockedReason}
+        blockedReason={pending ? "Waiting for the host to accept the update." : blockedReason}
+        request={request}
         latestFirmware={latestFirmware}
       />
     </div>
@@ -245,6 +253,7 @@ export default function OtaFlashPanel() {
 }
 
 function FlashModal({
+  request,
   isOpen,
   onClose,
   ota,
@@ -259,14 +268,19 @@ function FlashModal({
   // dedicated boards, byh_omni for omnis. Unknown type => no "Flash latest".
   const selected = flashable.find((r) => r.id === selectedIdent) || null;
   const selectedProduct = selected ? firmwareProduct(selected.board_type, "receiver") : null;
-  const latestReceiverVersion = selected
-    ? latestForBoard(latestFirmware, selected.board_type, "receiver", selected.radio)?.version ?? null
+  const latestReceiver = selected
+    ? latestForBoard(latestFirmware, selected.board_type, "receiver", selected.radio)
     : null;
+  const latestReceiverVersion = latestReceiver?.version ?? null;
   const [file, setFile] = useState(null);
   const [rate, setRate] = useState(2);
   const [submitting, setSubmitting] = useState(false);
   const [latestBusy, setLatestBusy] = useState(false);
   const [submitError, setSubmitError] = useState(null);
+  useEffect(() => {
+    if (request?.phase === "rejected") setSubmitError(request.error);
+    if (request?.phase === "accepted") setSubmitError(null);
+  }, [request?.job_id, request?.phase, request?.error]);
   const fileInputRef = useRef(null);
 
   // Wipe form on close so the operator doesn't see stale state next time.
@@ -357,6 +371,8 @@ function FlashModal({
     try {
       await axios.post("/api/system/flash_latest", {
         device: "receiver",
+        version: latestReceiverVersion,
+        sha256: latestReceiver?.sha256,
         ident: selectedIdent,
         rate,
       });
@@ -365,7 +381,7 @@ function FlashModal({
     } finally {
       setLatestBusy(false);
     }
-  }, [selectedIdent, rate, blockedReason]);
+  }, [selectedIdent, rate, blockedReason, latestReceiverVersion, latestReceiver?.sha256]);
 
   const handleAbort = useCallback(async () => {
     try {
@@ -397,12 +413,15 @@ function FlashModal({
             </Button>
           ) : (
             <>
+              {selectedProduct && latestFirmware?.[selectedProduct]?.available && !latestReceiver && (
+                <span className="text-xs text-warn-fg">No compatible release for this radio.</span>
+              )}
               {latestReceiverVersion != null && (
                 <Button
                   variant="subtle"
                   leading={<MdCloudDownload />}
                   onClick={handleFlashLatest}
-                  disabled={latestBusy || submitting || !!blockedReason || !selectedIdent}
+                  disabled={latestReceiver?.stale || selected?.fw_version > latestReceiverVersion || latestBusy || submitting || !!blockedReason || !selectedIdent}
                   loading={latestBusy}
                   title={`Download ${PRODUCT_BIN_PREFIX[selectedProduct]}_v${latestReceiverVersion}.bin and OTA it to the selected receiver`}
                 >
@@ -555,6 +574,9 @@ function FlashModal({
                   {ota.chunks_retried} retries
                 </span>
               )}
+              {!!ota.serial_dropped && (
+                <span className="text-warn-fg">{ota.serial_dropped} USB replies dropped</span>
+              )}
               {ota.crc32_hex && <span>CRC32 {ota.crc32_hex}</span>}
               {ota.rate != null && (
                 <span>
@@ -567,7 +589,7 @@ function FlashModal({
             </div>
             {phase === "done" && (
               <div className="mt-3 flex items-center gap-2 text-sm text-ok-fg">
-                <MdCheckCircle /> Receiver rebooted and re-joined the fleet.
+                <MdCheckCircle /> Receiver reported v{ota.reported_version} after restart.
               </div>
             )}
           </Card>

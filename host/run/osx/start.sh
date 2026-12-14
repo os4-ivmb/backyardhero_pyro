@@ -32,6 +32,8 @@ echo "Host dir: ${HOST_DIR}"
 command -v docker  >/dev/null 2>&1 || { echo "ERROR: docker not installed. See https://docs.docker.com/desktop/"; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 not installed."; exit 1; }
 
+python3 "${HOST_DIR}/run/preserve_data.py" || exit 1
+
 cleanup() {
   echo "Shutting down services..."
   if [ -n "${BRIDGE_PID:-}" ] && ps -p "${BRIDGE_PID}" >/dev/null 2>&1; then

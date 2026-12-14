@@ -1,0 +1,170 @@
+"""Run the OTA handlers of both dongles with a simulated clock, USB and nRF24."""
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+
+DEVICES = Path(__file__).resolve().parents[1]
+
+
+def handler(source, name):
+    start = re.search(r"^(?:(?:static )?inline )?(?:void|bool|int|size_t) " + name + r"\(",
+                      source, re.M).start()
+    return source[start:source.index("\n}", start) + 2]
+
+
+class OtaRecoveryTests(unittest.TestCase):
+    def test_dongle_recovery(self):
+        for sketch in ("os4_dongle/os4_dongle.ino", "byh_omni/omni_dongle.cpp"):
+            with self.subTest(sketch=sketch), tempfile.TemporaryDirectory() as directory:
+                source = (DEVICES / sketch).read_text()
+                limits = re.findall(r"^#define OTA_(?:PROGRESS_TIMEOUT_MS|USB_TX_STALL_RESTART_MS) .+",
+                                    source, re.M)
+                names = ("otaWriteSpace otaWriteJson otaEmitLineNonBlocking serviceUsbTxStallWatchdog "
+                         "otaNoteProgress emitOtaAckCompact sendPreparedOtaDataFrame "
+                         "abortOtaSession serviceOtaProgressTimeout pruneInactiveReceivers hexNyb parseHexBlobC handleFlashDataC")
+                code = "\n".join([STUBS, *limits, *(handler(source, name) for name in names.split()), TEST])
+                binary = Path(directory) / "test"
+                subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-o", binary],
+                               input=code, text=True, check=True)
+                subprocess.run([binary], timeout=5, check=True)
+
+
+STUBS = r"""
+#include <cassert>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <cstdlib>
+#include <string>
+#define F(x) x
+#define Host Serial
+struct { bool hubMode = false; } dcfg;
+struct {
+  int room = 64;
+  bool connected = true;
+  bool drain = true;
+  std::string written;
+  operator bool() { return connected; }
+  int availableForWrite() { return room; }
+  size_t write(const uint8_t *p, size_t n) {
+    assert(connected && n <= (size_t)room);
+    written.append((const char*)p, n);
+    if (!drain) room -= n;
+    return n;
+  }
+  void print(const char*) {}
+  void println(const char*) {}
+} Serial;
+using JsonDocument = std::string;
+size_t serializeJson(JsonDocument& doc, char* out, size_t size) {
+  return doc.copy(out, size);
+}
+uint32_t tick, resets, otaProgressMs, otaUsbTxStallSinceMs, otaSerialDropped, otaPollResumedMs;
+uint32_t millis() { return tick; }
+void delay(uint32_t n) { tick += n; }
+void yield() {}
+void esp_restart() { ++resets; }
+size_t otaBlockedWriteSize;
+bool otaActive=true, otaPollGrace, otaPartialLine;
+uint8_t otaPhase=1, otaLastFrame[32], otaLastFrameLen;
+uint16_t otaTotalChunks=36664, otaLastAckedChunk=0xffff, otaLastFrameChunk=0xffff;
+uint16_t otaChunksAcked, otaChunksAttempted, otaHwRetryBursts;
+struct { uint32_t lastContactMs; const char* ident; } receivers[2];
+unsigned numReceivers=2, receiverInactivityTimeoutMs=60000;
+enum {OTA_ABORT=16, OTA_PER_CHUNK_RETRIES=4, OTA_MAX_CHUNK_BYTES=29,
+      OTA_RECOVERY_ROUNDS=2, OTA_RECOVERY_ATTEMPTS_PER_ROUND=3};
+struct OtaDataMessage { uint8_t type; uint16_t chunkIdx; } __attribute__((packed));
+uint32_t otaTotalSize = 1063248;
+enum {OTA_DATA=14};
+bool isSx() {return false;}
+void sxOtaHandleData(...) {assert(false);}
+struct OtaAbortMessage { uint8_t type; };
+struct ReceiverOtaStatusMessage { uint8_t state, errorCode; uint16_t lastChunk; uint32_t bytesReceived; };
+int sends, aborts;
+bool sendOtaFrame(const void* payload, uint8_t len, ReceiverOtaStatusMessage* ack, bool* got) {
+  if (len == 1) { assert(*(const uint8_t*)payload == OTA_ABORT); ++aborts; return false; }
+  ++sends;
+  *got = true;
+  ack->state = 2;
+  ack->lastChunk = otaLastFrameChunk;
+  ack->bytesReceived = (uint32_t)otaLastFrameChunk * 29 + len - 3;
+  return true;
+}
+bool otaRecoverChunkAtCurrentRate(...) { assert(false); }
+int nacks;
+void emitOtaNackCompact(...) { ++nacks; }
+void otaFinishMode(const char* phase, const char* key, const char* value) {
+  assert(!strcmp(phase, "error") && !strcmp(key, "err") && !strcmp(value, "stream_timeout"));
+  otaActive = false;
+  otaPollResumedMs = millis();
+  otaPollGrace = true;
+}
+"""
+
+TEST = r"""
+int main() {
+  // Even timestamps previously became one tick in the future, wrapping
+  // elapsed time to UINT32_MAX in the same loop pass.
+  for (uint32_t start : {0u, 60000u, 60001u, UINT32_MAX - 500u}) {
+    otaBlockedWriteSize = 0;
+    tick = start; resets = 0; Serial.room = 1;
+    otaEmitLineNonBlocking("OA", 2);
+    serviceUsbTxStallWatchdog(); assert(!resets);
+    tick += 7999; serviceUsbTxStallWatchdog(); assert(!resets);
+    ++tick; serviceUsbTxStallWatchdog(); assert(resets == 1);
+  }
+  Serial.connected = false;
+  serviceUsbTxStallWatchdog(); assert(!otaBlockedWriteSize);
+  Serial.connected = true; Serial.room = 64;
+  JsonDocument large(150, 'X');
+  assert(otaWriteJson(large) && Serial.written == large + "\n");
+  Serial.drain = false;
+  uint32_t start = tick;
+  assert(!otaWriteJson(large) && tick - start == 50);
+  Serial.drain = true; Serial.room = 64; resets = 0;
+  assert(otaEmitLineNonBlocking("OA\n", 3) == 3);
+  assert(Serial.written.substr(Serial.written.size() - 4) == "\nOA\n");
+  tick = 0; otaProgressMs = tick;
+  handleFlashDataC("0 aabb");
+  assert(nacks == 1 && !sends);
+  uint8_t data[32] = {};
+  for (uint16_t idx = 0; idx < otaTotalChunks; ++idx) {
+    tick += 3;
+    if (idx == 18331) Serial.room = 0;
+    if (idx == otaTotalChunks - 1) {
+      std::string last = std::to_string(idx) + " " + std::string(2 * (otaTotalSize % 29), 'a');
+      handleFlashDataC(last.c_str());
+      assert(nacks == 1);
+    } else {
+      assert(sendPreparedOtaDataFrame(idx, data, sizeof(data)));
+    }
+    serviceUsbTxStallWatchdog();
+    if (idx == 18331) {
+      assert(otaBlockedWriteSize && resets == 0);
+      uint32_t progress = otaProgressMs;
+      tick += 5000; Serial.room = 64;
+      assert(sendPreparedOtaDataFrame(idx, data, sizeof(data)));
+      assert(otaProgressMs == progress && !otaBlockedWriteSize);
+    }
+    pruneInactiveReceivers(); serviceOtaProgressTimeout();
+    assert(otaActive && numReceivers == 2 && otaChunksAcked == idx + 1);
+  }
+  assert(!resets && sends == otaTotalChunks);
+  // Loss of flash_end, even with repeated traffic, must release the dongle.
+  tick = otaProgressMs = UINT32_MAX - 1000;
+  tick += 29999; otaNoteProgress(otaTotalChunks - 1); serviceOtaProgressTimeout();
+  assert(otaActive && !aborts);
+  ++tick; serviceOtaProgressTimeout(); assert(!otaActive && aborts == 1);
+  tick += 50000; pruneInactiveReceivers(); assert(numReceivers == 2);
+  receivers[1].lastContactMs = tick;
+  tick += 10001; pruneInactiveReceivers(); assert(numReceivers == 1);
+  otaActive = true; otaPhase = 2;
+  serviceOtaProgressTimeout(); assert(otaActive && aborts == 1);
+}
+"""
+
+if __name__ == "__main__":
+    unittest.main()

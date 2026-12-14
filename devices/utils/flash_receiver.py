@@ -47,6 +47,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from flash_release import confirm_version, select_app
 
 
 # ---------------------------------------------------------------------------
@@ -166,36 +167,6 @@ def err(msg: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _latest_app_bin() -> tuple[int, Path]:
-    """Return (version, path) of the highest-versioned app binary."""
-    if not BIN_DIR.is_dir():
-        raise SystemExit(
-            f"[flash_receiver] no bin dir at {BIN_DIR} -- run build_receiver.sh first."
-        )
-
-    candidates: list[tuple[int, float, Path]] = []
-    for p in BIN_DIR.iterdir():
-        m = APP_BIN_RE.match(p.name)
-        if not m:
-            continue
-        candidates.append((int(m.group(1)), p.stat().st_mtime, p))
-
-    if not candidates:
-        raise SystemExit(
-            f"[flash_receiver] no os4_receiver_v*.bin found in {BIN_DIR}.\n"
-            "  Run devices/utils/build_receiver.sh first."
-        )
-
-    candidates.sort(key=lambda t: (t[0], t[1]))
-    v, _, p = candidates[-1]
-    return v, p
-
-
-def find_latest_app_bin() -> Path:
-    """Path to the newest app binary."""
-    return _latest_app_bin()[1]
-
-
 def find_boot_app0_for(app_bin: Path) -> Path | None:
     """Locate the boot_app0.bin that pairs with a given app binary.
 
@@ -225,13 +196,11 @@ def find_boot_app0_for(app_bin: Path) -> Path | None:
     return None
 
 
-def find_latest_full_set() -> dict[str, Path]:
-    """Locate the four files needed for a first-time / full flash, all
-    matching the same FW_VERSION. Returns {offset: path}."""
-    version, app = _latest_app_bin()
-    bl = BIN_DIR / f"os4_receiver_v{version}.bootloader.bin"
-    pt = BIN_DIR / f"os4_receiver_v{version}.partitions.bin"
-    ba = BIN_DIR / f"os4_receiver_v{version}.boot_app0.bin"
+def full_set_for(app: Path, version: int) -> dict[str, Path]:
+    stem = app.parent / f"os4_receiver_v{version}"
+    bl = stem.with_suffix(".bootloader.bin")
+    pt = stem.with_suffix(".partitions.bin")
+    ba = stem.with_suffix(".boot_app0.bin")
     missing = [p for p in (bl, pt, ba) if not p.is_file()]
     if missing:
         raise SystemExit(
@@ -741,7 +710,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--bin", type=Path,
         help="path to a specific app .bin (default: latest in os4_receiver/bin/). "
-             "Ignored in --full mode (which always uses the matching v<N>.* set).",
+             "In --full mode also use the matching sibling files.",
     )
     p.add_argument("--port", help="serial port (default: prompt)")
 
@@ -831,10 +800,9 @@ def _main(args: argparse.Namespace) -> int:
         set_board_version_and_confirm(port, board_version)
         return 0
 
+    app_bin, wanted = select_app("receiver", BIN_DIR, args.bin)
     if args.full:
-        if args.bin is not None:
-            log("WARNING: --bin is ignored in --full mode (uses the full v<N>.* set).")
-        flash_pairs_dict = find_latest_full_set()
+        flash_pairs_dict = full_set_for(app_bin, wanted)
         flash_pairs = [
             (OFFSET_BOOTLOADER, flash_pairs_dict[OFFSET_BOOTLOADER]),
             (OFFSET_PARTITIONS, flash_pairs_dict[OFFSET_PARTITIONS]),
@@ -845,7 +813,6 @@ def _main(args: argparse.Namespace) -> int:
         for off, p in flash_pairs:
             log(f"  {off}  {_format_bin_label(p)}")
     else:
-        app_bin = args.bin if args.bin else find_latest_app_bin()
         app_bin = app_bin.resolve()
         if not app_bin.is_file():
             err(f"binary not found: {app_bin}")
@@ -884,18 +851,21 @@ def _main(args: argparse.Namespace) -> int:
         # so it boots into UNPROVISIONED mode and we send SETID with the
         # hardware board version in one transaction/restart.
         post_flash_provision(port, node_id, ident, board_version)
+        confirm_version("receiver", port, wanted)
         return 0
 
     if args.set_id:
         node_id, ident, board_version = collect_identity_prompts(args)
         run_esptool_flash(port, flash_pairs)
         post_flash_reprovision(port, node_id, ident, board_version)
+        confirm_version("receiver", port, wanted)
         return 0
 
     # Default: app-only flash, no provisioning. Confirm post-flash that
     # the chip's preserved identity is intact.
     run_esptool_flash(port, flash_pairs)
     seen_id, seen_ident, seen_board_version = post_flash_confirm_identity(port)
+    confirm_version("receiver", port, wanted)
 
     if seen_id is None:
         log(

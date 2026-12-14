@@ -12,6 +12,10 @@ export default async function handler(req, res) {
   }
 
   if (!caps.multiUser) {
+    if (process.env.BYH_INSTANCE_TOKEN) {
+      const { getQueries } = await import('@/util/sqldb');
+      getQueries(); // Only report desktop readiness after schema validation.
+    }
     return res
       .status(200)
       .json({

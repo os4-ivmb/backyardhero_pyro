@@ -419,6 +419,9 @@ class HubLink:
                 if self._frag_op is None:
                     self.close()
                     raise HubLinkError("Hub sent a continuation out of order.")
+                if len(self._frag) + len(payload) > _MAX_FRAME:
+                    self.close()
+                    raise HubLinkError("Hub message exceeds the size limit.")
                 self._frag += payload
                 if fin:
                     self._take_message(self._frag_op, bytes(self._frag), lines)

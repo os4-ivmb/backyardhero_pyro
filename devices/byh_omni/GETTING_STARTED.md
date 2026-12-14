@@ -33,12 +33,7 @@ Building needs the libraries RF24, Adafruit NeoPixel, ArduinoJson and RadioLib 7
 - Run `devices/utils/build_omni.sh` to compile `devices/byh_omni/byh_omni.ino`
   into `devices/byh_omni/bin/byh_omni_v<N>.*` artifacts.
 - Run `devices/utils/flash_omni.py` for command-line flashing.
-- From v45 the default image is SX1280-only (`byh-omni 45 sx1280`). nRF24
-  boards get the dual-radio image of the same version
-  (`byh_omni_v<N>-dual.*`, built by `build_omni.sh --dual` and published
-  next to the default one), which the host's **Flash latest** picks for them. An SX1280-only image started on an nRF24 board
-  blinks red/blue, does nothing but USB provisioning, and rolls back on the
-  next OTA reboot.
+- Starting at v49, one image supports both radios. The original filename works for both.
 
 **Troubleshooting:**
 If the board does not show up as a serial device, force boot flash mode by:
@@ -49,7 +44,7 @@ If the board does not show up as a serial device, force boot flash mode by:
 
 
 ### Board v11 (SX1280 radio)
-Board v11 replaces the nRF24L01+ with an SX1280 behind the RFX2401C PA/LNA. Images v37 to v44, and the `-dual` images from v45 on, run both radios; older images have no SX1280 driver, and the flash tools refuse them for a v11 board. From v45 the default image is SX1280-only (see above).
+Board v11 replaces the nRF24L01+ with an SX1280 behind the RFX2401C PA/LNA. The v49+ image supports both radios. Older files may support only one radio. Check the embedded descriptor before using archived builds.
 
 - **Provisioning:** set the board version to 11 (`flash_omni.py --set-board --board-version 11`, or `SETBOARD 11` over serial). A v11 board left at the default 10 is still detected at boot by an SX1280 probe, and the boot log says `Radio: SX1280 (probe found SX1280)`. `WIPEID` keeps the board version.
 - **One radio per system:** SX1280 receivers only talk to an SX1280 base, and nRF24 receivers to an nRF24 base. The status JSON, `rxcfg` and the host UI show the radio (`rd`: 0 nRF24, 1 SX1280).

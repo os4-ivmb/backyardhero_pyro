@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -109,6 +110,7 @@ _DEVICES_UTILS = _resolve_devices_utils()
 if str(_DEVICES_UTILS) not in sys.path:
     sys.path.insert(0, str(_DEVICES_UTILS))
 
+import receiver_flash  # noqa: E402
 from serial_monitor import SerialMonitorHub  # noqa: E402
 from dongle_flasher import (  # noqa: E402
     APP_ONLY_OFFSETS,
@@ -169,7 +171,8 @@ PORT_REDETECT_POLL_S = 0.25
 # We surface those as `phase=writing, pct=12` so the UI bar moves
 # smoothly. Plain newlines (errors, "Hash of data verified.", etc.) are
 # captured as log lines.
-_RE_WRITING_PCT = re.compile(r"Writing at 0x([0-9a-fA-F]+)\s*\.\.\.\s*\((\d+)\s*%\)")
+# v4 uses "... (42 %)", v5 uses "[==>   ] 42.1% 123/456 bytes...".
+_RE_WRITING_PCT = re.compile(r"Writing at 0x([0-9a-fA-F]+)\s*(?:\.\.\.\s*\(|\[[^]]*\])\s*(\d+)(?:\.\d+)?\s*%")
 _RE_CONNECTING  = re.compile(r"Connecting\.\.\.")
 _RE_CHIP_IS     = re.compile(r"Chip is ESP32")
 _RE_VERIFY      = re.compile(r"Hash of data verified")
@@ -182,8 +185,8 @@ def _classify_line(line: str) -> tuple[str, dict]:
 
     Returns ('', {}) when the line doesn't change the public phase.
     """
-    if _RE_WRITING_PCT.search(line):
-        m = _RE_WRITING_PCT.search(line)
+    m = _RE_WRITING_PCT.search(line)
+    if m:
         return "writing", {
             "current_offset": "0x" + m.group(1),
             "current_offset_pct": int(m.group(2)),
@@ -224,6 +227,7 @@ class FlashJob:
         "verifying",
         "rebooting",
         "needs_manual_reset",
+        "provisioning",
         "done",
         "error",
         "aborted",
@@ -231,6 +235,8 @@ class FlashJob:
 
     def __init__(self, job_id: str, mode: str, files: dict[str, str], file_names: dict[str, str]):
         self.job_id = job_id
+        self.receiver = None
+        self.identity = None
         self.mode = mode  # "app" or "full"
         # offset (e.g. "0x10000") -> absolute path on host filesystem.
         self.files = files
@@ -307,6 +313,7 @@ class FlashJob:
         with self._lock:
             return {
                 "job_id": self.job_id,
+                "identity": self.identity,
                 "mode": self.mode,
                 "phase": self.phase,
                 "error": self.error,
@@ -358,6 +365,14 @@ class FlashJob:
     def _update_progress(self, current_offset: Optional[str], current_pct: int) -> None:
         with self._lock:
             if current_offset is not None:
+                # esptool reports the absolute address of each chunk, often
+                # zero-padded, not the region's original write offset.
+                address = int(current_offset, 16)
+                if current_pct == 100 and self.current_offset:
+                    # v5 reports the exclusive end address on completion.
+                    address = int(self.current_offset, 16)
+                current_offset = max((o for o in self.files if int(o, 16) <= address),
+                                     key=lambda o: int(o, 16), default=current_offset)
                 # If we just moved on to a new offset, treat the previous
                 # one as fully complete for the overall_pct calculation.
                 # This is what makes the bar march from 0->100 across a
@@ -392,10 +407,20 @@ class FlashServerState:
         self.current_job: Optional[FlashJob] = None
         self._next_job_seq = 1
         self.bridge_io = bridge_io
-        # Snapshot of the very last finished job, kept around so a UI
-        # that polls /status after the job's done can still see the
-        # final state without a race against the next start.
         self.last_finished_snapshot: Optional[dict] = None
+        self.monitor = SerialMonitorHub(bridge_io.current_port)
+
+    def receiver_ports(self):
+        return receiver_flash.ports(self.bridge_io.receiver_base_port(), self.monitor.list())
+
+    def start_monitor(self, port, baud):
+        # Serialize acquisition with submit. A receiver can change its COM
+        # name at reset, so defer new monitors until it has returned.
+        with self._lock:
+            job = self.current_job
+            if job and job.receiver and job.phase not in ("done", "error", "aborted"):
+                return False, "A receiver USB flash is in progress."
+            return self.monitor.start(port, baud)
 
     def _alloc_job_id(self) -> str:
         with self._lock:
@@ -403,7 +428,8 @@ class FlashServerState:
             self._next_job_seq += 1
         return f"dflash-{int(time.time())}-{seq}"
 
-    def submit(self, mode: str, files: dict[str, str], file_names: dict[str, str], cleanup_dir: Optional[str] = None) -> tuple[bool, str, Optional[FlashJob]]:
+    def submit(self, mode: str, files: dict[str, str], file_names: dict[str, str], cleanup_dir: Optional[str] = None,
+               receiver: Optional[dict] = None) -> tuple[bool, str, Optional[FlashJob]]:
         with self._lock:
             if self.current_job is not None and self.current_job.phase not in (
                 "done", "error", "aborted"
@@ -415,6 +441,7 @@ class FlashServerState:
             # Temp dir holding bridge-staged firmware bytes (set when the
             # daemon sent inline content_b64). The worker removes it when the
             # job finishes so we don't leak ~0.5MB per flash into the OS temp.
+            job.receiver = receiver
             job._cleanup_dir = cleanup_dir
             self.current_job = job
         return True, "ok", job
@@ -451,6 +478,8 @@ class BridgeIO:
         resume_serial: Callable[[], None],
         current_port: Callable[[], str],
         set_port: Optional[Callable[[str], None]] = None,
+        receiver_base_port: Optional[Callable[[], str]] = None,
+        reserve_receiver: Optional[Callable[[bool], None]] = None,
     ):
         self.pause_serial = pause_serial
         self.resume_serial = resume_serial
@@ -460,6 +489,8 @@ class BridgeIO:
         # device after a re-enumeration. No-op if the bridge didn't wire
         # one up (older bridge, CLI test harness, etc.).
         self.set_port = set_port
+        self.receiver_base_port = receiver_base_port or current_port
+        self.reserve_receiver = reserve_receiver or (lambda reserved: None)
 
 
 # ---------------------------------------------------------------------------
@@ -545,7 +576,7 @@ def _handle_line(job: FlashJob, line: str) -> None:
             # doesn't, in practice, but defense in depth).
             cur_idx = job.PHASES.index(job.phase) if job.phase in job.PHASES else -1
             new_idx = job.PHASES.index(phase) if phase in job.PHASES else -1
-            if new_idx >= cur_idx:
+            if new_idx >= cur_idx or (phase == "writing" and job.phase == "verifying"):
                 job.phase = phase
                 job.last_event_ms = int(time.time() * 1000)
     if "current_offset" in extras:
@@ -598,12 +629,50 @@ def _classify_stuck(original_port: str, ports_before: set[str]) -> str:
     return "reset_failed"
 
 
+def _run_receiver(job: FlashJob, state: FlashServerState) -> None:
+    def write(port, before):
+        if job._abort_event.is_set():
+            return -1
+        job._set_phase("connecting")
+        job._process = _spawn_esptool(job, port, before=before)
+        job.exit_code = _drive_subprocess(job)
+        return job.exit_code
+
+    paused = False
+    state.bridge_io.reserve_receiver(True)
+    try:
+        # Only release an auto-claimed ROM port the operator explicitly
+        # selected. An ordinary receiver job leaves base traffic alone.
+        if receiver_flash.selected(state.receiver_ports(), job.receiver)["base"]:
+            state.bridge_io.pause_serial()
+            paused = True
+        receiver_flash.run(job, state.receiver_ports, write)
+    finally:
+        try:
+            if paused:
+                state.bridge_io.resume_serial()
+        finally:
+            state.bridge_io.reserve_receiver(False)
+
+
 def _run_job(job: FlashJob, state: FlashServerState) -> None:
     """Worker thread body: pause serial, run esptool (auto-following the
     dongle across a USB re-enumeration, with a manual-reset fallback),
     resume serial, stash final snapshot.
     """
     try:
+        if job.receiver:
+            try:
+                _run_receiver(job, state)
+            except (ValueError, OSError) as exc:
+                if not job._abort_event.is_set():
+                    job._set_phase("error", error=str(exc))
+                    return
+            if job._abort_event.is_set():
+                job._set_phase("aborted", error="Aborted by operator.")
+            else:
+                job._set_phase("done")
+            return
         port = state.bridge_io.current_port()
         if not port:
             job._set_phase("error", error="bridge has no serial port configured")
@@ -770,8 +839,7 @@ def _run_job(job: FlashJob, state: FlashServerState) -> None:
                     )
                     return
 
-            # Made it through one of the paths with rc==0.
-            job._set_phase("done")
+            job._set_phase("rebooting")
         finally:
             # Always give the port back, even on error / abort, so the
             # bridge's auto-reconnect path can reattach to whatever
@@ -781,7 +849,10 @@ def _run_job(job: FlashJob, state: FlashServerState) -> None:
             try:
                 state.bridge_io.resume_serial()
             except Exception as e:
-                job._append_log(f"WARN: bridge resume_serial raised: {e}")
+                job._append_log(f"bridge resume_serial raised: {e}")
+                raise
+        # Successful transfer only. The daemon still checks a new heartbeat.
+        job._set_phase("done")
 
     except Exception as e:
         traceback.print_exc()
@@ -876,6 +947,9 @@ class _FlashHandler(BaseHTTPRequestHandler):
                 dongle = ""
             self._respond(200, {"ports": list_dongle_ports(), "dongle_port": dongle})
             return
+        if parts.path.rstrip("/") == "/flash_receiver/ports":
+            self._respond(200, {"ports": self._state().receiver_ports()})
+            return
         if self.path.rstrip("/") == "/flash_dongle/status":
             self._respond(200, self._state().status_snapshot())
             return
@@ -893,7 +967,14 @@ class _FlashHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = self.path.rstrip("/")
-        if path == "/flash_dongle":
+        if path.startswith("/flash_receiver") and self.headers.get("Origin"):
+            self._respond(403, {"error": "Use the host firmware API."})
+            return
+        if path == "/flash_receiver":
+            self._handle_start(receiver=True)
+        elif path == "/flash_receiver/abort":
+            self._handle_abort(receiver=True)
+        elif path == "/flash_dongle":
             self._handle_start()
         elif path == "/flash_dongle/continue":
             self._handle_continue()
@@ -923,7 +1004,7 @@ class _FlashHandler(BaseHTTPRequestHandler):
                 baud = int(body.get("baud") or 115200)
             except (TypeError, ValueError):
                 baud = 0
-            ok, msg = mon.start(str(body.get("port") or ""), baud)
+            ok, msg = self._state().start_monitor(str(body.get("port") or ""), baud)
         elif path == "/serial_monitor/send":
             ok, msg = mon.send(str(body.get("port") or ""), str(body.get("line") or ""))
         elif path == "/serial_monitor/stop":
@@ -934,7 +1015,7 @@ class _FlashHandler(BaseHTTPRequestHandler):
             return
         self._respond(200 if ok else 400, {"ok": ok, "error": None if ok else msg})
 
-    def _handle_start(self) -> None:
+    def _handle_start(self, receiver=False) -> None:
         try:
             body = self._read_body()
         except ValueError as e:
@@ -950,6 +1031,29 @@ class _FlashHandler(BaseHTTPRequestHandler):
         if not isinstance(files_raw, dict) or not files_raw:
             self._respond(400, {"error": "files must be a non-empty {offset: ...} object"})
             return
+
+        expected = None
+        validated = {}
+        if receiver:
+            expected = body.get("expected")
+            try:
+                receiver_flash.validate(mode, expected, files_raw)
+                receiver_flash.selected(self._state().receiver_ports(), expected)
+            except ValueError as exc:
+                self._respond(400, {"error": str(exc)})
+                return
+            # Receiver jobs are always inline. Reject filesystem paths, extra
+            # offsets and changed bytes before creating any temporary files.
+            for offset, value in files_raw.items():
+                try:
+                    data = base64.b64decode(value["content_b64"], validate=True)
+                    if (not 0 < len(data) <= receiver_flash.MAX_BYTES[offset] or
+                            hashlib.sha256(data).hexdigest() != expected["digests"][offset]):
+                        raise ValueError()
+                    validated[offset] = data
+                except (KeyError, TypeError, ValueError):
+                    self._respond(400, {"error": f"Invalid receiver image at {offset}."})
+                    return
 
         # Resolve each offset to a file readable by THIS (bridge) process.
         # Two source shapes are accepted:
@@ -983,7 +1087,7 @@ class _FlashHandler(BaseHTTPRequestHandler):
 
             if content_b64:
                 try:
-                    blob = base64.b64decode(content_b64, validate=True)
+                    blob = validated.get(offset) or base64.b64decode(content_b64, validate=True)
                 except (binascii.Error, ValueError) as e:
                     self._respond(400, {"error": f"offset {offset_norm}: bad content_b64 ({e})"})
                     return
@@ -1033,7 +1137,7 @@ class _FlashHandler(BaseHTTPRequestHandler):
                 return
 
         ok, msg, job = self._state().submit(
-            mode=mode, files=files, file_names=file_names, cleanup_dir=staging_dir
+            mode=mode, files=files, file_names=file_names, cleanup_dir=staging_dir, receiver=expected
         )
         if not ok or job is None:
             # Job rejected (another in flight): we own the staged bytes, so
@@ -1063,7 +1167,7 @@ class _FlashHandler(BaseHTTPRequestHandler):
         if job is None:
             self._respond(404, {"error": "no active job"})
             return
-        if job.phase != "needs_manual_reset":
+        if job.receiver or job.phase != "needs_manual_reset":
             self._respond(409, {"error": f"job is in phase {job.phase}, can't continue"})
             return
         # Optional operator-chosen port. Used verbatim on the retry; we
@@ -1079,12 +1183,20 @@ class _FlashHandler(BaseHTTPRequestHandler):
         job._continue_event.set()
         self._respond(202, {"accepted": True})
 
-    def _handle_abort(self) -> None:
+    def _handle_abort(self, receiver=False) -> None:
         st = self._state()
         with st._lock:
             job = st.current_job
         if job is None or job.phase in ("done", "error", "aborted"):
             self._respond(404, {"error": "no active job"})
+            return
+        try:
+            body = self._read_body() if receiver else {}
+        except ValueError as exc:
+            self._respond(400, {"error": str(exc)})
+            return
+        if bool(job.receiver) != receiver or (receiver and body.get("job_id") != job.job_id):
+            self._respond(409, {"error": "Flash target or job has changed."})
             return
         job._abort_event.set()
         # Wake the worker out of the manual-reset wait so it can notice
@@ -1116,7 +1228,7 @@ def start_flash_server(bridge_io: BridgeIO, *, port: int = FLASH_HTTP_PORT) -> t
     server = ThreadingHTTPServer((FLASH_HTTP_HOST, port), _FlashHandler)
     # Stash the state on the server so handlers can reach it.
     server.flash_state = state  # type: ignore[attr-defined]
-    server.serial_monitor = SerialMonitorHub(bridge_io.current_port)  # type: ignore[attr-defined]
+    server.serial_monitor = state.monitor  # type: ignore[attr-defined]
 
     def _serve():
         sys.stderr.write(

@@ -1,18 +1,7 @@
 #!/usr/bin/env bash
-# update.sh -- bring a Pi up to the latest Backyard Hero from the
-# upstream repo + Docker Hub.
-#
-# By default does all of the following, in order:
-#   1. git pull --ff-only         (host-side source: install.sh, start.sh,
-#                                  AP scripts, configs, dev source)
-#   2. docker compose pull        (latest prebuilt app image -- this is
-#                                  where the running app code actually
-#                                  lives in prod mode)
-#   3. install.sh -y              (re-apply system-level state: systemd
-#                                  unit, udev rule, hostapd/dnsmasq, NAT.
-#                                  Idempotent.)
-#   4. systemctl restart byh-host (swap to the new image)
-#
+# update.sh -- fetch a signed host release, fast-forward to its commit,
+# pull its immutable image, refresh system services and verify startup.
+# Source-only or explicit --branch updates follow Git for development.
 # Flags (use to skip parts you know you don't need):
 #   --no-source        Skip step 1 (use what's already on disk)
 #   --no-image         Skip step 2 (don't pull a new Docker image)
@@ -62,7 +51,7 @@ while [[ $# -gt 0 ]]; do
     --reboot)     DO_REBOOT=1;  shift ;;
     --branch)     BRANCH="$2";  shift 2 ;;
     -y|--yes)     ASSUME_YES=1; shift ;;
-    -h|--help)    sed -n '2,33p' "$0"; exit 0 ;;
+    -h|--help)    sed -n '2,/^set -/p' "$0"; exit 0 ;;
     *) echo "[update] unknown arg: $1" >&2; exit 1 ;;
   esac
 done
@@ -180,6 +169,16 @@ if [[ "${ASSUME_YES}" -ne 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Resolve one release before touching either the checkout or the running stack.
+source "$SCRIPT_DIR/release-image.sh"
+select_image || die "invalid image pin"
+OLD_IMAGE="$BYH_IMAGE"
+if [[ "$DO_IMAGE" == 1 ]]; then
+  release="$(python3 "$REPO_DIR/devices/utils/release.py" host)" || die "cannot verify host release"
+  read -r VERSION COMMIT BYH_IMAGE <<< "$release"
+  [[ -n "$BYH_IMAGE" ]] || die "incomplete host release"
+  log "selected host $VERSION at $COMMIT"
+fi
 # Step 1: source
 # ---------------------------------------------------------------------------
 
@@ -188,6 +187,7 @@ if [[ "${DO_SOURCE}" -eq 1 ]]; then
   cd "${REPO_DIR}"
   ensure_git_safe_directory
   preserve_local_systemcfg_for_pull
+  trap restore_local_systemcfg_backup EXIT
 
   if [[ -n "${BRANCH}" ]]; then
     log "switching to branch ${BRANCH}"
@@ -202,21 +202,33 @@ if [[ "${DO_SOURCE}" -eq 1 ]]; then
     warn "AFTER this update finishes."
   fi
 
-  GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true \
-    git_repo pull --ff-only || { restore_local_systemcfg_backup; die "git pull failed (resolve and retry, or pass --no-source)"; }
+  export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true
+  if [[ "$DO_IMAGE" == 1 && -z "$BRANCH" ]]; then
+    git_repo fetch origin "refs/tags/host-$VERSION" || die "release tag unavailable"
+    [[ "$(git_repo rev-parse 'FETCH_HEAD^{commit}')" == "$COMMIT" ]] || die "tag differs from release"
+    git_repo merge --ff-only "$COMMIT" || die "cannot fast-forward to release"
+  else
+    git_repo pull --ff-only || die "git pull failed"
+  fi
+  if [[ "$DO_IMAGE" == 1 && "$(git_repo rev-parse HEAD)" != "$COMMIT" ]]; then
+    die "checkout differs from released source. Use --no-source for image only."
+  fi
   merge_local_systemcfg_runtime_fields
+  trap - EXIT
 fi
 
 # ---------------------------------------------------------------------------
+# The previous launcher may remove its container during service shutdown.
+python3 "${SCRIPT_DIR}/../preserve_data.py" --backup || die "data preservation failed"
 # Step 2: docker image
 # ---------------------------------------------------------------------------
 
 if [[ "${DO_IMAGE}" -eq 1 ]]; then
   section "Pulling latest Docker image"
   cd "${SCRIPT_DIR}"
-  if ! docker compose -f "${COMPOSE_FILE}" pull; then
-    warn "docker compose pull failed (offline?); keeping cached image"
-  fi
+  docker pull "$BYH_IMAGE" || die "image pull failed"
+  docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$BYH_IMAGE" |
+    grep -Fx "BYH_HOST_VERSION=$VERSION" || die "image version mismatch"
 fi
 
 # ---------------------------------------------------------------------------
@@ -227,10 +239,19 @@ if [[ "${DO_INSTALL}" -eq 1 ]]; then
   section "Re-running install.sh (idempotent re-apply)"
   # install.sh self-elevates with sudo if needed; passing -y to suppress its
   # confirmation prompt (we already prompted at the top of this script).
-  ${SUDO} "${INSTALL_SCRIPT}" -y || die "install.sh failed (see output above)"
+  ${SUDO} "${INSTALL_SCRIPT}" -y --no-docker-pull || die "install.sh failed (see output above)"
 fi
 
 # ---------------------------------------------------------------------------
+if [[ "$DO_IMAGE" == 1 && "$OLD_IMAGE" != "$BYH_IMAGE" ]]; then
+  if [[ -f "$PIN_FILE" ]]; then
+    cp "$PIN_FILE" "$PIN_FILE.previous"
+  else
+    docker image inspect --format '{{index .RepoDigests 0}}' "$OLD_IMAGE" > "$PIN_FILE.previous" || true
+  fi
+  printf '%s\n' "$BYH_IMAGE" > "$PIN_FILE.new"
+  mv "$PIN_FILE.new" "$PIN_FILE"
+fi
 # Step 4: restart the service (or reboot the whole Pi)
 # ---------------------------------------------------------------------------
 #
@@ -247,18 +268,20 @@ if [[ "${DO_REBOOT}" -eq 1 ]]; then
   sleep 1
   ${SUDO} systemctl reboot \
     || ${SUDO} reboot \
-    || warn "reboot command failed; check 'systemctl status' on the Pi"
+    || die "reboot command failed; check 'systemctl status' on the Pi"
 elif [[ "${DO_RESTART}" -eq 1 ]]; then
   section "Restarting ${SERVICE_NAME}"
-  if ! ${SUDO} systemctl list-unit-files --no-legend "${SERVICE_NAME}" \
-       | grep -q "${SERVICE_NAME}"; then
-    warn "${SERVICE_NAME} not installed; skipping restart"
-  elif ${SUDO} systemctl is-enabled --quiet "${SERVICE_NAME}" 2>/dev/null \
-       || ${SUDO} systemctl is-active  --quiet "${SERVICE_NAME}" 2>/dev/null; then
-    ${SUDO} systemctl restart "${SERVICE_NAME}" \
-      || warn "couldn't restart ${SERVICE_NAME}; check 'journalctl -u ${SERVICE_NAME}'"
-  else
-    log "${SERVICE_NAME} not enabled or active; new image will be used on next start"
+  if ! ${SUDO} systemctl restart "$SERVICE_NAME" || ! wait_for_image; then
+    if [[ "$DO_IMAGE" == 1 && "$OLD_IMAGE" != "$BYH_IMAGE" ]]; then
+      warn "restoring previous image selection"
+      if [[ -s "$PIN_FILE.previous" ]]; then
+        cp "$PIN_FILE.previous" "$PIN_FILE.new" && mv "$PIN_FILE.new" "$PIN_FILE"
+      else
+        mv "$PIN_FILE" "$PIN_FILE.failed"
+      fi
+      ${SUDO} systemctl restart "$SERVICE_NAME" || warn "recovery restart failed"
+    fi
+    die "service restart or health check failed"
   fi
 fi
 

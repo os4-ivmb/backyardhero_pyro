@@ -24,17 +24,20 @@ REMOTE_HOST="${REMOTE_HOST:?set REMOTE_HOST}"
 REMOTE_USER="${REMOTE_USER:?set REMOTE_USER}"
 REMOTE_PORT="${REMOTE_PORT:-22}"
 REMOTE_SSH_KEY="${REMOTE_SSH_KEY:-${HOME}/.ssh/id_ed25519}"
+REMOTE_KNOWN_HOSTS="${REMOTE_KNOWN_HOSTS:-${HOME}/.ssh/known_hosts}"
 DRY_RUN="${DRY_RUN:-0}"
 
 [[ -d "${stage}" ]] || { echo "[publish] ERROR: staging dir not found: ${stage}" >&2; exit 1; }
 [[ -f "${REMOTE_SSH_KEY}" ]] || { echo "[publish] ERROR: ssh key not found: ${REMOTE_SSH_KEY}" >&2; exit 1; }
 
 opts=(
-  -rlz
+  -rz
+  --checksum
   --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r
   --omit-dir-times
-  -e "ssh -i ${REMOTE_SSH_KEY} -p ${REMOTE_PORT} -o StrictHostKeyChecking=yes"
+  -e "ssh -i ${REMOTE_SSH_KEY} -p ${REMOTE_PORT} -o IdentitiesOnly=yes -o UserKnownHostsFile=${REMOTE_KNOWN_HOSTS} -o StrictHostKeyChecking=yes"
 )
+if [[ "${IMMUTABLE:-0}" == 1 ]]; then opts+=(--ignore-existing); fi
 [[ "${DRY_RUN}" == "1" ]] && opts+=(--dry-run -v)
 
 count="$(cd "${stage}" && find . -type f | wc -l | tr -d ' ')"

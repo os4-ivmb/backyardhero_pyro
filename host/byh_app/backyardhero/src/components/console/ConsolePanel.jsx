@@ -121,6 +121,10 @@ export default function ConsolePanel() {
     if (!stateData.fw_state?.loaded_show_id || !shows.length) return;
     const found = shows.find((s) => s.id === stateData.fw_state.loaded_show_id);
     if (!found) return;
+    if (found.summary) {
+      useAppStore.getState().fetchShowDetail(found).catch(error => console.error('Could not restore show', error));
+      return;
+    }
     let parsedItems = [];
     try {
       parsedItems = JSON.parse(found.display_payload).map((pi) => applySegmentToCue({ ...inventoryById[pi.itemId], ...pi }, inventoryById[pi.itemId]));

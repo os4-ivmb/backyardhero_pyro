@@ -38,6 +38,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from flash_release import confirm_version, select_app
 
 
 # ---------------------------------------------------------------------------
@@ -121,31 +122,6 @@ def log(msg: str) -> None:
 # Bin selection
 # ---------------------------------------------------------------------------
 
-def _latest_app_bin() -> tuple[int, Path]:
-    if not BIN_DIR.is_dir():
-        raise SystemExit(
-            f"[flash_dongle] no bin dir at {BIN_DIR} -- run build_dongle.sh first."
-        )
-    candidates: list[tuple[int, float, Path]] = []
-    for p in BIN_DIR.iterdir():
-        m = APP_BIN_RE.match(p.name)
-        if not m:
-            continue
-        candidates.append((int(m.group(1)), p.stat().st_mtime, p))
-    if not candidates:
-        raise SystemExit(
-            f"[flash_dongle] no os4_dongle_v*.bin found in {BIN_DIR}.\n"
-            "  Run devices/utils/build_dongle.sh first."
-        )
-    candidates.sort(key=lambda t: (t[0], t[1]))
-    v, _, p = candidates[-1]
-    return v, p
-
-
-def find_latest_app_bin() -> Path:
-    return _latest_app_bin()[1]
-
-
 def find_boot_app0_for(app_bin: Path) -> Path | None:
     """Match boot_app0.bin to the app's version, falling back to the
     `latest` symlink. boot_app0 is byte-identical across versions
@@ -161,11 +137,11 @@ def find_boot_app0_for(app_bin: Path) -> Path | None:
     return None
 
 
-def find_latest_full_set() -> dict[str, Path]:
-    version, app = _latest_app_bin()
-    bl = BIN_DIR / f"os4_dongle_v{version}.bootloader.bin"
-    pt = BIN_DIR / f"os4_dongle_v{version}.partitions.bin"
-    ba = BIN_DIR / f"os4_dongle_v{version}.boot_app0.bin"
+def full_set_for(app: Path, version: int) -> dict[str, Path]:
+    stem = app.parent / f"os4_dongle_v{version}"
+    bl = stem.with_suffix(".bootloader.bin")
+    pt = stem.with_suffix(".partitions.bin")
+    ba = stem.with_suffix(".boot_app0.bin")
     missing = [p for p in (bl, pt, ba) if not p.is_file()]
     if missing:
         raise SystemExit(
@@ -365,7 +341,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--bin", type=Path,
         help="path to a specific app .bin (default: latest in os4_dongle/bin/). "
-             "Ignored in --full mode (which always uses the matching v<N>.* set).",
+             "In --full mode also use the matching sibling files.",
     )
     p.add_argument("--port", help="serial port (default: auto-detect)")
     p.add_argument(
@@ -390,10 +366,9 @@ def _format_bin_label(p: Path) -> str:
 def main() -> int:
     args = parse_args()
 
+    app_bin, wanted = select_app("dongle", BIN_DIR, args.bin)
     if args.full:
-        if args.bin is not None:
-            log("WARNING: --bin is ignored in --full mode (uses the full v<N>.* set).")
-        full_set = find_latest_full_set()
+        full_set = full_set_for(app_bin, wanted)
         flash_pairs = [
             (OFFSET_BOOTLOADER, full_set[OFFSET_BOOTLOADER]),
             (OFFSET_PARTITIONS, full_set[OFFSET_PARTITIONS]),
@@ -402,7 +377,6 @@ def main() -> int:
         ]
         log(f"FULL flash, version-matched set, app: {_format_bin_label(full_set[OFFSET_APP])}")
     else:
-        app_bin = args.bin.resolve() if args.bin else find_latest_app_bin()
         if not app_bin.is_file():
             raise SystemExit(f"[flash_dongle] not a file: {app_bin}")
         boot_app0 = find_boot_app0_for(app_bin)
@@ -417,7 +391,7 @@ def main() -> int:
     port = args.port or pick_port(prompt=not args.yes)
 
     run_esptool_flash(port, flash_pairs)
-    log("SUCCESS -- dongle flashed.")
+    confirm_version("dongle", port, wanted)
     log("If the host daemon was running, restart it so it picks the dongle back up:")
     log("    sudo systemctl restart byh-host")
     return 0

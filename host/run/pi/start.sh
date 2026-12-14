@@ -7,9 +7,7 @@
 #      using the Pi-flavored docker-compose.yml in this directory.
 #
 # Pi-specific behavior:
-#   * Tolerates `docker compose pull` failure -- a stand-alone Pi AP may
-#     have no upstream connectivity at boot. The pull_policy: missing
-#     setting in docker-compose.yml means the cached image is used.
+#   * Reuse the pinned, cached image at boot. Pull only on a first install.
 #   * Assumes `docker compose` plugin (what apt install docker.io ships
 #     these days). No legacy `docker-compose` fallback.
 
@@ -31,43 +29,13 @@ echo "BACKYARD HERO HOST (pi/prod) --- VERSION: ${VERSION}"
 echo "Host dir: ${HOST_DIR}"
 echo "Compose:  ${COMPOSE_FILE}"
 
-# Post-update reconciliation: if a previous run of byh-update.py left
-# the status file stuck on phase=restarting / phase=rebooting (because
-# the apply script got killed by the very restart it ordered before it
-# could write phase=done), flip it to "done" now that we're back up.
-# Without this the UI would render "Rebooting…" forever after a
-# successful reboot-style update. The check is deliberately narrow:
-# only flips successful exit_code=0 jobs, never an in-flight one.
-UPDATE_STATUS_FILE="${HOST_DIR}/data/byh_update_status.json"
-if [ -f "${UPDATE_STATUS_FILE}" ]; then
-  python3 - "${UPDATE_STATUS_FILE}" <<'PY' || true
-import json, os, sys, time
-path = sys.argv[1]
-try:
-    with open(path) as f:
-        s = json.load(f)
-except Exception:
-    sys.exit(0)
-if not isinstance(s, dict):
-    sys.exit(0)
-if s.get("phase") in ("restarting", "rebooting") and s.get("exit_code", -1) == 0:
-    s["phase"] = "done"
-    s["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    s["updated_at"] = s["ended_at"]
-    s.setdefault("log_tail", []).append(
-        "[start.sh] post-boot: byh-host is up; marking update as done."
-    )
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(s, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
-    print(f"[start.sh] post-update reconciliation: {path} -> phase=done")
-PY
-fi
+source "$SCRIPT_DIR/release-image.sh"
+select_image || { echo "Invalid Pi release pin" >&2; exit 1; }
 
 command -v docker  >/dev/null 2>&1 || { echo "ERROR: docker not installed.";  exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 not installed."; exit 1; }
+
+python3 "${HOST_DIR}/run/preserve_data.py" || exit 1
 
 cleanup() {
   echo "Shutting down services..."
@@ -181,17 +149,47 @@ if ! ps -p "${BRIDGE_PID}" >/dev/null 2>&1; then
 fi
 echo "Bridge running (PID: ${BRIDGE_PID})"
 
-echo "Pulling latest Backyard Hero image..."
-docker compose -f "${COMPOSE_FILE}" pull \
-  || echo "Pull failed (offline?); will use cached image."
-echo "Starting Backyard Hero docker stack..."
-docker compose -f "${COMPOSE_FILE}" up &
+if ! docker image inspect "$BYH_IMAGE" >/dev/null 2>&1; then
+  docker pull "$BYH_IMAGE"
+fi
+echo "Starting Backyard Hero docker stack using $BYH_IMAGE"
+docker compose -f "$COMPOSE_FILE" up --pull never &
 DOCKER_PID=$!
 
 sleep 5
 if ! ps -p "${DOCKER_PID}" >/dev/null 2>&1; then
   echo "ERROR: docker compose up exited prematurely."
   exit 1
+fi
+
+wait_for_image || exit 1
+# Reconcile a reboot only after the selected image is running and healthy.
+UPDATE_STATUS_FILE="${HOST_DIR}/data/byh_update_status.json"
+if [ -f "${UPDATE_STATUS_FILE}" ]; then
+  python3 - "${UPDATE_STATUS_FILE}" <<'PY' || true
+import json, os, sys, time
+path = sys.argv[1]
+try:
+    with open(path) as f:
+        s = json.load(f)
+except Exception:
+    sys.exit(0)
+if not isinstance(s, dict):
+    sys.exit(0)
+if s.get("phase") in ("restarting", "rebooting") and s.get("exit_code") in (0, None):
+    s["phase"] = "done"
+    s["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    s["updated_at"] = s["ended_at"]
+    s.setdefault("log_tail", []).append(
+        "[start.sh] post-boot: byh-host is up; marking update as done."
+    )
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+    print(f"[start.sh] post-update reconciliation: {path} -> phase=done")
+PY
 fi
 
 echo ""

@@ -51,3 +51,10 @@ const esp_app_desc_t esp_app_desc = {
     .date = __DATE__,
     .idf_ver = IDF_VER,
 };
+
+#include <stdbool.h>
+
+// Override Arduino's weak hook so setup can verify the hardware first.
+bool verifyRollbackLater(void) {
+    return true;
+}

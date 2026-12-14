@@ -2,25 +2,21 @@
 
 Build artifacts produced by `devices/utils/build_omni.sh` land here.
 
-Per `FW_VERSION` we keep four files, exactly the ones the Arduino IDE
-flashes when it pushes a build:
+In **Settings → Flash → Receiver over USB**, choose the app for an
+**Update**. For a **Full install**, select all four files from one build
+and enter the board revision and receiver identity.
 
-- `byh_omni_v<N>.bin` -- app partition (~340 KB). Flashed at
-  **0x10000**. This is the only file `flash_omni.py` writes for a
-  routine update.
+- `byh_omni_v<N>.bin` -- application at **0x10000**.
 - `byh_omni_v<N>.bootloader.bin` -- chip bootloader. Flashed at
   **0x1000** during a `--full` first-time flash.
 - `byh_omni_v<N>.partitions.bin` -- partition table. Flashed at
   **0x8000** during a `--full` first-time flash.
-- `byh_omni_v<N>.boot_app0.bin` -- OTA "next-app" pointer (static
-  arduino-esp32 file, copied here so the flash helper doesn't have to
-  dig through `~/Library/Arduino15`). Flashed at **0xe000** during a
-  `--full` first-time flash.
+- `byh_omni_v<N>.boot_app0.bin` -- OTA boot selector at **0xe000**.
+  The UI supplies this file automatically for routine updates.
 
-NVS lives at `0x9000-0xdfff` in the default ESP32-S2 partition table --
-in the gap between the partition table and `boot_app0`. `flash_omni.py`
-never writes anything in that gap, so **NODE_ID and ident
-survive both routine flashes and `--full` flashes**.
+The default ESP32-S2 layout keeps NVS at `0x9000-0xdfff`. The image
+writes leave this area intact. Full install then sets the requested
+identity over USB.
 
 Symlinks:
 
@@ -31,7 +27,7 @@ Symlinks:
 
 `FW_VERSION` is read from `#define FW_VERSION` in `omni_version.h` at
 build time. Re-building at the same `FW_VERSION` overwrites all four
-files; bump `FW_VERSION` in the sketch to keep multiple versions
+files; bump `FW_VERSION` in the header to keep multiple versions
 side-by-side.
 
 `.bin` files are gitignored -- these are local build artifacts. Tag

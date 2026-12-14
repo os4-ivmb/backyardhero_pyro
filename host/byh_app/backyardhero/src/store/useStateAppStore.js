@@ -97,23 +97,23 @@ const useStateAppStore = create((set, get) => ({
   clockOffsetMs: 0,
   receiverConfig: null,
   receiverConfigRev: null,
-  setStateData: (stateData) => {
+  setStateData: (stateData, received = false) => {
     const current = get();
+    const rev = stateData?.fw_state?.receivers_rev;
+    if (rev && rev !== current.receiverConfigRev) return;
     const joined = joinReceivers(stateData, current.receiverConfig);
     set({
       stateData: shareUnchanged(current.stateData, joined),
-      clientRxAt: Date.now(),
-      clockOffsetMs: computeClockOffset(stateData, current.clockOffsetMs),
+      ...(received && {
+        clientRxAt: Date.now(),
+        clockOffsetMs: computeClockOffset(stateData, current.clockOffsetMs),
+      }),
     });
   },
   handleSocketMessage: (payload) => {
     if (!payload || typeof payload !== 'object') return;
     if (payload._rcfg) {
       set({ receiverConfig: payload._rcfg, receiverConfigRev: payload.rev ?? null });
-      const current = get().stateData;
-      if (current?.fw_state?.receivers_rev) {
-        set({ stateData: shareUnchanged(current, joinReceivers(current, payload._rcfg)) });
-      }
       return;
     }
     if (payload._hb) {
@@ -126,7 +126,7 @@ const useStateAppStore = create((set, get) => ({
       get().patchStateData(partial, payload);
       return;
     }
-    get().setStateData(payload);
+    get().setStateData(payload, true);
   },
   patchStateData: (partial, timing = partial) => {
     set((state) => ({

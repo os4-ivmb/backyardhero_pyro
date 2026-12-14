@@ -158,6 +158,9 @@ _hub_connect_lock = threading.Lock()
 # the existing _try_auto_reopen path then reattaches as the dongle
 # re-enumerates after the post-flash hard reset.
 flashing = False
+# While another S2 is being flashed, the base must not auto-follow its ROM
+# port. Forwarding on an already connected base continues uninterrupted.
+receiver_flashing = False
 
 # Auto-reconnect bookkeeping. The dongle may reboot during operation
 # (e.g. its hardware task watchdog firing during a hostile OTA RF link,
@@ -227,7 +230,7 @@ def _try_auto_reopen():
     # the dongle bricked. Bail out cleanly; the post-flash teardown
     # in flash_server clears `flashing` so the next iteration of the
     # forwarder loops will resume normal auto-reconnect.
-    if flashing:
+    if flashing or receiver_flashing:
         return False
 
     now = time.monotonic()
@@ -238,6 +241,8 @@ def _try_auto_reopen():
     _last_reconnect_attempt = now
 
     with serial_lock:
+        if receiver_flashing:
+            return False
         if serial_conn:
             try:
                 serial_conn.close()
@@ -306,6 +311,8 @@ def reconnect_serial(client_socket):
         candidates.append(redetected)
 
     with serial_lock:
+        if receiver_flashing:
+            return False
         # Close existing connection if open
         if serial_conn:
             try:
@@ -593,6 +600,9 @@ def process_command(command_data, client_socket):
         cmd = json.loads(command_data.decode('utf-8'))
         
         if cmd.get('type') == 'config_serial':
+            if receiver_flashing:
+                _ack_link(client_socket, False, "Receiver USB flash in progress.")
+                return True
             # Update configuration. `link` defaults to whatever we're
             # already using so an older daemon that only sends port/baud
             # keeps the USB connection.
@@ -816,6 +826,8 @@ def tcp_to_serial(client, stop):
                 break  # Client disconnected
 
             buffer += data
+            if len(buffer) > 1024 * 1024:
+                raise ValueError("Bridge input exceeds the line size limit")
 
             # The daemon delimits EVERY line it sends (serial commands and
             # bridge control JSON alike) with '\n'. Only act on complete
@@ -1019,6 +1031,12 @@ def flash_current_port() -> str:
     return SERIAL_CONFIG.get('port') or ''
 
 
+def reserve_receiver(reserved: bool) -> None:
+    global receiver_flashing
+    with serial_lock:
+        receiver_flashing = reserved
+
+
 def flash_set_port(port: str) -> None:
     """Update the bridge's target serial port.
 
@@ -1058,6 +1076,8 @@ if __name__ == '__main__':
             resume_serial=flash_resume_serial,
             current_port=flash_current_port,
             set_port=flash_set_port,
+            receiver_base_port=lambda: "" if SERIAL_CONFIG["link"] == "wireless" else flash_current_port(),
+            reserve_receiver=reserve_receiver,
         )
         start_flash_server(bridge_io)
     except Exception as e:

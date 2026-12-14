@@ -1808,19 +1808,8 @@ def apply_request() -> int:
         )
         return 1
 
-    # update.sh succeeded. The systemctl restart / reboot it issued at
-    # the very end is async, so this status write races with the docker
-    # container being torn down. write_json_atomic gives us either the
-    # old file or the new file -- never a half-written one -- so the
-    # post-restart UI poll will see a consistent snapshot regardless.
-    #
-    # We write phase=done for all three restart_mode values; which
-    # method was used is preserved in restart_mode so the UI can render
-    # "Service restarted" vs "Pi rebooted" vs "Update staged" in the
-    # success message. (Earlier versions wrote phase=rebooting for the
-    # reboot case, which left the UI stuck on "Rebooting…" forever
-    # once the Pi came back online.)
-    job.set_phase("done", exit_code=rc)
+    # Service updates wait for health in update.sh. Reboots finish in start.sh.
+    job.set_phase("rebooting" if job.restart_mode == "reboot" else "done", exit_code=rc)
     return 0
 
 
@@ -2442,7 +2431,7 @@ Useful commands:
   Stop stack:      sudo systemctl stop ${SERVICE_NAME}
   Update Pi:       sudo ${REPO_DIR}/host/run/pi/update.sh         (source + image + install + restart)
                    ...or just open Settings -> Network -> System update in the UI.
-  Update image:    cd ${REPO_DIR}/host/run/pi && sudo docker compose pull && sudo systemctl restart ${SERVICE_NAME}
+  Update image:    sudo ${REPO_DIR}/host/run/pi/update.sh --no-source --no-install
   Update dongle:   sudo ${REPO_DIR}/host/run/pi/update_dongle.sh -y
   Uninstall:       sudo $0 --uninstall
 

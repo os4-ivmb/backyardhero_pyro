@@ -9,10 +9,9 @@ Pre-v14 each receiver needed its own custom build because `NODE_ID` and
 the chip's NVS partition (`byh_rx` namespace) so one binary serves the
 whole fleet, and identity is written over USB serial after flashing.
 
-The flash workflow is built around **NVS preservation**: routine firmware
-updates write only the app partition, so once a receiver has been
-provisioned, its `NODE_ID` and ident persist forever -- through every
-firmware update, until you explicitly wipe them.
+Routine USB updates preserve the NVS partition, including the receiver's
+node number, ident and board revision. They also reset the OTA selector
+so the device boots the newly written app even after an OTA update.
 
 The BYH Omni uses the same partition and provisioning flow with its own
 firmware and artifacts:
@@ -31,15 +30,35 @@ mirrors `flash_receiver.py`: routine updates preserve that partition,
 base expansion board plugged in the omni boots as a base instead, which
 ignores its node ID.
 
+### Settings → Flash → Receiver over USB
+
+Connect the receiver to the computer or Pi running the host bridge. On an
+Omni, remove the base expansion board first. Choose the port and hardware
+type. A receiver record and a connected base are both optional.
+
+- **Update** takes just the versioned application `.bin`. The host supplies
+  the boot selector and checks the running version after reboot.
+- **Full install** is for a bare board or recovery. Select the app,
+  `.bootloader.bin`, `.partitions.bin` and `.boot_app0.bin` together from
+  one build in `devices/byh_omni/bin/` or `devices/os4_receiver/bin/`.
+  Enter the node number and board revision. The ident defaults to
+  `RX<node>`. This replaces any existing identity and verifies it after
+  restart. The host writes each part separately, leaving NVS in place.
+
+Use current builds from the scripts below. **Flash latest** is available
+when the host has a trusted release key and the feed offers a compatible
+signed build. For a full install the release must include all four files.
+
+If the port is missing or reserved, close the receiver's serial monitor,
+hold BOOT, tap RESET, release BOOT and refresh the port list. Check the
+selected device before confirming. Keep the board connected until the
+host reports **Verified**.
+
 ### One-time setup (host)
 
-```bash
-brew install arduino-cli
-```
+The shared profile in `firmware.py` requires Arduino CLI 1.4.1 and ESP32 core 3.1.1. Run `devices/utils/build_omni.sh --metadata` to list its exact library versions, target and tag. With the pinned CLI installed, use `--install` once per product in an isolated Arduino profile. Normal builds check local dependencies offline. Omni always builds one dual-radio app.
 
-That's it. `arduino-cli` reuses your existing `~/Library/Arduino15`
-install for the ESP32 core, so you don't have to reinstall anything if
-you've ever built via the Arduino IDE on this machine.
+For a published firmware package use `python3 devices/utils/release.py receiver --dest /path/to/new-directory` with OpenSSL 3 or newer. It validates the signed release and all four files. Pass the resulting app path to the matching USB command with `--bin`. Local builds are for development.
 
 `flash_receiver.py` self-bootstraps a Python venv at `devices/utils/.venv`
 on first run and installs `pyserial` + `esptool` into it -- you don't
@@ -54,7 +73,7 @@ again.
 devices/utils/build_receiver.sh
 ```
 
-- Reads `#define FW_VERSION` from `devices/os4_receiver/os4_receiver.ino`.
+- Reads `#define FW_VERSION` from `devices/os4_receiver/firmware_version.h`.
 - Compiles for `esp32:esp32:lolin_s2_mini` via `arduino-cli`.
 - Writes the same four files the Arduino IDE produces, into
   `devices/os4_receiver/bin/`:
@@ -65,17 +84,15 @@ devices/utils/build_receiver.sh
   - `os4_receiver_v<N>.partitions.bin` -- partition table. Flashed at
     `0x8000` during `--full`.
   - `os4_receiver_v<N>.boot_app0.bin` -- OTA next-app pointer (static
-    arduino-esp32 file). Flashed at `0xe000` during `--full`.
+    arduino-esp32 file). Flashed at `0xe000` on updates and full installs.
 - Updates `bin/latest.*` symlinks.
 
 To produce new artifacts alongside the old ones, bump `FW_VERSION` in
-the sketch (and add notes to the version-history block at the top of the
-file). Re-running at the same `FW_VERSION` overwrites the existing bins.
+the version header. Re-running at the same `FW_VERSION` overwrites the existing bins.
 
 ### Flash + provision
 
-Three modes, picked via flags. The script always picks the
-highest-versioned matching bin (override with `--bin <path>`).
+The default app must match the source version header. With `--bin <path>`, the tool reads the embedded version and uses matching sibling files for a full install. It checks the version reported after restart.
 
 #### Routine update (already-provisioned receiver)
 
@@ -83,10 +100,9 @@ highest-versioned matching bin (override with `--bin <path>`).
 devices/utils/flash_receiver.py
 ```
 
-App-only flash at `0x10000` -- exactly what the Arduino IDE does for an
-upload to a board that's already been flashed. Preserves `NODE_ID` and
-ident. After the flash, the script reads the boot banner over serial
-and confirms the receiver came back up with its previous identity.
+Writes the app at `0x10000` and the boot selector at `0xe000` when
+available. Preserves `NODE_ID` and ident. After the flash the script
+checks the receiver's identity and running version.
 
 #### First-time flash (virgin chip / recovery)
 
@@ -220,9 +236,6 @@ re-run:
 
     rm -rf devices/utils/.venv
 
-### Future: OTA
+### OTA updates
 
-The same app-only artifact (`os4_receiver_v<N>.bin`) is what an OTA
-flow will push -- both paths land at offset `0x10000` and preserve NVS,
-so a unit can be provisioned once over USB and updated indefinitely
-over the air.
+The host checks a fresh signed record, validates the app bytes, and waits for a fresh version report after restart. A cached release can still be displayed offline. Same-version installs cannot prove which build started.

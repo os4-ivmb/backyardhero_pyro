@@ -290,7 +290,8 @@
 //   worst retries and radio time, ms since the last status, backoff) and
 //   `TR e` events (poll backoff, soft radio recovery); 2 = also `TR x` per
 //   radio exchange. Status tick carries `trc`. RAM only; no wire change.
-#define FW_VERSION 37
+// v38: Identify the product and version in the app descriptor.
+#include "firmware_version.h"
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
 // reserved[1] and as `bt` in host JSON. The host keys its firmware catalog
@@ -547,6 +548,9 @@ static_assert(sizeof(ReceiverOtaStatusMessage) == 11, "OTA status wire layout ch
 // the reflash dead. The receiver's Update.end + reboot is typically
 // ~1-2s, so 30s is generous.
 #define OTA_REJOIN_TIMEOUT_MS 30000UL
+// Match the receiver's inactivity budget. Only a newly accepted chunk
+// resets this deadline. Pings and retry traffic can continue after a stall.
+#define OTA_PROGRESS_TIMEOUT_MS 30000UL
 
 // Receiver idents are "RX<nodeID>" (at most 7 characters for 16-bit IDs);
 // the table stores them inline instead of as a heap String (T11).
@@ -559,6 +563,7 @@ struct ReceiverInfo {
   uint16_t showId;
   bool loadComplete;
   bool startReady;
+  uint32_t lastContactMs;  // monotonic, independent of host clock corrections
   uint64_t lastMessageTime;
   uint64_t continuity[CONTINUITY_INDEX_CT];
 
@@ -754,7 +759,7 @@ uint8_t latencySampleCount = 0;
 
 // TDMA-style polling: round-robin index across receivers for clock-sync/poll.
 uint8_t nextPollReceiverIdx = 0;
-uint64_t lastPollDispatchTime = 0;
+uint32_t lastPollDispatchTime = 0;
 
 // ---------------------------------------------------------------------------
 // OTA flash mode state. While `otaActive` is true:
@@ -785,16 +790,16 @@ uint8_t  otaLastFrameLen      = 0;
 uint16_t otaLastFrameChunk    = 0xFFFF;
 // FW v15: count of OTA hot-path emit calls that were dropped because
 // the USB-CDC TX ring buffer didn't have room. The host can read this
-// from the OS heartbeat to spot persistent backpressure; individual
-// drops are harmless because the host has retry/timeout fallback for
-// every dropped event type (OA acks, ON nacks, OP pongs).
+// from the OS heartbeat to spot persistent backpressure.
 uint32_t otaSerialDropped     = 0;
-// millis() when the OTA emitter first found the USB-CDC TX FIFO full while
-// the host still held the port open; 0 while output is draining. Checked by
-// serviceUsbTxStallWatchdog() against OTA_USB_TX_STALL_RESTART_MS.
+// A zero length means no stall. millis() can legitimately be zero at wrap.
+size_t   otaBlockedWriteSize  = 0;
+bool     otaPartialLine       = false;
 uint32_t otaUsbTxStallSinceMs = 0;
-uint64_t otaLastChunkSentMs   = 0;
-uint64_t otaRejoinDeadlineMs  = 0;
+uint32_t otaProgressMs        = 0;
+uint32_t otaRejoinStartedMs   = 0;
+uint32_t otaPollResumedMs     = 0;
+bool     otaPollGrace         = false;
 // Per-chunk RF retry budget on the dongle side, on top of the radio's own
 // auto-retry (5 internal retries per write call). Lets a flaky channel
 // recover without bouncing to the host every time.
@@ -841,8 +846,7 @@ uint64_t otaRejoinDeadlineMs  = 0;
 // line is dropped, the loop keeps feeding the task WDT, and nothing short of
 // a restart brings the dongle back. That is the 2026-12-03 failure flashing
 // RX216 (Omni receiver): the dongle went mute mid-stream, never reset,
-// never re-enumerated, and needed a replug. A live host drains the 256B
-// FIFO in well under a millisecond, so 8s can't fire on normal backpressure.
+// never re-enumerated, and needed a replug.
 #define OTA_USB_TX_STALL_RESTART_MS 8000
 
 // `flash_recover` level: how aggressively to try to revive the link
@@ -1336,6 +1340,46 @@ void parseLedJSON(const String& json) {
   if (rfChanged) applyRfConfig();
 }
 
+// If a write stopped partway, delimit that fragment before sending a
+// new line. Otherwise a partial JSON record swallows the next chunk ACK.
+int otaWriteSpace() {
+  int room = Serial.availableForWrite();
+  if (otaPartialLine && room > 0) {
+    if (Serial.write((const uint8_t*)"\n", 1) != 1) return 0;
+    otaPartialLine = false;
+    --room;
+  }
+  return room;
+}
+
+// On the ESP32-S2 even a single JSON line can exceed the USB TX FIFO.
+// USBCDC::write spins while connected with no space. Bound the entire
+// message, writing only what fits, so the main loop can still recover.
+bool otaWriteJson(JsonDocument& doc) {
+  char line[512];
+  size_t n = serializeJson(doc, line, sizeof(line));
+  if (n >= sizeof(line)) { otaSerialDropped++; return false; }
+  line[n++] = '\n';
+  uint32_t start = millis();
+  size_t sent = 0;
+  while (sent < n && (uint32_t)(millis() - start) < 50) {
+    int room = otaWriteSpace();
+    if (room <= 0) { delay(1); continue; }
+    size_t count = n - sent;
+    if (count > (size_t)room) count = (size_t)room;
+    size_t wrote = Serial.write((const uint8_t*)line + sent, count);
+    if (!wrote) break;
+    sent += wrote;
+  }
+  if (sent == n) {
+    otaBlockedWriteSize = 0;
+    return true;
+  }
+  if (sent) otaPartialLine = true;
+  otaSerialDropped++;
+  return false;
+}
+
 void checkGpioStatus() {
   uint8_t startStopState = digitalRead(SWITCH_START_STOP_PIN);
   uint8_t armingState = digitalRead(SWITCH_ARMING_PIN);
@@ -1346,18 +1390,22 @@ void checkGpioStatus() {
       manFireState != lastManFireState ||
       millis() - lastGpioCheckTime > 10000) {
     if (millis() - lastGpioCheckTime > 200) {
-      lastStartStopState = startStopState;
-      lastArmingState = armingState;
-      lastManFireState = manFireState;
       lastGpioCheckTime = millis();
       StaticJsonDocument<200> doc;
       doc["gpio"] = "gpio_status";
       doc["start_stop"] = (startStopState);
       doc["armed"] = (armingState);
       doc["man_fire"] = (manFireState);
-      String jsonString;
-      serializeJson(doc, jsonString);
-      Serial.println(jsonString);
+      if (otaActive) {
+        if (!otaWriteJson(doc)) return;
+      } else {
+        String jsonString;
+        serializeJson(doc, jsonString);
+        Serial.println(jsonString);
+      }
+      lastStartStopState = startStopState;
+      lastArmingState = armingState;
+      lastManFireState = manFireState;
     }
   }
 }
@@ -1430,7 +1478,8 @@ ReceiverInfo* getReceiverByIdent(const String &ident, bool createIfNotExist) {
     r.showId = 0;
     r.loadComplete = false;
     r.startReady = false;
-    r.lastMessageTime = millis() + tsOffset;
+    r.lastContactMs = millis();
+    r.lastMessageTime = r.lastContactMs + tsOffset;
     for (uint8_t j = 0; j < CONTINUITY_INDEX_CT; j++) r.continuity[j] = 0;
     r.latencyNextIndex = 0;
     r.latencySampleCount = 0;
@@ -1649,6 +1698,7 @@ void emitRxUpd(const ReceiverInfo* r, bool includeFreshLatency) {
   d["rt"] = receiverRetryAvgX10(r);
   JsonArray ca = d.createNestedArray("c");
   for (uint8_t j = 0; j < CONTINUITY_INDEX_CT; j++) ca.add(r->continuity[j]);
+  if (otaActive) { otaWriteJson(d); return; }
   serializeJson(d, Serial);
   Serial.write('\n');
 }
@@ -1709,8 +1759,7 @@ ReceiverInfo* ingestStatusFrame(const uint8_t* buf, uint8_t len, uint64_t now) {
   // set, lastMessageTime just seeded) and avoids redundant re-arms.
   uint32_t reconnectGapMs = clockSyncIntervalMs * 4UL;
   if (reconnectGapMs < 8000UL) reconnectGapMs = 8000UL;
-  if (!r->configQueryPending && now > r->lastMessageTime &&
-      (now - r->lastMessageTime) > reconnectGapMs) {
+  if (!r->configQueryPending && (uint32_t)(millis() - r->lastContactMs) > reconnectGapMs) {
     r->configQueryPending = true;
   }
 
@@ -1723,6 +1772,7 @@ ReceiverInfo* ingestStatusFrame(const uint8_t* buf, uint8_t len, uint64_t now) {
   r->showId = status->showState & 0x3FFF;
   r->loadComplete = (status->showState & (1 << 14)) ? true : false;
   r->startReady   = (status->showState & (1 << 15)) ? true : false;
+  r->lastContactMs = millis();
   r->lastMessageTime = now;
   r->continuity[0] = status->cont64_0;
   r->continuity[1] = status->cont64_1;
@@ -1804,6 +1854,7 @@ ReceiverInfo* ingestConfigResponse(const uint8_t* buf, uint8_t len, uint64_t now
   r->noBoardsDetected  = cr->noBoardsDetected;
   r->cuesAvailable     = cr->cuesAvailable;
   r->fireDurationMs    = cr->fireDurationMs;
+  r->lastContactMs = millis();
   r->lastMessageTime   = now;
   emitRxCfg(r);
   return r;
@@ -2285,45 +2336,60 @@ void sendBinaryString(const String &binaryString) {
   delay(10);
 }
 
-// Parse a `showloadn IDENT COUNT t1 p1 t2 p2 ... [REPEAT]` command.
-// Returns false on parse error.
+// Parse unsigned wire fields before narrowing. String::toInt accepts partial
+// tokens and converts non-numeric input to zero, which is a valid position.
+bool nextDecimal(const char*& cursor, uint32_t limit, uint32_t& value) {
+  while (*cursor == ' ') ++cursor;
+  if (*cursor < '0' || *cursor > '9') return false;
+  value = 0;
+  do {
+    uint32_t digit = *cursor++ - '0';
+    if (value > limit / 10 || (value == limit / 10 && digit > limit % 10)) return false;
+    value = value * 10 + digit;
+  } while (*cursor >= '0' && *cursor <= '9');
+  if (*cursor && *cursor != ' ') return false;
+  while (*cursor == ' ') ++cursor;
+  return true;
+}
+
+bool parseRepeat(const char* cursor, QueuedCommand& qc) {
+  uint32_t repeat = 1;
+  if (*cursor && (!nextDecimal(cursor, UINT8_MAX, repeat) || !repeat || *cursor)) return false;
+  qc.repeat_count = repeat;
+  return true;
+}
+
+bool parseManualPosition(const char* cursor, QueuedCommand& qc) {
+  uint32_t pos;
+  if (!nextDecimal(cursor, 127, pos) || !parseRepeat(cursor, qc)) return false;
+  qc.fire_position = pos;
+  return true;
+}
+
+bool parseShowLoad(const char* cursor, QueuedCommand& qc) {
+  uint32_t p1, p2;
+  if (!nextDecimal(cursor, UINT32_MAX, qc.showload_time_1) ||
+      !nextDecimal(cursor, 127, p1) ||
+      !nextDecimal(cursor, UINT32_MAX, qc.showload_time_2) ||
+      !nextDecimal(cursor, 127, p2) || !parseRepeat(cursor, qc)) return false;
+  qc.showload_position_1 = p1;
+  qc.showload_position_2 = p2;
+  return true;
+}
+
 bool parseShowLoadN(const String& argsAfterIdent, QueuedCommand& qc) {
   qc.messageType = SHOW_LOADN;
-  qc.repeat_count = 1;
-
-  String s = argsAfterIdent;
-  s.trim();
-
-  // Split into tokens.
-  const int MAX_TOKENS = 2 + SHOW_LOADN_MAX_CUES * 2 + 1;
-  String tokens[MAX_TOKENS];
-  int tokenCount = 0;
-  int idx = 0;
-  while (idx < (int)s.length() && tokenCount < MAX_TOKENS) {
-    int sp = s.indexOf(' ', idx);
-    if (sp < 0) sp = s.length();
-    tokens[tokenCount++] = s.substring(idx, sp);
-    idx = sp + 1;
-  }
-
-  if (tokenCount < 1) return false;
-  uint8_t count = (uint8_t)tokens[0].toInt();
-  if (count == 0 || count > SHOW_LOADN_MAX_CUES) return false;
-
-  // Need at least: 1 (count) + count*2 tokens. Optional trailing token = repeat.
-  int needed = 1 + count * 2;
-  if (tokenCount < needed) return false;
-  if (tokenCount > needed) {
-    int rep = tokens[needed].toInt();
-    if (rep > 0) qc.repeat_count = (uint8_t)rep;
-  }
-
+  const char* cursor = argsAfterIdent.c_str();
+  uint32_t count;
+  if (!nextDecimal(cursor, SHOW_LOADN_MAX_CUES, count) || !count) return false;
   qc.loadn_count = count;
   for (uint8_t i = 0; i < count; i++) {
-    qc.loadn_cues[i].time = (uint32_t)tokens[1 + i*2].toInt();
-    qc.loadn_cues[i].position = (uint8_t)tokens[1 + i*2 + 1].toInt();
+    uint32_t time, pos;
+    if (!nextDecimal(cursor, UINT32_MAX, time) || !nextDecimal(cursor, 127, pos)) return false;
+    qc.loadn_cues[i].time = time;
+    qc.loadn_cues[i].position = pos;
   }
-  return true;
+  return parseRepeat(cursor, qc);
 }
 
 // ---------------------------------------------------------------------------
@@ -2422,8 +2488,7 @@ void emitOtaEvent(const char* phase, JsonDocument& extras) {
   for (JsonPair kv : src) {
     d[kv.key().c_str()] = kv.value();
   }
-  serializeJson(d, Serial);
-  Serial.write('\n');
+  otaWriteJson(d);
 }
 
 // Hot-path OTA ACK/NACK events use a compact line protocol instead of JSON.
@@ -2435,14 +2500,9 @@ void emitOtaEvent(const char* phase, JsonDocument& extras) {
 //   ON <idx> <rf_ok> <got_ack> <state> <err> <last> <bytes> <fatal>
 //
 // Lifecycle events (begin_ok/error/end_sent/done) stay JSON for readability.
-// Non-blocking OTA line emitter. Builds the full line into a stack
-// buffer, then writes it only if the USB-CDC TX ring buffer has space
-// for the *whole* thing. Otherwise drops the line and bumps
-// `otaSerialDropped`. This is the ONLY way to make Serial output safe
-// from a slow/backed-up host: even with setTxTimeoutMs(20),
-// Serial.print does a per-byte loop that can block 20ms × N on a full
-// FIFO -- chained, that's how the dongle main loop ends up wedged
-// long enough to trip the watchdog.
+// Compact replies fit the CDC FIFO. Write in one call or drop the
+// line and let the host retry. The CDC write timeout bounds lock
+// acquisition only. Waiting for space inside write() can still spin.
 //
 // Returns the number of bytes written (0 if dropped). Always yields so
 // the USB-CDC service task gets a chance to drain.
@@ -2450,18 +2510,20 @@ static inline size_t otaEmitLineNonBlocking(const char* buf, size_t len) {
   if (len == 0) return 0;
   // availableForWrite() returns 0 if the device isn't enumerated /
   // connected -- treat that the same as "no room", drop silently.
-  int avail = Serial.availableForWrite();
-  if (avail <= 0 || (size_t)avail < len) {
+  int avail = otaWriteSpace();
+  size_t n = avail >= (int)len ? Serial.write((const uint8_t*)buf, len) : 0;
+  if (n == len) {
+    otaBlockedWriteSize = 0;
+  } else {
+    if (n) otaPartialLine = true;
     otaSerialDropped++;
-    // Only a FIFO that stays full while the host still has the port open
-    // counts as a stall. A closed port (DTR down) isn't one.
-    if (!Serial)                        otaUsbTxStallSinceMs = 0;
-    else if (otaUsbTxStallSinceMs == 0) otaUsbTxStallSinceMs = millis() | 1;
-    yield();
-    return 0;
+    if (!Serial) {
+      otaBlockedWriteSize = 0;
+    } else if (!otaBlockedWriteSize) {
+      otaBlockedWriteSize = len;
+      otaUsbTxStallSinceMs = millis();
+    }
   }
-  otaUsbTxStallSinceMs = 0;
-  size_t n = Serial.write((const uint8_t*)buf, len);
   yield();
   return n;
 }
@@ -2469,14 +2531,30 @@ static inline size_t otaEmitLineNonBlocking(const char* buf, size_t len) {
 // Restart when the USB IN pipe has been dead for OTA_USB_TX_STALL_RESTART_MS
 // mid-OTA. Without this, the non-blocking OTA emitter keeps the loop alive
 // (and the task WDT fed) while the host hears nothing, forever. After the
-// restart the host sees the port drop, its OTA driver ends the job as
-// dongle_gone, and the receiver's resume support picks up on the retry.
+// restart the host detects a dropped session and can start a new job.
 void serviceUsbTxStallWatchdog() {
-  if (!otaActive) { otaUsbTxStallSinceMs = 0; return; }
-  if (otaUsbTxStallSinceMs != 0 &&
-      (uint32_t)(millis() - otaUsbTxStallSinceMs) >= OTA_USB_TX_STALL_RESTART_MS) {
+  if (!otaBlockedWriteSize) return;
+  if (!otaActive || !Serial) {
+    otaBlockedWriteSize = 0;
+    return;
+  }
+  if ((uint32_t)(millis() - otaUsbTxStallSinceMs) >= OTA_USB_TX_STALL_RESTART_MS) {
+    // A reader may have recovered since the last heartbeat attempt.
+    if (Serial.availableForWrite() >= (int)otaBlockedWriteSize) {
+      otaBlockedWriteSize = 0;
+      return;
+    }
     esp_restart();
   }
+}
+
+// Count unique chunks, not acknowledgments. A dropped USB line can cause
+// the same RF chunk to be acknowledged several times.
+void otaNoteProgress(uint16_t idx) {
+  if (idx >= otaTotalChunks || idx < otaChunksAcked) return;
+  otaLastAckedChunk = idx;
+  otaChunksAcked = idx + 1;
+  otaProgressMs = millis();
 }
 
 void emitOtaAckCompact(uint16_t idx, uint8_t state, uint32_t bytes, uint8_t attempts) {
@@ -2694,8 +2772,10 @@ void otaFinishMode(const char* phase, const char* extraKey, const char* extraVal
   otaTotalSize = 0;
   otaTotalChunks = 0;
   otaLastAckedChunk = 0xFFFF;
-  otaLastChunkSentMs = 0;
-  otaRejoinDeadlineMs = 0;
+  otaLastFrameLen = 0;
+  otaBlockedWriteSize = 0;
+  otaPollResumedMs = millis();
+  otaPollGrace = true;
 
   // Always restore the channel + standard 250kbps so the rest of the
   // fleet can be polled normally even if we left flash mode mid-stream.
@@ -2739,7 +2819,8 @@ void serviceOtaRejoin(uint64_t now) {
         radio.read(buf, len);
         if (len > 0 && buf[0] == RECEIVER_STATUS) {
           ReceiverInfo* r = ingestStatusFrame(buf, len, now);
-          if (r) emitRxUpd(r, false);
+          if (!r || r->nodeID != otaTargetNodeID || otaTargetIdent != r->ident) continue;
+          emitRxUpd(r, false);
           // otaFinishMode below restores 250kbps.
           otaFinishMode("done", nullptr, nullptr);
           return;
@@ -2748,7 +2829,7 @@ void serviceOtaRejoin(uint64_t now) {
     }
   }
 
-  if (now > otaRejoinDeadlineMs) {
+  if ((uint32_t)(millis() - otaRejoinStartedMs) >= OTA_REJOIN_TIMEOUT_MS) {
     otaFinishMode("timeout", nullptr, nullptr);
   }
 }
@@ -2808,6 +2889,10 @@ void handleFlashBegin(const String& args) {
   otaChunksAttempted = 0;
   otaChunksAcked = 0;
   otaHwRetryBursts = 0;
+  otaSerialDropped = 0;
+  otaBlockedWriteSize = 0;
+  otaLastFrameLen = 0;
+  otaProgressMs = millis();
 
   OtaBeginMessage msg;
   msg.type = OTA_BEGIN;
@@ -2970,6 +3055,14 @@ void handleFlashBegin(const String& args) {
 }
 
 bool sendPreparedOtaDataFrame(uint16_t chunkIdx, uint8_t* buf, uint8_t totalLen) {
+  // The host may have missed only the USB ACK. Replay it locally for an
+  // identical retry, without writing to the radio or extending the deadline.
+  if (chunkIdx == otaLastAckedChunk && chunkIdx == otaLastFrameChunk &&
+      totalLen == otaLastFrameLen && memcmp(otaLastFrame, buf, totalLen) == 0) {
+    emitOtaAckCompact(chunkIdx, /*RUNNING*/2,
+                      (uint32_t)chunkIdx * OTA_MAX_CHUNK_BYTES + totalLen - sizeof(OtaDataMessage), 0);
+    return true;
+  }
   memcpy(otaLastFrame, buf, totalLen);
   otaLastFrameLen = totalLen;
   otaLastFrameChunk = chunkIdx;
@@ -2991,8 +3084,7 @@ bool sendPreparedOtaDataFrame(uint16_t chunkIdx, uint8_t* buf, uint8_t totalLen)
   if (usedAttempts > 1) otaHwRetryBursts++;
 
   if (ok && gotAck && ack.lastChunk == chunkIdx) {
-    otaLastAckedChunk = chunkIdx;
-    otaChunksAcked++;
+    otaNoteProgress(chunkIdx);
     emitOtaAckCompact(chunkIdx, ack.state, ack.bytesReceived, usedAttempts);
     return true;
   }
@@ -3008,16 +3100,15 @@ bool sendPreparedOtaDataFrame(uint16_t chunkIdx, uint8_t* buf, uint8_t totalLen)
   // to `flash_recover <idx> 1`/`2` if multiple consecutive chunks fail,
   // and *those* paths do the probe.
   uint8_t recoveryAttempts = 0;
-  bool recoveryGotAck = gotAck;
-  ReceiverOtaStatusMessage recoveryAck = ack;
+  bool recoveryGotAck = false;
+  ReceiverOtaStatusMessage recoveryAck = {};
   bool recovered = otaRecoverChunkAtCurrentRate(
     buf, totalLen, chunkIdx, &recoveryAck, &recoveryGotAck, &recoveryAttempts,
     OTA_RECOVERY_ROUNDS, OTA_RECOVERY_ATTEMPTS_PER_ROUND
   );
   otaHwRetryBursts++;
   if (recovered) {
-    otaLastAckedChunk = chunkIdx;
-    otaChunksAcked++;
+    otaNoteProgress(chunkIdx);
     emitOtaAckCompact(
       chunkIdx,
       recoveryAck.state,
@@ -3063,8 +3154,13 @@ void handleFlashDataC(const char* args) {
   uint8_t* dataDest = buf + sizeof(OtaDataMessage);
   int dataLen = parseHexBlobC(hex, dataDest,
                               sizeof(buf) - sizeof(OtaDataMessage));
-  if (dataLen < 0 || dataLen == 0) {
-    Serial.println(F("CV flash_data: bad hex"));
+  // A truncated serial line can still be valid hex. Reject it before it
+  // advances the receiver's append-only write position for the whole job.
+  uint32_t offset = (uint32_t)chunkIdx * OTA_MAX_CHUNK_BYTES;
+  uint32_t expected = offset < otaTotalSize ? otaTotalSize - offset : 0;
+  if (expected > OTA_MAX_CHUNK_BYTES) expected = OTA_MAX_CHUNK_BYTES;
+  if (idxUl >= otaTotalChunks || dataLen <= 0 || (uint32_t)dataLen != expected) {
+    emitOtaNackCompact(chunkIdx, false, false, 0, 0, otaLastAckedChunk, 0, 0);
     return;
   }
 
@@ -3074,7 +3170,6 @@ void handleFlashDataC(const char* args) {
 
   uint8_t totalLen = (uint8_t)(sizeof(OtaDataMessage) + dataLen);
   sendPreparedOtaDataFrame(chunkIdx, buf, totalLen);
-  otaLastChunkSentMs = (uint64_t)(millis() + tsOffset);
 }
 
 void handleFlashData(const String& args) {
@@ -3168,10 +3263,8 @@ void handleFlashRecoverC(const char* args) {
   );
   otaHwRetryBursts++;
   if (recovered) {
-    otaLastAckedChunk = chunkIdx;
-    otaChunksAcked++;
+    otaNoteProgress(chunkIdx);
     emitOtaAckCompact(chunkIdx, ack.state, ack.bytesReceived, attempts);
-    otaLastChunkSentMs = (uint64_t)(millis() + tsOffset);
     return;
   }
 
@@ -3179,7 +3272,8 @@ void handleFlashRecoverC(const char* args) {
   // tell the host whether the receiver tore down OTA mode (fatal) or
   // the link is just deeply lossy (recoverable).
   bool fatal = false;
-  if (level == OTA_RECOVER_LEVEL_FULL) {
+  // At 250 kbps an ordinary OTA reply also answers this probe.
+  if (level == OTA_RECOVER_LEVEL_FULL && otaDataRate != 0) {
     if (otaProbeReceiverAtNormalRate(otaLastFrame, otaLastFrameLen)) {
       fatal = true;
     }
@@ -3256,7 +3350,18 @@ void handleFlashEnd() {
   radio.setDataRate(RF24_250KBPS);
 
   otaPhase = 2;
-  otaRejoinDeadlineMs = (uint64_t)(millis() + tsOffset) + OTA_REJOIN_TIMEOUT_MS;
+  otaRejoinStartedMs = millis();
+}
+
+void abortOtaSession(const char* phase, const char* err) {
+  OtaAbortMessage msg;
+  msg.type = OTA_ABORT;
+  ReceiverOtaStatusMessage ack;
+  bool gotAck = false;
+  if (otaPhase == 1) {
+    sendOtaFrame(&msg, sizeof(msg), &ack, &gotAck);
+  }
+  otaFinishMode(phase, "err", err);
 }
 
 void handleFlashAbort() {
@@ -3267,14 +3372,14 @@ void handleFlashAbort() {
   // Best-effort: tell the receiver to tear down. It might already be
   // unreachable (e.g. mid-reboot), in which case we still finish on
   // our side so the dongle resumes normal operation.
-  OtaAbortMessage msg;
-  msg.type = OTA_ABORT;
-  ReceiverOtaStatusMessage ack;
-  bool gotAck = false;
-  if (otaPhase == 1) {
-    sendOtaFrame(&msg, sizeof(msg), &ack, &gotAck);
+  abortOtaSession("aborted", nullptr);
+}
+
+void serviceOtaProgressTimeout() {
+  if (otaActive && otaPhase == 1 &&
+      (uint32_t)(millis() - otaProgressMs) >= OTA_PROGRESS_TIMEOUT_MS) {
+    abortOtaSession("error", "stream_timeout");
   }
-  otaFinishMode("aborted", nullptr, nullptr);
 }
 
 // Host-requested soft reboot. The operator triggers this from the UI
@@ -3491,13 +3596,8 @@ void processSerialCommandBody(String inStr) {
 
   if (cmdStr == "fire") {
     qc.messageType = MANUAL_FIRE;
-    int lastSpace = paramsStr.lastIndexOf(' ');
-    if (lastSpace > 0) {
-      qc.fire_position = paramsStr.substring(0, lastSpace).toInt();
-      int rep = paramsStr.substring(lastSpace + 1).toInt();
-      qc.repeat_count = rep > 0 ? rep : 1;
-    } else {
-      qc.fire_position = paramsStr.toInt();
+    if (!parseManualPosition(paramsStr.c_str(), qc)) {
+      cmdResult = CMD_REJECTED; Serial.println(F("CV fire")); return;
     }
   } else if (cmdStr == "sync") {
     qc.messageType = CLOCK_SYNC;
@@ -3526,25 +3626,9 @@ void processSerialCommandBody(String inStr) {
     qc.startload_showId = paramsStr.substring(spaceIdx + 1).toInt();
   } else if (cmdStr == "showload") {
     qc.messageType = SHOW_LOAD;
-    int lastSpace = paramsStr.lastIndexOf(' ');
-    String mainParams = paramsStr;
-    if (lastSpace > 0) {
-      mainParams = paramsStr.substring(0, lastSpace);
-      int rep = paramsStr.substring(lastSpace + 1).toInt();
-      qc.repeat_count = rep > 0 ? rep : 1;
+    if (!parseShowLoad(paramsStr.c_str(), qc)) {
+      cmdResult = CMD_REJECTED; Serial.println(F("CV showload")); return;
     }
-    int tokens[4];
-    int currentIdx = 0;
-    for (uint8_t i = 0; i < 4; i++) {
-      int sp = mainParams.indexOf(' ', currentIdx);
-      if (sp < 0) sp = mainParams.length();
-      tokens[i] = mainParams.substring(currentIdx, sp).toInt();
-      currentIdx = sp + 1;
-    }
-    qc.showload_time_1 = tokens[0];
-    qc.showload_position_1 = tokens[1];
-    qc.showload_time_2 = tokens[2];
-    qc.showload_position_2 = tokens[3];
   } else if (cmdStr == "showloadn") {
     if (!parseShowLoadN(paramsStr, qc)) { cmdResult = CMD_REJECTED; Serial.println(F("CV showloadn")); return; }
   } else if (cmdStr == "showstart") {
@@ -3674,9 +3758,10 @@ void processSerialCommandBody(String inStr) {
     pendingSeq = 0;
     if (qc.messageType == GENERIC_STOP) {
       // Anything queued for this node that would re-arm or restart it after
-      // the stop goes: PLAY, SHOW_START and load frames.
+      // the stop goes: PLAY, PAUSE, SHOW_START and load frames.
       scrubQueueForNodeTypes(targetNodeID,
-          TYPE_BIT(GENERIC_PLAY) | TYPE_BIT(SHOW_START) | TYPE_BIT(START_LOAD) |
+          TYPE_BIT(GENERIC_PLAY) | TYPE_BIT(GENERIC_PAUSE) |
+          TYPE_BIT(SHOW_START) | TYPE_BIT(START_LOAD) |
           TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH));
     } else if (qc.messageType == GENERIC_PAUSE) {
       // PAUSE jumps the queue, so an older queued PLAY would otherwise run
@@ -3927,7 +4012,8 @@ void maybePollNextReceiver(uint64_t now) {
   }
   uint32_t pollSpacingMs = clockSyncIntervalMs / (normal > 0 ? normal : 1);
   if (pollSpacingMs < 5) pollSpacingMs = 5;
-  if (now - lastPollDispatchTime < pollSpacingMs) return;
+  uint32_t pollMs = millis();
+  if (pollMs - lastPollDispatchTime < pollSpacingMs) return;
 
   // Find the next receiver with a known nodeID.
   uint8_t tries = 0;
@@ -3966,13 +4052,13 @@ void maybePollNextReceiver(uint64_t now) {
       qc.sync_timestamp = 0;  // 0 = stamp at TX time
     }
     enqueueCommand(qc);
-    lastPollDispatchTime = now;
+    lastPollDispatchTime = pollMs;
     return;
   }
   // Every receiver was skipped (all backed off or already queued). Count
   // this as a slot so skipRounds count down once per spacing, not once per
   // loop pass.
-  lastPollDispatchTime = now;
+  lastPollDispatchTime = pollMs;
 }
 
 void setup() {
@@ -4185,13 +4271,35 @@ void emitStatusTick(uint64_t now) {
   traceSummary(now);
 }
 
+// OTA suspends polling for the whole fleet. Do not expire registrations or
+// print a burst of prune messages mid-transfer. Give polling a full timeout
+// to recover afterwards without fabricating fresh status timestamps.
+void pruneInactiveReceivers() {
+  if (otaActive) return;
+  if (otaPollGrace) {
+    if ((uint32_t)(millis() - otaPollResumedMs) < receiverInactivityTimeoutMs) return;
+    otaPollGrace = false;
+  }
+  uint32_t pruneMs = millis();
+  // Prune inactive receivers.
+  for (uint8_t i = 0; i < numReceivers; ) {
+    if ((pruneMs - receivers[i].lastContactMs) > receiverInactivityTimeoutMs) {
+      Serial.print(F("INFO: Pruning inactive receiver: ")); Serial.println(receivers[i].ident);
+      for (uint8_t j = i; j < numReceivers - 1; ++j) receivers[j] = receivers[j + 1];
+      numReceivers--;
+    } else {
+      i++;
+    }
+  }
+}
+
 void loop() {
-  uint64_t now = millis() + tsOffset;
 
   // Feed the task watchdog. Long inner loops (OTA recovery, radio.write
   // bursts) also feed it inline -- this is the baseline tick.
   esp_task_wdt_reset();
   serviceUsbTxStallWatchdog();
+  serviceOtaProgressTimeout();
 
   // Pull host commands in before routine LED/status/poll work. Manual fire
   // commands also enter the front of the queue, so the next dispatch can send
@@ -4201,16 +4309,9 @@ void loop() {
   checkGpioStatus();
   updateLEDs();
 
-  // Prune inactive receivers.
-  for (uint8_t i = 0; i < numReceivers; ) {
-    if ((now - receivers[i].lastMessageTime) > receiverInactivityTimeoutMs) {
-      Serial.print(F("INFO: Pruning inactive receiver: ")); Serial.println(receivers[i].ident);
-      for (uint8_t j = i; j < numReceivers - 1; ++j) receivers[j] = receivers[j + 1];
-      numReceivers--;
-    } else {
-      i++;
-    }
-  }
+  // Host input can register a node or change tsOffset during this pass.
+  uint64_t now = millis() + tsOffset;
+  pruneInactiveReceivers();
 
   // Drain any unsolicited inbound frames (e.g. from legacy receivers that
   // haven't been upgraded yet, or ACK payloads we missed).

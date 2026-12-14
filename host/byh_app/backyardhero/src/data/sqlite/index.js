@@ -6,7 +6,10 @@
 // All methods are async to match the repository contract (the Supabase
 // adapter is genuinely async); they just resolve the synchronous result.
 
-import { getQueries } from '@/util/sqldb';
+import { isManualSequenceShow } from '@/util/showConfig';
+import { computeShowStats } from '@/util/showStats';
+import { inventoryUsageRows } from '@/util/showInventoryUsage';
+import { getQueries, getDb } from '@/util/sqldb';
 
 export function createSqliteRepo(/* ctx */) {
   const {
@@ -19,6 +22,39 @@ export function createSqliteRepo(/* ctx */) {
 
   return {
     shows: {
+      async archive(id, deduct) {
+        return getDb().transaction(() => {
+          const show = showQueries.getById.get(id);
+          if (!show) return null;
+          if (show.archived_at) return { archived_at: show.archived_at, inventoryUpdates: [] };
+          const inventoryUpdates = deduct ? inventoryUsageRows(show.display_payload,
+            Object.fromEntries(inventoryQueries.getAll.all().map(row => [row.id, row]))) : [];
+          for (const row of inventoryUpdates) {
+            if (row.after !== row.before &&
+                inventoryQueries.setAvailableCount.run(row.after, row.id).changes !== 1) {
+              throw new Error('Inventory changed during archive.');
+            }
+          }
+          const archived_at = new Date().toISOString();
+          if (showQueries.setArchivedAt.run(archived_at, id).changes !== 1) {
+            throw new Error('Show changed during archive.');
+          }
+          return { archived_at, inventoryUpdates };
+        }).immediate();
+      },
+      async summaries() {
+        const db = getDb();
+        const inventory = Object.fromEntries(db.prepare('SELECT id,type FROM inventory').all()
+          .map(row => [row.id, row]));
+        const rows = db.prepare(`SELECT id,name,duration,created_at,archived_at,show_config,
+          audio_file IS NOT NULL AS hasAudio,display_payload FROM Show`).iterate();
+        return Array.from(rows, row => {
+          const stats = computeShowStats(row, inventory);
+          const { display_payload, show_config, ...summary } = row;
+          return { ...summary, stats, summary: true,
+            manual: isManualSequenceShow(row), imported: display_payload.includes('"importSource":') };
+        });
+      },
       async list() {
         return showQueries.getAll.all();
       },
@@ -37,7 +73,8 @@ export function createSqliteRepo(/* ctx */) {
           row.receiver_locations, row.receiver_labels, row.show_receivers,
           row.show_config ?? null,
         );
-        return { id: r.lastInsertRowid };
+        const id = r.lastInsertRowid;
+        return { id, created_at: getDb().prepare('SELECT created_at FROM Show WHERE id = ?').get(id).created_at };
       },
       async update(id, row) {
         const r = showQueries.update.run(

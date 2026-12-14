@@ -18,6 +18,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { getBlobStore } from '@/data/blobStore';
 import { getQueries } from '@/util/sqldb';
 import { getAuthedClient } from './client';
 import { getSyncState, setSyncState } from './state';
@@ -154,9 +155,8 @@ function audioContentType(filename) {
 function readLocalAudio(filename) {
   const safe = path.basename(filename || '');
   if (!safe) return null;
-  const p = path.join(process.cwd(), 'public', 'uploads', 'audio', safe);
-  if (!fs.existsSync(p)) return null;
-  return fs.readFileSync(p);
+  const source = getBlobStore('audio').openForServe(safe);
+  return source ? fs.readFileSync(source.path) : null;
 }
 
 // Upload every local track's bytes to the user's Storage prefix and rewrite the
@@ -181,7 +181,8 @@ async function pushAudio(sb, userId, audioObj) {
       continue;
     }
     const ext = path.extname(filename) || '.mp3';
-    const key = `audio/${userId}/${crypto.randomUUID()}${ext}`;
+    const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+    const key = `audio/${userId}/${digest}${ext}`;
     const { error: upErr } = await sb.storage
       .from(AUDIO_BUCKET)
       .upload(key, bytes, { contentType: audioContentType(filename), upsert: true });
@@ -388,6 +389,7 @@ export async function runPush() {
       authorization_code: row.authorization_code,
       protocol: row.protocol,
       audio_file: row.audio_file,
+      mediaOwner: userId,
       receiver_locations: row.receiver_locations,
       receiver_labels: row.receiver_labels,
       show_receivers: row.show_receivers,
@@ -401,6 +403,12 @@ export async function runPush() {
       const displayItems = Array.isArray(rawItems)
         ? rawItems.map((it) => deepRemap(it, invMap))
         : rawItems;
+      if (st?.cloud_id && st.last_pushed_hash === hash) {
+        showMap[row.id] = st.cloud_id;
+        pushedShows.push({ cloudId: st.cloud_id, displayItems });
+        report.shows.skipped++;
+        continue;
+      }
       const { audio, warnings } = await pushAudio(sb, userId, parseJsonOrNull(row.audio_file));
       warnings.forEach((w) => report.warnings.push(`Show "${row.name}": ${w}`));
 
@@ -422,12 +430,6 @@ export async function runPush() {
 
       let cloudId = st?.cloud_id || null;
       if (cloudId) {
-        if (st.last_pushed_hash === hash) {
-          showMap[row.id] = cloudId;
-          pushedShows.push({ cloudId, displayItems });
-          report.shows.skipped++;
-          continue;
-        }
         const { data, error } = await sb
           .from(T_SHOWS)
           .update(payload)
@@ -443,7 +445,7 @@ export async function runPush() {
         cloudId = data.id;
         report.shows.inserted++;
       }
-      setSyncState('show', row.id, cloudId, hash);
+      setSyncState('show', row.id, cloudId, warnings.length ? null : hash);
       showMap[row.id] = cloudId;
       pushedShows.push({ cloudId, displayItems });
     } catch (err) {
@@ -468,7 +470,7 @@ export async function runPush() {
         cells: deepRemap(parseJsonOrNull(rack.cells) ?? {}, invMap),
         fuses: remapFusesMap(parseJsonOrNull(rack.fuses) ?? {}, invMap),
       };
-      const hash = hashOf({ show: showRow.id, cells: rack.cells, fuses: rack.fuses, name: rack.name });
+      const hash = hashOf(payload);
       const st = getSyncState('rack', rack.id);
       try {
         let cloudId = st?.cloud_id || null;

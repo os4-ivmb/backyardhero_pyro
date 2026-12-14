@@ -339,7 +339,7 @@ function DongleRow({ running, latestVersion, outOfDate, stale, kind, link, radio
       <Badge
         tone="warn"
         size="xs"
-        title="Flash in Settings → Debug → Base firmware update"
+        title="Flash in Settings → Flash → Base firmware update"
       >
         Update v{latestVersion} available
       </Badge>
