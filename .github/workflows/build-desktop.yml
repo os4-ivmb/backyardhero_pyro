@@ -88,16 +88,6 @@ jobs:
       # string when the secret is unset, and electron-builder treats ""
       # as a cert path -- resolving it to the project dir and dying with
       # "<dir> not a file" (both macPackager and winPackager).
-      #
-      # When no macOS cert is present we do NOT leave the app fully unsigned:
-      # an unsigned arm64 app trips Gatekeeper's "is damaged" error, which the
-      # user can't clear from the GUI (only by removing the quarantine xattr in
-      # a terminal). Instead we ad-hoc sign it (mac.identity "-"), which yields
-      # the normal, bypassable "unidentified developer" prompt. Ad-hoc keeps the
-      # hardened runtime on, so the embedded-Python entitlements in
-      # build/entitlements.mac.plist (allow-jit, disable-library-validation, …)
-      # are what keep it from crashing on launch. The build step reads
-      # BYH_MAC_IDENTITY below. shell: bash runs on Windows too (git-bash).
       - name: Configure code signing
         shell: bash
         env:
@@ -112,8 +102,6 @@ jobs:
           if [ -n "$MAC_CSC_LINK" ]; then
             echo "CSC_LINK=$MAC_CSC_LINK" >> "$GITHUB_ENV"
             echo "CSC_KEY_PASSWORD=$MAC_CSC_KEY_PASSWORD" >> "$GITHUB_ENV"
-          elif [ "$RUNNER_OS" = "macOS" ]; then
-            echo "BYH_MAC_IDENTITY=-" >> "$GITHUB_ENV"
           fi
           if [ -n "$WIN_CSC_LINK" ]; then
             echo "WIN_CSC_LINK=$WIN_CSC_LINK" >> "$GITHUB_ENV"
@@ -125,17 +113,26 @@ jobs:
             echo "APPLE_TEAM_ID=$APPLE_TEAM_ID" >> "$GITHUB_ENV"
           fi
 
-      # `-c.mac.identity=-` ad-hoc signs when no real cert is configured (set
-      # via BYH_MAC_IDENTITY above). Empty on the signed path and on Windows, so
-      # electron-builder uses the cert / its own defaults there.
       - name: Build installer
         shell: bash
         run: |
-          extra=""
-          if [ -n "${BYH_MAC_IDENTITY:-}" ]; then
-            extra="-c.mac.identity=${BYH_MAC_IDENTITY}"
+          extra=()
+          if [[ "$RUNNER_OS" == macOS && -z "${CSC_LINK:-}" ]]; then
+            extra+=(-c.mac.sign=./scripts/sign-adhoc.cjs)
           fi
-          npx electron-builder ${{ matrix.ebflags }} $extra --publish never
+          npx electron-builder ${{ matrix.ebflags }} "${extra[@]}" --publish never
+
+      - name: Verify Mac app signature in the installer ZIP
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          dest="$(mktemp -d "$RUNNER_TEMP/verify-mac.XXXXXXXX")"
+          ditto -x -k dist/*.zip "$dest"
+          app="$dest/Backyard Hero.app"
+          codesign --verify --deep --strict --verbose=1 "$app"
+          if [[ -z "${CSC_LINK:-}" ]]; then
+            codesign --display --verbose=2 "$app" 2>&1 | grep -Fx 'Signature=adhoc'
+          fi
 
       - name: Upload installers
         uses: actions/upload-artifact@v4
