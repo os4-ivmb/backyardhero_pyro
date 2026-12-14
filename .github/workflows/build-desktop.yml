@@ -138,6 +138,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: backyardhero-${{ matrix.os }}
+          retention-days: 7
           path: |
             host/desktop/dist/*.dmg
             host/desktop/dist/*.exe
