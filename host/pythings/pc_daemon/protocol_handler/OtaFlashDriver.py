@@ -8,9 +8,8 @@ v10 / receiver FW v15. It runs on its own daemon thread and:
   2. Sends `flash_begin <ident> <size> <chunks> <crc32_hex> <rate>` to
      the dongle and waits for the matching `{"type":"ota","phase":"begin_ok"}`
      event back.
-  3. Streams `flash_data <idx> <hex>` lines, one per chunk, paced by the
-     ack/nack stream coming back from the dongle. Only a matching
-     `phase:ack` allows the next chunk to be sent.
+  3. Streams a bounded window of `flash_data <idx> <hex>` lines. Only
+     matching ACKs in contiguous order can advance progress.
   4. Issues `flash_end` once all chunks are acked, then watches for the
      dongle's `phase:done` (receiver came back online post-reboot) or
      `phase:timeout` (30s expired).
@@ -38,6 +37,15 @@ from .firmware_confirmation import check_staged, confirm
 # `OTA_MAX_CHUNK_BYTES` on the dongle (32-byte radio payload minus the
 # 3-byte OtaDataMessage header).
 OTA_CHUNK_BYTES = 29
+# Four nRF24 lines take at most 304 bytes of the base's 2048-byte USB
+# input queue. These bases also support replay of an earlier USB ACK
+# (flash_recover level 0) even after a later chunk has reached the receiver.
+NRF_USB_WINDOW = 4
+NRF_USB_MIN_FW = 15
+# Both dongles drain serial input before their next heartbeat and status
+# checks. Let the queue empty periodically even on a very fast USB link.
+USB_DRAIN_INTERVAL = 64
+SINGLE_CHUNKS_AFTER_RETRY = 16
 # A dongle that advertises `otamax` in its status heartbeat (the byh_omni
 # v37+ SX1280 dongle) takes `flash_data` chunks up to that many bytes and
 # relays them as windowed radio frames. Anything else gets 29-byte chunks.
@@ -77,7 +85,10 @@ CHUNK_ACK_TIMEOUT_S = 5.0
 #
 # The retry strategy interleaves regular `flash_data` resends with
 # escalating `flash_recover` calls (FW v14):
-#   attempts 0,1,2: normal flash_data resend
+#   attempt 0:      initial flash_data sent by _fill_window
+#   attempt 1:      flash_data, or request the missing ACK with level 0
+#                   when later chunks are already in flight
+#   attempt 2:      flash_data
 #   attempt 3:      flash_recover <idx> 0  (REPLAY: stored frame replay)
 #   attempts 4,5:   flash_data
 #   attempt 6:      flash_recover <idx> 1  (SOFT: + softRadioRecovery)
@@ -85,7 +96,7 @@ CHUNK_ACK_TIMEOUT_S = 5.0
 #   attempt 9:      flash_recover <idx> 2  (FULL: + radio.begin restart)
 #   attempts 10,11: flash_data
 #
-# At each recovery escalation we also send `flash_ping` first to confirm
+# At each scheduled escalation we also send `flash_ping` first to confirm
 # the dongle's main loop is making progress -- if it doesn't reply
 # within PING_TIMEOUT_S we log the timeout and continue within the
 # overall progress deadline.
@@ -100,8 +111,7 @@ PING_TIMEOUT_S = 1.5
 # ends the session, since the dongle loses its target and image metadata.
 OTA_MAX_RESUMES = 6
 
-# Map host-attempt index -> recovery level to send. Anything not in this
-# table is a plain `flash_data` resend.
+# Map host-attempt index to scheduled recovery level.
 RECOVERY_SCHEDULE = {
     3: 0,   # REPLAY
     6: 1,   # SOFT
@@ -126,8 +136,7 @@ BEGIN_TIMEOUT_S = 10.0
 # does. Plus a small grace window for the serial round-trip.
 REJOIN_DEADLINE_S = 33.0
 
-# Data rate byte sent over the wire. 0=250k, 1=1Mbps, 2=2Mbps. 2Mbps
-# keeps a typical ~340KB image under ~30s on a clean channel.
+# Requested radio rate. Firmware throughput also depends on ACK latency.
 DEFAULT_DATA_RATE = 2
 
 # --- H2.1: host-side image sanity ------------------------------------------
@@ -188,8 +197,11 @@ class OtaState:
     last_event_ms: Optional[int] = None
     error: Optional[str] = None
     rate: int = DEFAULT_DATA_RATE
+    radio: Optional[int] = None
     # Bytes per `flash_data` chunk (29, or the dongle's `otamax`).
     chunk_bytes: int = OTA_CHUNK_BYTES
+    max_in_flight: int = 1
+    bytes_per_second: float = 0.0
     crc32_hex: Optional[str] = None
     file_name: Optional[str] = None
     # H2.1: parsed from the staged image's esp_app_desc, plus post-flash
@@ -216,7 +228,10 @@ class OtaState:
             "last_event_ms": self.last_event_ms,
             "error": self.error,
             "rate": self.rate,
+            "radio": self.radio,
             "chunk_bytes": self.chunk_bytes,
+            "max_in_flight": self.max_in_flight,
+            "bytes_per_second": self.bytes_per_second,
             "crc32_hex": self.crc32_hex,
             "file_name": self.file_name,
             "image_project": self.image_project,
@@ -254,11 +269,15 @@ class OtaFlashDriver:
         # Replies for the current phase only. Terminal errors are latched
         # separately so a retry or phase change cannot discard them.
         self._pending_events: list[dict] = []
+        # Reserve a slot before each send. The serial reader fills the
+        # slot, but only the worker can retire it, in ascending order.
+        self._in_flight: dict[int, Optional[dict]] = {}
         self._abort_requested = False
         self._thread: Optional[threading.Thread] = None
         self._image: Optional[bytes] = None
         self._last_dongle_event = 0.0
         self._last_progress = 0.0
+        self._stream_started = 0.0
         self._last_pong: Optional[dict] = None
         self._remote_error: Optional[str] = None
         self._rejoined = False
@@ -391,6 +410,15 @@ class OtaFlashDriver:
         if chunk_bytes < OTA_CHUNK_BYTES or chunk_bytes > OTA_CHUNK_BYTES_MAX:
             chunk_bytes = OTA_CHUNK_BYTES
 
+        # SX already batches radio packets into large serial lines. Keep it
+        # and unrecognized/legacy bases on the single-command path.
+        window = 1
+        if (chunk_bytes == OTA_CHUNK_BYTES and target_radio == RADIO_NRF24
+                and getattr(self.parent, "dongle_radio", None) == RADIO_NRF24
+                and getattr(self.parent, "dongle_link", "usb") == "usb"
+                and (getattr(self.parent, "dongle_fw_version", None) or 0) >= NRF_USB_MIN_FW):
+            window = NRF_USB_WINDOW
+
         if expected is not None and not check_staged(expected, image_bytes):
             return False, "Staged receiver image digest changed."
         running_version = self._receiver_reported_fw(ident)
@@ -427,7 +455,9 @@ class OtaFlashDriver:
                 last_event_ms=int(time.time() * 1000),
                 error=None,
                 rate=rate,
+                radio=target_radio,
                 chunk_bytes=chunk_bytes,
+                max_in_flight=window,
                 crc32_hex=f"{crc32:08x}",
                 file_name=file_name,
                 image_project=image_project,
@@ -473,16 +503,19 @@ class OtaFlashDriver:
                 self._remote_error = "dongle already in OTA mode"
             elif phase == "error":
                 self._remote_error = evt.get("err") or "dongle error"
-            elif phase in ("ack", "nack") and evt.get("idx") != self.state.chunks_sent - 1:
-                return
-            elif phase == "nack" and evt.get("fatal") and stage == OtaPhase.STREAMING:
-                self._remote_error = f"chunk {evt.get('idx')}: {evt['fatal']}"
+            elif phase in ("ack", "nack"):
+                idx = evt.get("idx")
+                if stage != OtaPhase.STREAMING or idx not in self._in_flight:
+                    return
+                if phase == "nack" and evt.get("fatal"):
+                    self._remote_error = f"chunk {idx}: {evt['fatal']}"
+                elif self._in_flight[idx] is None or phase == "ack":
+                    self._in_flight[idx] = evt
             elif phase == "aborted" and stage != OtaPhase.PREP:
                 self._remote_error = "dongle aborted the transfer"
             elif phase == "timeout" and stage == OtaPhase.FINALIZING:
                 self._remote_error = "receiver did not rejoin"
             elif ((stage == OtaPhase.PREP and phase == "begin_ok") or
-                  (stage == OtaPhase.STREAMING and phase in ("ack", "nack")) or
                   (stage == OtaPhase.FINALIZING and phase == "done")):
                 if phase == "done":
                     self._rejoined = True
@@ -511,6 +544,7 @@ class OtaFlashDriver:
                 # a terminal phase. The next job can start immediately.
                 self._image = None
             self._pending_events.clear()
+            self._in_flight.clear()
             self.state.phase = phase
             self.state.last_event_ms = int(time.time() * 1000)
             if error is not None:
@@ -539,12 +573,22 @@ class OtaFlashDriver:
             if now - self._last_progress >= PROGRESS_TIMEOUT_S:
                 raise TimeoutError(f"no chunk progress for {PROGRESS_TIMEOUT_S:g}s")
 
-    def _next_event(self, timeout_s: float) -> Optional[dict]:
+    def _next_event(self, timeout_s: float, idx: Optional[int] = None,
+                    detect_gap: bool = False) -> Optional[dict]:
         deadline = time.monotonic() + timeout_s
         with self._event_cond:
             while True:
                 self._check_interrupted()
-                if self._pending_events:
+                if idx is not None:
+                    reply = self._in_flight[idx]
+                    if reply is not None:
+                        self._in_flight[idx] = None
+                        return reply
+                    # USB replies are ordered. A later reply exposes a
+                    # missing line without waiting the full five seconds.
+                    if detect_gap and any(self._in_flight.values()):
+                        return None
+                elif self._pending_events:
                     return self._pending_events.pop(0)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -556,18 +600,38 @@ class OtaFlashDriver:
             self._check_interrupted()
         self.parent.send_serial_command(cmd)
 
+    def _send_data(self, idx: int):
+        size = self.state.chunk_bytes
+        start = idx * size
+        self._send(f"flash_data {idx} {self._image[start:start + size].hex()}")
+
+    def _fill_window(self, limit: int):
+        while True:
+            with self._lock:
+                self._check_interrupted()
+                idx = self.state.chunks_sent
+                # Drain buffered replies before scheduling more work. In
+                # particular, never refill past a known NACK or USB gap.
+                if (idx >= self.state.total_chunks or len(self._in_flight) >= limit
+                        or (self._in_flight and idx % USB_DRAIN_INTERVAL == 0)
+                        or any(self._in_flight.values())):
+                    return
+                self._in_flight[idx] = None
+                self.state.chunks_sent = idx + 1
+            self._send_data(idx)
+
     def _run(self):
         ident = self.state.target_ident
         rate = self.state.rate
         crc32_hex = self.state.crc32_hex
         total_size = self.state.total_bytes
         total_chunks = self.state.total_chunks
-        image = self._image
         chunk_bytes = self.state.chunk_bytes
         try:
             print(
                 f"OTA: starting job ident={ident} bytes={total_size} "
                 f"chunks={total_chunks} chunk_bytes={chunk_bytes} rate={rate} "
+                f"window={self.state.max_in_flight} "
                 f"crc32={crc32_hex}"
             )
             # Phase 1: send flash_begin and wait for begin_ok
@@ -578,14 +642,17 @@ class OtaFlashDriver:
             if not self._next_event(BEGIN_TIMEOUT_S):
                 raise TimeoutError("begin: no response from dongle")
 
-            self._last_progress = time.monotonic()
+            self._stream_started = self._last_progress = time.monotonic()
             self._set_phase(OtaPhase.STREAMING)
             stride = max(1, total_chunks // 200)
-            idx = resumes = 0
+            idx = resumes = single_until = 0
             while idx < total_chunks:
-                start = idx * chunk_bytes
-                payload = image[start:start + chunk_bytes].hex()
-                if self._send_chunk_with_retry(idx, payload):
+                self._fill_window(1 if idx < single_until else self.state.max_in_flight)
+                retries = self.state.chunks_retried
+                accepted = self._await_chunk_with_retry(idx)
+                if self.state.chunks_retried != retries:
+                    single_until = self.state.chunks_sent + SINGLE_CHUNKS_AFTER_RETRY
+                if accepted:
                     idx += 1
                     if idx % stride == 0:
                         self._mark_dirty()
@@ -596,8 +663,13 @@ class OtaFlashDriver:
                 # A receiver may report a gap. Never skip unacknowledged
                 # data on the strength of a heartbeat or a future index.
                 idx = min(idx, self._rx_last_chunk + 1)
+                with self._lock:
+                    self._in_flight.clear()
+                    self.state.chunks_sent = idx
                 print(f"OTA: resume #{resumes} at chunk {idx}")
 
+            print(f"OTA: streamed {total_size} bytes at {self.state.bytes_per_second / 1024:.2f} "
+                  f"KiB/s, retries={self.state.chunks_retried} serial_dropped={self.state.serial_dropped}")
             self._set_phase(OtaPhase.FINALIZING)
             self._send("flash_end")
             if not self._next_event(REJOIN_DEADLINE_S):
@@ -636,48 +708,52 @@ class OtaFlashDriver:
             self._check_interrupted()
             return self._last_pong
 
-    def _send_chunk_with_retry(self, idx: int, hex_payload: str) -> bool:
-        """One chunk in flight. Only a matching ACK advances the cursor."""
+    def _await_chunk_with_retry(self, idx: int) -> bool:
+        """Retire the oldest chunk, holding all later replies during recovery."""
+        replay = False
         for attempt in range(CHUNK_HOST_RETRIES):
-            with self._lock:
-                self.state.chunks_sent = idx + 1
-                if attempt:
+            if attempt:
+                with self._lock:
                     self.state.chunks_retried += 1
+                level = RECOVERY_SCHEDULE.get(attempt)
+                if replay:
+                    # The receiver may already be past idx. Its normal
+                    # reply would then name a later chunk. Ask the base
+                    # for the specific cached ACK before resending data.
+                    self._send(f"flash_recover {idx} 0")
+                elif level is None:
+                    self._send_data(idx)
+                else:
+                    pong = self._wait_for_pong(PING_TIMEOUT_S)
+                    print(f"OTA: chunk {idx} recovery level={level}, pong={pong}")
+                    self._send(f"flash_recover {idx} {level}")
 
-            level = RECOVERY_SCHEDULE.get(attempt)
-            if level is None:
-                self._send(f"flash_data {idx} {hex_payload}")
-            else:
-                pong = self._wait_for_pong(PING_TIMEOUT_S)
-                print(f"OTA: chunk {idx} recovery level={level}, pong={pong}")
-                self._send(f"flash_recover {idx} {level}")
-
-            deadline = time.monotonic() + CHUNK_ACK_TIMEOUT_S
-            while True:
-                evt = self._next_event(deadline - time.monotonic())
-                if not evt:
-                    break
-                if int(evt.get("idx", -1)) != idx:
-                    continue  # Late response to another chunk.
-                if evt["phase"] == "ack":
-                    with self._lock:
-                        if idx >= self.state.chunks_acked:
-                            self._last_progress = time.monotonic()
-                        self.state.chunks_acked = max(self.state.chunks_acked, idx + 1)
+            evt = self._next_event(CHUNK_ACK_TIMEOUT_S, idx, detect_gap=attempt == 0)
+            if evt and evt["phase"] == "ack":
+                with self._lock:
+                    del self._in_flight[idx]
+                    if idx >= self.state.chunks_acked:
+                        self._last_progress = time.monotonic()
+                        self.state.chunks_acked = idx + 1
                         self.state.bytes_acked = min(self.state.total_bytes,
-                                                     self.state.chunks_acked * self.state.chunk_bytes)
-                        self.state.last_event_ms = int(time.time() * 1000)
-                    self._rx_last_chunk = idx
-                    return True
-                if evt.get("got_ack"):
-                    last = int(evt.get("last", 0xFFFF))
-                    if 0 <= last < idx:
-                        self._rx_last_chunk = last
-                break
+                                                     (idx + 1) * self.state.chunk_bytes)
+                        elapsed = self._last_progress - self._stream_started
+                        if elapsed > 0:
+                            self.state.bytes_per_second = round(self.state.bytes_acked / elapsed, 1)
+                    self.state.last_event_ms = int(time.time() * 1000)
+                self._rx_last_chunk = idx
+                return True
+            if evt and evt.get("got_ack"):
+                last = int(evt.get("last", 0xFFFF))
+                if 0 <= last < idx:
+                    self._rx_last_chunk = last
 
+            replay = attempt == 0 and evt is None and self.state.chunks_sent > idx + 1
             print(f"OTA: chunk {idx}, attempt {attempt + 1}/{CHUNK_HOST_RETRIES}, "
-                  f"serial_dropped={self.state.serial_dropped}, reply={evt or 'timeout'}")
+                  f"serial_dropped={self.state.serial_dropped}, reply={evt or 'missing'}")
             self._mark_dirty()
+            if replay:
+                continue
             with self._event_cond:
                 self._event_cond.wait_for(
                     lambda: self._abort_requested or self._remote_error,

@@ -2,6 +2,9 @@
 import struct
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 # Import the way the daemon runs (pc_daemon/ on sys.path), like conftest's
 # `modules` fixture; `pc_daemon.protocol_handler...` isn't importable.
@@ -10,6 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pc_daemon'))
 from protocol_handler.OtaFlashDriver import (  # noqa: E402
     ESP_APP_DESC_MAGIC,
     ESP_APP_DESC_OFFSET,
+    NRF_USB_MIN_FW,
+    NRF_USB_WINDOW,
     OTA_CHUNK_BYTES,
     RADIO_NRF24,
     RADIO_SX1280,
@@ -68,3 +73,22 @@ def test_chunk_size_out_of_range_falls_back(monkeypatch):
     ok, _ = drv2.start_job("RX1", fake_image("byh-omni 37 nrf24,sx1280"),
                            expected_project="byh_omni", chunk_bytes=99999)
     assert ok and drv2.state.chunk_bytes == OTA_CHUNK_BYTES
+
+
+@pytest.mark.parametrize("fw,radio,chunk_bytes,expected", [
+    (NRF_USB_MIN_FW, RADIO_NRF24, 29, NRF_USB_WINDOW),
+    (NRF_USB_MIN_FW - 1, RADIO_NRF24, 29, 1),
+    (None, RADIO_NRF24, 29, 1),
+    (49, RADIO_SX1280, 702, 1),
+    (49, RADIO_SX1280, 29, 1),
+    (49, RADIO_NRF24, 702, 1),
+    (49, None, 29, 1),
+])
+def test_usb_window_only_for_supported_nrf_bases(monkeypatch, fw, radio, chunk_bytes, expected):
+    parent = SimpleNamespace(dongle_radio=radio, dongle_fw_version=fw, dongle_link="usb")
+    drv = OtaFlashDriver(parent)
+    monkeypatch.setattr("threading.Thread.start", lambda self: None)
+    ok, why = drv.start_job("RX1", fake_image("byh-omni 49 nrf24,sx1280"),
+                            expected_project="byh_omni", target_radio=radio, chunk_bytes=chunk_bytes)
+    assert ok, why
+    assert drv.snapshot()["max_in_flight"] == expected

@@ -26,6 +26,7 @@ import {
   latestForBoard,
   PRODUCT_BIN_PREFIX,
   PRODUCT_LABEL,
+  RADIO_SX1280,
 } from "@/util/firmwareVersion";
 
 // FW_VERSION: OTA flash panel
@@ -68,8 +69,8 @@ function arrayBufferToBase64(buf) {
 function fmtBytes(b) {
   if (b == null || !Number.isFinite(b)) return "—";
   if (b < 1024) return `${b} B`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
-  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KiB`;
+  return `${(b / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
 function fmtElapsed(startMs, endMs) {
@@ -189,10 +190,8 @@ export default function OtaFlashPanel() {
   return (
     <div className="flex flex-col gap-3">
       <p className="text-xs text-fg-muted leading-snug">
-        Push a freshly-built receiver firmware image (the <code>.bin</code> from
-        <code> build_receiver.sh</code>) over the air to one online receiver.
-        The base drops back to single-target mode and bumps to 2 Mbps for
-        the duration; the receiver re-flashes itself and reboots.
+        Send firmware over the air to one online receiver. The base pauses
+        normal polling during the update. The receiver reboots when finished.
       </p>
 
       {wirelessLink ? (
@@ -393,6 +392,8 @@ function FlashModal({
 
   const phaseMeta = PHASE_META[phase] || PHASE_META.idle;
   const pct = ota?.progress_pct ?? 0;
+  const transferRate = ota?.bytes_per_second;
+  const remaining = ota?.total_bytes - ota?.bytes_acked;
   const showProgress = ACTIVE_PHASES.has(phase) || phase === "done" || phase === "error" || phase === "aborted";
 
   return (
@@ -481,29 +482,36 @@ function FlashModal({
               })}
             </select>
             <span className="text-xs text-fg-muted">
-              Only online, NRF-capable receivers are listed.
+              Only online receivers that support OTA are listed.
               {hasReceiverLatest(latestFirmware)
                 ? " “update” marks receivers older than the latest firmware for their board type."
                 : ""}
             </span>
           </label>
 
-          <label className="flex flex-col gap-1 text-sm">
-            <span className="eyebrow">RF data rate during flash</span>
-            <select
-              value={rate}
-              onChange={(e) => setRate(parseInt(e.target.value, 10))}
-              className={selectClass}
-              disabled={isActive}
-            >
-              <option value={2}>2 Mbps (fastest, ~30s)</option>
-              <option value={1}>1 Mbps (compromise)</option>
-              <option value={0}>250 kbps (most reliable)</option>
-            </select>
-            <span className="text-xs text-fg-muted">
-              Both sides hop to this rate during the transfer.
-            </span>
-          </label>
+          {selected?.radio === RADIO_SX1280 ? (
+            <div className="flex flex-col gap-1 text-sm">
+              <span className="eyebrow">Radio</span>
+              SX1280 uses its configured radio profile during the update.
+            </div>
+          ) : (
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="eyebrow">Radio bit rate</span>
+              <select
+                value={rate}
+                onChange={(e) => setRate(parseInt(e.target.value, 10))}
+                className={selectClass}
+                disabled={isActive}
+              >
+                <option value={2}>2 Mbps</option>
+                <option value={1}>1 Mbps</option>
+                <option value={0}>250 kbps</option>
+              </select>
+              <span className="text-xs text-fg-muted">
+                Actual firmware speed includes the wait for acknowledgements.
+              </span>
+            </label>
+          )}
         </div>
 
         <label className="flex flex-col gap-1 text-sm">
@@ -569,6 +577,12 @@ function FlashModal({
               <span>
                 {fmtBytes(ota.bytes_acked)} / {fmtBytes(ota.total_bytes)}
               </span>
+              {transferRate > 0 && (
+                <span>{fmtBytes(transferRate)}/s avg</span>
+              )}
+              {phase === "streaming" && transferRate > 0 && remaining > 0 && (
+                <span>~{Math.ceil(remaining / transferRate)} s of transfer left</span>
+              )}
               {!!ota.chunks_retried && (
                 <span className={ota.chunks_retried > 20 ? "text-warn-fg" : ""}>
                   {ota.chunks_retried} retries
@@ -578,9 +592,9 @@ function FlashModal({
                 <span className="text-warn-fg">{ota.serial_dropped} USB replies dropped</span>
               )}
               {ota.crc32_hex && <span>CRC32 {ota.crc32_hex}</span>}
-              {ota.rate != null && (
+              {ota.rate != null && ota.radio !== RADIO_SX1280 && (
                 <span>
-                  {ota.rate === 2 ? "2 Mbps" : ota.rate === 1 ? "1 Mbps" : "250 kbps"}
+                  Radio {ota.rate === 2 ? "2 Mbps" : ota.rate === 1 ? "1 Mbps" : "250 kbps"}
                 </span>
               )}
               {ota.error && (

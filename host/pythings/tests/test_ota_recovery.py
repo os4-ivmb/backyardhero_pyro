@@ -65,6 +65,115 @@ def run(link, intercept, size=580):
     return driver.snapshot(), commands
 
 
+@pytest.fixture
+def usb(link, monkeypatch):
+    link.parent.dongle_fw_version = 37
+    link.parent.dongle_radio = ota.RADIO_NRF24
+    link.parent.dongle_link = "usb"
+    monkeypatch.setattr(ota, "CHUNK_ACK_TIMEOUT_S", 0.05)
+    return link
+
+
+def test_sliding_window_keeps_bytes_in_order_and_measures_only_streaming(usb, monkeypatch):
+    size = 395040  # partial final chunk
+    clock = 100.0
+    monkeypatch.setattr(ota, "time", SimpleNamespace(monotonic=lambda: clock, time=lambda: clock))
+    outstanding, depths = [], []
+    received = bytearray()
+
+    def delayed(cmd, *args):
+        nonlocal clock
+        if cmd in ("flash_begin", "flash_end"):
+            clock += 2
+        if cmd != "flash_data":
+            return
+        idx = int(args[0])
+        received.extend(bytes.fromhex(args[1]))
+        outstanding.append(idx)
+        depths.append(len(outstanding))
+        # The dongle handles one command at a time. Hold replies until the
+        # queue fills, then release one per new send. Drain periodically.
+        drain = (idx + 1) % ota.USB_DRAIN_INTERVAL == 0 or len(received) == size
+        while outstanding and (len(outstanding) == ota.NRF_USB_WINDOW or drain):
+            head = outstanding.pop(0)
+            clock += 0.004
+            usb.process_serial_in(f"OA {head} 2 {min((head+1)*29, size)} 2")
+        return True
+
+    state, commands = run(usb, delayed, size)
+    assert state["verified"] and not state["chunks_retried"]
+    assert state["max_in_flight"] == ota.NRF_USB_WINDOW
+    assert depths[:6] == [1, 2, 3, 4, 4, 4] and max(depths) == 4
+    assert depths[ota.USB_DRAIN_INTERVAL] == 1
+    assert not outstanding and received == image(size)
+    assert state["bytes_acked"] == size and commands.count("flash_end") == 1
+    assert state["bytes_per_second"] == round(size / (state["total_chunks"] * 0.004), 1)
+
+
+def test_window_gap_needs_explicit_replay_before_progress(usb):
+    data, recovered = [], []
+
+    def gap(cmd, *args):
+        if cmd == "flash_data":
+            idx = int(args[0])
+            data.append(idx)
+            if idx == 0:
+                usb.process_serial_in("OA 2 2 87 2")  # unsolicited, not yet sent
+            if idx == 3:
+                usb.process_serial_in("OA 0 2 29 2")
+                usb.process_serial_in("OA 0 2 29 2")  # duplicate
+                usb.process_serial_in("OS 4 4 4 3 116 1 2")
+                usb.process_serial_in("OA 3 2 116 2")  # ACKs 1 and 2 lost
+            if idx < 4:
+                return True
+        if cmd == "flash_recover":
+            recovered.append((args, usb.ota_driver.snapshot()["bytes_acked"]))
+            # A cached ACK names the requested chunk but reports the latest
+            # total. Only the named chunk may advance the byte count.
+            usb.process_serial_in(f"OA {args[0]} 2 116 0")
+            return True
+
+    state, commands = run(usb, gap)
+    assert state["verified"] and commands.count("flash_end") == 1
+    assert data == list(range(20))
+    assert recovered == [(("1", "0"), 29), (("2", "0"), 58)]
+    assert state["serial_dropped"] == state["chunks_retried"] == 2
+
+
+def test_window_retries_nacks_without_overrunning_a_gap(usb):
+    sent = []
+
+    def reject(cmd, *args):
+        if cmd == "flash_data":
+            sent.append(int(args[0]))
+            if len(sent) == 4:
+                usb.process_serial_in("OA 0 2 29 2")
+                for idx in range(1, 4):
+                    usb.process_serial_in(f"ON {idx} 1 1 2 0 0 29 0")
+            return len(sent) <= 4
+
+    state, _ = run(usb, reject)
+    assert state["verified"] and state["chunks_retried"] == 3
+    assert sent == [0, 1, 2, 3] + list(range(1, 20))
+
+
+@pytest.mark.parametrize("fatal", [True, False])
+def test_window_stops_on_later_fatal_or_cancellation(usb, fatal):
+    def stop(cmd, *args):
+        if cmd == "flash_data":
+            if args[0] == "2":
+                if fatal:
+                    usb.process_serial_in("ON 2 0 0 0 0 65535 0 1")
+                else:
+                    usb.ota_driver.abort()
+            return True
+
+    state, commands = run(usb, stop)
+    assert state["phase"] == ("error" if fatal else "aborted")
+    assert not state["bytes_acked"]
+    assert commands == ["flash_begin"] + ["flash_data"] * 3 + ([] if fatal else ["flash_abort"])
+
+
 @pytest.mark.parametrize("size", [395040, 1063248])
 def test_lost_ack_at_midpoint_and_retry(link, monkeypatch, size):
     monkeypatch.setattr(ota, "CHUNK_ACK_TIMEOUT_S", 0.005)

@@ -15,6 +15,14 @@ The reported failure was a stalled transfer around 40–60% followed by a dongle
 
 An example illustrates why elapsed time matters. The checked-in 1,063,248-byte dual-radio Omni image takes 36,664 chunks on nRF24. At a simulated 3 ms per chunk, a 60-second expiry falls near 55%. This is a timing example. It does not establish the actual throughput, expiry setting or cause of the field failure.
 
+## Measuring transfer speed
+
+The panel reports average firmware bytes acknowledged per second from the start of streaming through the most recent progress. The estimate excludes the handshake, reboot and version check. The radio bit rate only describes the time spent sending bits over the air.
+
+Check the daemon's `OTA: starting job` log for `window=4`. With a USB nRF24 base on firmware v15 or newer, the host can queue four 29-byte chunks while the base processes them one at a time. It drains the queue every 64 chunks to let the base service its heartbeat. SX1280 already batches frames. It and unknown or older bases use `window=1`.
+
+The host counts only contiguous, individually acknowledged chunks. If a later reply arrives first, the host asks the base to replay the missing acknowledgement. After a retry, the host drains outstanding work and sends the next 16 chunks individually. The retry count covers host requests. The base can make multiple radio attempts without incrementing that count.
+
 ## How to interpret a recurrence
 
 Capture elapsed time, the last chunk index, the receiver and dongle firmware versions, and the corresponding daemon and bridge log window. The settings panel shows host retries and the last USB drop count received from the dongle. A completely blocked link may prevent the latest count from reaching the host.

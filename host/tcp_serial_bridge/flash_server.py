@@ -153,6 +153,10 @@ LOG_TAIL_LINES = 4000
 # doesn't keep the serial port hostage forever.
 NEEDS_MANUAL_RESET_TIMEOUT_S = 300.0
 
+# Bound the wait for the child to start and contact the chip. Never use
+# the connection timeout to limit erase, write or verification time.
+ESPTOOL_CONNECT_TIMEOUT_S = 20.0
+
 # After a failed auto-reset, the ESP32-S2 ROM bootloader takes a moment
 # to re-enumerate on the USB bus as a new serial device. Poll for it for
 # up to this long before concluding the chip didn't hop ports. ~3s is
@@ -174,7 +178,10 @@ PORT_REDETECT_POLL_S = 0.25
 # v4 uses "... (42 %)", v5 uses "[==>   ] 42.1% 123/456 bytes...".
 _RE_WRITING_PCT = re.compile(r"Writing at 0x([0-9a-fA-F]+)\s*(?:\.\.\.\s*\(|\[[^]]*\])\s*(\d+)(?:\.\d+)?\s*%")
 _RE_CONNECTING  = re.compile(r"Connecting\.\.\.")
-_RE_CHIP_IS     = re.compile(r"Chip is ESP32")
+_RE_CONNECTED = re.compile(
+    r"Chip is ESP32|Connected to ESP32|Chip type:\s*ESP32|Uploading stub|"
+    r"Stub running|Flash will be erased|Erasing flash|Writing at 0x"
+)
 _RE_VERIFY      = re.compile(r"Hash of data verified")
 _RE_RESET       = re.compile(r"Hard resetting")
 _RE_LEAVING     = re.compile(r"Leaving\.\.\.")
@@ -191,10 +198,10 @@ def _classify_line(line: str) -> tuple[str, dict]:
             "current_offset": "0x" + m.group(1),
             "current_offset_pct": int(m.group(2)),
         }
+    if _RE_CONNECTED.search(line):
+        return "preparing", {}
     if _RE_CONNECTING.search(line):
         return "connecting", {}
-    if _RE_CHIP_IS.search(line):
-        return "preparing", {}
     if _RE_VERIFY.search(line):
         return "verifying", {}
     if _RE_LEAVING.search(line) or _RE_RESET.search(line):
@@ -285,6 +292,7 @@ class FlashJob:
         self.current_offset_pct: int = 0
         # ring buffer of (timestamp, line) tuples for the UI log view.
         self.log_tail: deque[tuple[int, str]] = deque(maxlen=LOG_TAIL_LINES)
+        self._partial_line = ""
         # esptool exit code on completion (0 on success).
         self.exit_code: Optional[int] = None
         # Total bytes we asked esptool to write, summed across files.
@@ -311,6 +319,9 @@ class FlashJob:
     # --- snapshot for HTTP ------------------------------------------------
     def snapshot(self) -> dict:
         with self._lock:
+            lines = [line for _, line in list(self.log_tail)[-80:]]
+            if self._partial_line:
+                lines.append(self._partial_line)
             return {
                 "job_id": self.job_id,
                 "identity": self.identity,
@@ -339,7 +350,7 @@ class FlashJob:
                 # Last 80 lines is enough for the UI to show the operator
                 # "what just happened"; full log is only available
                 # locally on the host.
-                "log_tail": [line for _, line in list(self.log_tail)[-80:]],
+                "log_tail": lines[-80:],
             }
 
     # --- internal helpers -------------------------------------------------
@@ -510,20 +521,27 @@ def _spawn_esptool(
     # first, then partitions, etc. This isn't strictly required (esptool
     # is order-independent) but it keeps the progress display logical.
     flash_pairs.sort(key=lambda pair: int(pair[0], 16))
-    esptool_argv = find_esptool()
+    try:
+        esptool_argv = find_esptool()
+    except SystemExit as exc:
+        # The CLI helper exits on failure. Don't silently exit a worker thread.
+        raise OSError(str(exc)) from exc
+    if esptool_argv == [sys.executable, "-m", "esptool"]:
+        # Embedded Python can ignore environment settings. Flush output even
+        # when stdout is a pipe, including the connection and erase messages.
+        esptool_argv = [sys.executable, "-u", "-m", "esptool"]
     cmd = build_esptool_cmd(esptool_argv, port, flash_pairs, before=before)
     job._append_log(f"$ {' '.join(cmd)}")
-    # Force unbuffered stderr so we see progress in real time. The
-    # ESPTOOL_PY_NO_INTERACTIVE env disables ANSI escape sequences which
-    # would otherwise show up in our log buffer as junk.
-    env = os.environ.copy()
-    env.setdefault("PYTHONUNBUFFERED", "1")
     return subprocess.Popen(
         cmd,
+        # byh_launch.py is already blocked reading the supervisor's stdin.
+        # Sharing that handle can hang a Windows Python child before its
+        # first instruction (CPython #78961). Flashing is non-interactive.
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        bufsize=0,  # raw, we read characters
-        env=env,
+        bufsize=0,  # raw pipe reads return as soon as any bytes arrive
+        env={**os.environ, "PYTHONUNBUFFERED": "1", "NO_COLOR": "1"},
     )
 
 
@@ -535,35 +553,77 @@ def _drive_subprocess(job: FlashJob) -> int:
     assert proc is not None
     assert proc.stdout is not None
 
-    # esptool uses \r for in-place progress updates. Read raw bytes and
-    # split on either \r or \n so we surface the percentages.
-    buf = bytearray()
-    while True:
-        if job._abort_event.is_set():
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            break
-        ch = proc.stdout.read(1)
-        if not ch:
-            # EOF. Flush whatever's left in buf as one last line.
-            if buf:
-                line = buf.decode("utf-8", errors="replace")
-                _handle_line(job, line)
-                buf.clear()
-            break
-        if ch in (b"\r", b"\n"):
-            line = buf.decode("utf-8", errors="replace")
-            buf.clear()
-            if line:
-                _handle_line(job, line)
-        else:
-            buf.append(ch[0])
+    # A blocking Windows pipe read can't enforce its own timeout. Killing
+    # this attempt releases the COM handle and wakes the reader at EOF.
+    timed_out = False
 
-    # subprocess.Popen.wait() drains the pipes -- we already drained
-    # stdout so this is fast.
-    return proc.wait()
+    def expire_connection():
+        nonlocal timed_out
+        with job._lock:
+            if (job._process is not proc or job.phase != "connecting"
+                    or _RE_CONNECTED.search(job._partial_line)
+                    or job._abort_event.is_set() or proc.poll() is not None):
+                return
+            proc.kill()
+            timed_out = True
+
+    timer = threading.Timer(ESPTOOL_CONNECT_TIMEOUT_S, expire_connection)
+    timer.daemon = True
+    timer.start()
+    buf = b""
+    saw_output = False
+    try:
+        while True:
+            if job._abort_event.is_set():
+                proc.terminate()
+                break
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                if buf:
+                    _handle_line(job, buf.decode("utf-8", "replace"))
+                break
+            saw_output = True
+            # Progress uses CR, ordinary output uses LF, and Connecting...
+            # has no line terminator until the handshake finishes.
+            *lines, buf = re.split(rb"[\r\n]", buf + chunk)
+            for line in lines:
+                if line:
+                    _handle_line(job, line.decode("utf-8", "replace"))
+            buf = buf[-4096:]
+            with job._lock:
+                job._partial_line = buf.decode("utf-8", "replace")
+        rc = proc.wait()
+    finally:
+        timer.cancel()
+        timer.join()
+        proc.stdout.close()
+        with job._lock:
+            job._partial_line = ""
+            job._process = None
+    if timed_out and not job._abort_event.is_set():
+        if not saw_output:
+            # BHAR-22: a silent interpreter hasn't even printed its banner.
+            # Trying other COM ports or asking for BOOT+RESET won't help.
+            job.exit_code = rc
+            raise TimeoutError(f"esptool produced no output for {ESPTOOL_CONNECT_TIMEOUT_S:g}s "
+                               f"on {job.port}. Restart the desktop app and try again.")
+        job._append_log(f"Connection to {job.port} timed out after {ESPTOOL_CONNECT_TIMEOUT_S:g}s.")
+    return rc
+
+
+def _run_esptool(job: FlashJob, port: str, before: str) -> int:
+    if job._abort_event.is_set():
+        return -1
+    job.exit_code = None
+    job._set_phase("connecting")
+    job._process = _spawn_esptool(job, port, before=before)
+    job.exit_code = _drive_subprocess(job)
+    if job.exit_code and not job._abort_event.is_set() and job.phase != "connecting":
+        # Port discovery and reset retries are only for failed handshakes.
+        # Never replay a failed write on a newly discovered serial device.
+        raise OSError(f"esptool failed on {port} after connecting (exit {job.exit_code}). "
+                      "Check the flash log before retrying.")
+    return job.exit_code
 
 
 def _handle_line(job: FlashJob, line: str) -> None:
@@ -576,7 +636,9 @@ def _handle_line(job: FlashJob, line: str) -> None:
             # doesn't, in practice, but defense in depth).
             cur_idx = job.PHASES.index(job.phase) if job.phase in job.PHASES else -1
             new_idx = job.PHASES.index(phase) if phase in job.PHASES else -1
-            if new_idx >= cur_idx or (phase == "writing" and job.phase == "verifying"):
+            if ((job.phase == "connecting" and phase == "preparing")
+                    or (new_idx >= cur_idx and phase != "connecting")
+                    or (phase == "writing" and job.phase == "verifying")):
                 job.phase = phase
                 job.last_event_ms = int(time.time() * 1000)
     if "current_offset" in extras:
@@ -631,12 +693,7 @@ def _classify_stuck(original_port: str, ports_before: set[str]) -> str:
 
 def _run_receiver(job: FlashJob, state: FlashServerState) -> None:
     def write(port, before):
-        if job._abort_event.is_set():
-            return -1
-        job._set_phase("connecting")
-        job._process = _spawn_esptool(job, port, before=before)
-        job.exit_code = _drive_subprocess(job)
-        return job.exit_code
+        return _run_esptool(job, port, before)
 
     paused = False
     state.bridge_io.reserve_receiver(True)
@@ -700,10 +757,7 @@ def _run_job(job: FlashJob, state: FlashServerState) -> None:
             # works on most lolin_s2_mini boards if the operator's USB
             # cable carries data lines and the kernel driver speaks
             # USB-CDC properly.
-            job._set_phase("connecting")
-            job._process = _spawn_esptool(job, port, before="default_reset")
-            rc = _drive_subprocess(job)
-            job.exit_code = rc
+            rc = _run_esptool(job, port, "default_reset")
 
             if job._abort_event.is_set():
                 job._set_phase("aborted", error="aborted by operator")
@@ -726,10 +780,7 @@ def _run_job(job: FlashJob, state: FlashServerState) -> None:
                         job.detected_port = followed
                         job.port = followed
                     port = followed
-                    job._set_phase("connecting")
-                    job._process = _spawn_esptool(job, port, before="no_reset")
-                    rc = _drive_subprocess(job)
-                    job.exit_code = rc
+                    rc = _run_esptool(job, port, "no_reset")
                     if job._abort_event.is_set():
                         job._set_phase("aborted", error="aborted by operator")
                         return
@@ -743,11 +794,8 @@ def _run_job(job: FlashJob, state: FlashServerState) -> None:
                     "retrying once with no_reset before asking for manual "
                     "BOOT+RESET..."
                 )
-                time.sleep(1.0)
-                job._set_phase("connecting")
-                job._process = _spawn_esptool(job, port, before="no_reset")
-                rc = _drive_subprocess(job)
-                job.exit_code = rc
+                job._abort_event.wait(1.0)
+                rc = _run_esptool(job, port, "no_reset")
                 if job._abort_event.is_set():
                     job._set_phase("aborted", error="aborted by operator")
                     return
@@ -817,10 +865,7 @@ def _run_job(job: FlashJob, state: FlashServerState) -> None:
                 with job._lock:
                     job.error = None
                     job.stuck_reason = None
-                job._set_phase("connecting")
-                job._process = _spawn_esptool(job, port, before="no_reset")
-                rc = _drive_subprocess(job)
-                job.exit_code = rc
+                rc = _run_esptool(job, port, "no_reset")
                 if job._abort_event.is_set():
                     job._set_phase("aborted", error="aborted by operator")
                     return
@@ -854,6 +899,9 @@ def _run_job(job: FlashJob, state: FlashServerState) -> None:
         # Successful transfer only. The daemon still checks a new heartbeat.
         job._set_phase("done")
 
+    except (OSError, ValueError) as e:
+        job._append_log(str(e))
+        job._set_phase("error", error=str(e))
     except Exception as e:
         traceback.print_exc()
         job._append_log(f"flash worker crashed: {e}")
