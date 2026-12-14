@@ -62,7 +62,11 @@ async function testFirmware() {
 
 function testDesktop() {
   const version = '1.2.3';
-  const build = () => desktop(tmp, version, commit, 'os4ivmb/backyardhero@sha256:' + '1'.repeat(64), key, pub);
+  const build = (image = 'os4ivmb/backyardhero@sha256:' + '1'.repeat(64)) =>
+    desktop(tmp, version, commit, image, key, pub);
+  for (const invalid of ['', 'os4ivmb/backyardhero@', 'os4ivmb/backyardhero:latest']) {
+    assert.throws(() => build(invalid), /host image digest/);
+  }
   const fixture = (name, extensions) => {
     const files = extensions.map(ext => {
       const url = 'Backyard Hero-' + version + '-arm64.' + ext;
@@ -77,6 +81,19 @@ function testDesktop() {
   fixture('latest-mac.yml', ['dmg', 'zip']);
   const { latest, assets } = build();
   checkHost(latest, pub);
+  const { updatePage } = require('./update-installer-wiki.cjs');
+  const page = 'Intro\n<!-- desktop-installers:start -->\nold links\n<!-- desktop-installers:end -->\nNotes';
+  const sync = (text, record = latest, sha = commit, v = version) =>
+    updatePage(text, record, v, sha, 'https://backyard-hero.com/download/desktop', pub);
+  const updated = sync(page);
+  for (const { link } of Object.values(latest.platforms)) assert.ok(updated.includes('](' + link + ')'));
+  assert.ok(updated.startsWith('Intro\n') && updated.endsWith('\nNotes') && !updated.includes('old links'));
+  assert.equal(sync(updated), updated);
+  assert.throws(() => sync('unmarked'), /installer block/);
+  assert.throws(() => sync(page + page), /installer block/);
+  assert.throws(() => sync(page, latest, 'd'.repeat(40)), /does not match/);
+  assert.throws(() => sync(page, latest, commit, '1.2.2'), /does not match/);
+  assert.throws(() => sync(page, { ...latest, signature: '' }), /signature/);
   const { checkUpdate, installationResult } = require('../../host/desktop/src/release.js');
   for (const [platform, feed] of Object.entries(latest.updates)) {
     const info = { version, ...feed };

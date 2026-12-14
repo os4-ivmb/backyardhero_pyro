@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+env:
+  IMAGE: ${{ vars.HOST_IMAGE || 'os4ivmb/backyardhero' }}
+
 jobs:
   desktop:
     uses: ./.github/workflows/build-desktop.yml
@@ -15,14 +18,13 @@ jobs:
   build:
     outputs:
       version: ${{ steps.meta.outputs.version }}
-      image: ${{ vars.HOST_IMAGE || 'os4ivmb/backyardhero' }}@${{ steps.image.outputs.digest }}
+      # The repository includes the masked Docker Hub username. GitHub drops
+      # job outputs containing it, so pass just the immutable build digest.
+      digest: ${{ steps.image.outputs.digest }}
     name: Build host candidate
     runs-on: ubuntu-latest
     # Forks won't have the Docker Hub secrets; skip rather than fail.
     if: github.repository == 'os4-ivmb/backyardhero_pyro'
-    env:
-      IMAGE: ${{ vars.HOST_IMAGE || 'os4ivmb/backyardhero' }}
-
     steps:
       - uses: actions/checkout@v4
 
@@ -96,7 +98,14 @@ jobs:
           node-version: '22'
       - run: npm install --prefix "$RUNNER_TEMP/release" --ignore-scripts --no-audit yaml@2.7.0
       - name: Test desktop promotion
-        run: NODE_PATH="$RUNNER_TEMP/release/node_modules" node .github/scripts/test-release.cjs desktop
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Missing or invalid Docker digest from the build job"
+            exit 1
+          fi
+          NODE_PATH="$RUNNER_TEMP/release/node_modules" node .github/scripts/test-release.cjs desktop
       - uses: actions/download-artifact@v4
         with:
           path: dist-artifacts
@@ -112,7 +121,7 @@ jobs:
           NODE_PATH: ${{ runner.temp }}/release/node_modules
           VERSION: ${{ needs.build.outputs.version }}
           FIRMWARE_SIGNING_KEY: ${{ secrets.FIRMWARE_SIGNING_KEY }}
-          HOST_IMAGE_DIGEST: ${{ needs.build.outputs.image }}
+          HOST_IMAGE_DIGEST: ${{ env.IMAGE }}@${{ needs.build.outputs.digest }}
           SRC_DIR: dist-artifacts
           DEPLOY_KEY: ${{ secrets.DOWNLOAD_DEPLOY_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.DOWNLOAD_DEPLOY_KNOWN_HOSTS }}
@@ -122,3 +131,34 @@ jobs:
           DOWNLOAD_BASE_URL: ${{ vars.FIRMWARE_DOWNLOAD_BASE_URL }}
           DESKTOP_BASE_URL: ${{ vars.DESKTOP_DOWNLOAD_BASE_URL }}
         run: ./.github/scripts/publish_desktop.sh
+
+  wiki:
+    name: Update wiki installer links
+    needs: [build, publish]
+    if: github.event_name == 'push' && github.repository == 'os4-ivmb/backyardhero_pyro'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Sync links from the signed public release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          DESKTOP_BASE_URL: ${{ vars.DESKTOP_DOWNLOAD_BASE_URL }}
+        run: |
+          set -euo pipefail
+          wiki="$RUNNER_TEMP/wiki"
+          page=Host-Installer-Downloads.md
+          git clone --depth 1 "https://github.com/$GITHUB_REPOSITORY.wiki.git" "$wiki"
+          node .github/scripts/update-installer-wiki.cjs "$wiki/$page"
+          if git -C "$wiki" diff --quiet -- "$page"; then exit 0; fi
+          git -C "$wiki" -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Update desktop installers to v$VERSION" -- "$page"
+          git -C "$wiki" -c credential.helper='!gh auth git-credential' push origin HEAD

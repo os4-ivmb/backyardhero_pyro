@@ -58,7 +58,8 @@ function fileHash(file, algorithm = 'sha256', encoding = 'hex') {
 function desktop(src, version, commit, image, key, pub) {
   const yaml = require('yaml');
   const assets = {}, feeds = {}, platforms = {}, updates = {};
-  check(/^\d+\.\d+\.\d+$/.test(version) && /@sha256:[a-f0-9]{64}$/.test(image), 'Invalid host release');
+  check(/^\d+\.\d+\.\d+$/.test(version), 'Invalid host version');
+  check(/^[^@\s]+@sha256:[a-f0-9]{64}$/.test(image), 'Missing or invalid host image digest');
   for (const [feed, platform, extensions] of [
     ['latest.yml', 'win-x64', ['.exe']], ['latest-mac.yml', 'mac-arm64', ['.dmg', '.zip']],
   ]) {
