@@ -1,6 +1,7 @@
+import InventoryEffect from "@/components/simulation/InventoryEffect";
 import React, { useCallback, useMemo, useState } from "react";
 import { MdClose, MdEdit } from "react-icons/md";
-import { FaImage, FaVideo, FaTriangleExclamation } from "react-icons/fa6";
+import { FaImage, FaTriangleExclamation } from "react-icons/fa6";
 
 import useAppStore from "@/store/useAppStore";
 import { Section, Button, IconButton, Card, Badge, cn } from "@/design";
@@ -216,6 +217,12 @@ function MobileInventoryEditor({
             />
           </div>
 
+          <InventoryEffect
+            key={`${formObject.id}-${formObject.type}`}
+            item={formObject}
+            onChange={(metadata) => setFormObject((prev) => ({ ...prev, metadata }))}
+          />
+
           {isSegmentableType(formObject.type) && (
             <div className="border-t border-border-subtle pt-4">
               <SegmentsEditor
@@ -293,12 +300,6 @@ function ItemCard({ item, onTap }) {
           <span className="num">Qty {fmtInt(item.available_ct)}</span>
           <span className="text-fg-muted">·</span>
           <span className="num">{fmtCurrency(item.unit_cost)}</span>
-          {item.youtube_link ? (
-            <>
-              <span className="text-fg-muted">·</span>
-              <FaVideo className="text-fg-muted" aria-label="Has video" />
-            </>
-          ) : null}
         </div>
       </div>
       <div className="text-fg-muted shrink-0 self-center">

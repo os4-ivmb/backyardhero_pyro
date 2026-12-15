@@ -20,3 +20,6 @@ export const HARDWARE = PROFILE === 'local';
 // calls and any hand-built URL; next/link, next/router and next/image already
 // apply basePath automatically. No-op locally (BASE_PATH === '').
 export const apiUrl = (path) => `${BASE_PATH}${path}`;
+
+// The gateway and cloud builder share an origin and authentication cookies.
+export const catalogUrl = () => PROFILE === "cloud" ? "/api/catalog" : apiUrl("/api/catalog");

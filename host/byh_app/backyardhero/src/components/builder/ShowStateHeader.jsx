@@ -351,6 +351,8 @@ export default function ShowStateHeader({
   onShowTypeChange,
   onFireKeyChange,
   onBeatSyncFlashesChange,
+  onSimulationChange,
+  simulationDefault,
   audioTracks = [],
 }) {
   const { inventoryById } = useAppStore();
@@ -505,6 +507,21 @@ export default function ShowStateHeader({
             ) : null}
             {showConfig?.showType === SHOW_TYPE_MANUAL_SEQUENCE ? (
               <FireKeyField value={showConfig.fireKey} onChange={onFireKeyChange} />
+            ) : null}
+            {showConfig && showConfig.showType !== SHOW_TYPE_MANUAL_SEQUENCE ? (
+              <div>
+                <label htmlFor="simulation-mode" className={fieldLabelClass}>3D simulation</label>
+                <select
+                  id="simulation-mode"
+                  className={cn(selectClass, "mt-1 w-44")}
+                  value={showConfig.simulation3d ?? "default"}
+                  onChange={(e) => onSimulationChange(e.target.value === "default" ? undefined : e.target.value === "true")}
+                >
+                  <option value="default">Default ({simulationDefault ? "on" : "off"})</option>
+                  <option value="true">On for this show</option>
+                  <option value="false">Off for this show</option>
+                </select>
+              </div>
             ) : null}
             {showConfig && showConfig.showType !== SHOW_TYPE_MANUAL_SEQUENCE ? (
               <BeatSyncFlashesField

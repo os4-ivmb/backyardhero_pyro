@@ -23,7 +23,7 @@
 //   - neededCues is maxTarget ceiled to a supported receiver cue count
 //     (a multiple of 8) — the size we'll provision the show receiver at.
 
-import { SHOW_RECEIVER_CUE_OPTIONS } from "@/util/showReceivers";
+import { SHOW_RECEIVER_CUE_OPTIONS } from "../showReceivers.js";
 
 export class BaseShowConverter {
   // Subclasses override these statics.

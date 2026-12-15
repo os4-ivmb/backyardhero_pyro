@@ -2,7 +2,8 @@ import React, { useState, useEffect, useMemo, useCallback } from "react";
 import axios from "axios";
 import { INV_TYPES } from "@/constants";
 import useAppStore from '@/store/useAppStore';
-import { apiUrl } from '@/util/clientEnv';
+import { apiUrl, catalogUrl, PROFILE } from '@/util/clientEnv';
+import { catalogRecordToInventoryPayload } from '@/util/showImport/catalog';
 import { asyncAlert } from '@/components/common/AsyncPrompt';
 
 // Note: Type mapping is now done in gather.py, so we just use the type directly from records
@@ -20,7 +21,7 @@ const POPULATABLE_COLUMNS = {
   youtube_link: { source: 'catalog.yt_url', canPopulate: true },
   youtube_link_start_sec: { source: 'N/A', canPopulate: false },
   image: { source: 'N/A', canPopulate: false, note: 'Not included in catalog' },
-  metadata: { source: 'catalog fields', canPopulate: true, note: 'Stores brand, original_type' },
+  metadata: { source: 'catalog fields', canPopulate: true, note: 'Includes the saved 3D effect when available' },
   source: { source: 'set to "imported"', canPopulate: true }
 };
 
@@ -52,7 +53,7 @@ export default function ImportCatalogModal({ isOpen, onClose, onImportComplete }
     setError(null);
     setCatalogNotFound(false);
     try {
-      const res = await fetch(apiUrl('/api/catalog'));
+      const res = await fetch(catalogUrl());
       if (!res.ok) {
         const errorData = await res.json().catch(() => ({}));
         if (res.status === 404) {
@@ -195,7 +196,7 @@ export default function ImportCatalogModal({ isOpen, onClose, onImportComplete }
           image: null, // New format doesn't include images
           video: record.yt_url || null,
           website: null, // New format doesn't include website
-          metadata: null // New format doesn't include metadata
+          record
         };
       })
       .filter(item => {
@@ -267,6 +268,10 @@ export default function ImportCatalogModal({ isOpen, onClose, onImportComplete }
   };
 
   const handleRefreshCatalog = async () => {
+    if (PROFILE === 'cloud') {
+      setSelectedItems(new Set());
+      return loadCatalog();
+    }
     setRefreshingCatalog(true);
     setCrawlProgress(null);
     setError(null);
@@ -315,41 +320,7 @@ export default function ImportCatalogModal({ isOpen, onClose, onImportComplete }
       
       for (const item of itemsToImport) {
         try {
-          // For imported items, set default values for required fields that aren't in catalog
-          // FUSE requires burn_rate and color
-          // AERIAL_SHELL requires fuse_delay and lift_delay
-          let fuse_delay = null;
-          let lift_delay = null;
-          let burn_rate = null;
-          let color = null;
-          
-          if (item.type === 'FUSE') {
-            // Set defaults for FUSE (user can update later)
-            burn_rate = 1.0; // Default 1 sec/ft
-            color = '#FFFFFF'; // Default white
-          } else if (item.type === 'AERIAL_SHELL') {
-            // Set defaults for AERIAL_SHELL (user can update later)
-            fuse_delay = 0.0; // Default 0 seconds
-            lift_delay = 0.0; // Default 0 seconds
-          }
-          
-          const inventoryItem = {
-            name: item.name,
-            type: item.type,
-            duration: item.duration || null,
-            fuse_delay: fuse_delay,
-            lift_delay: lift_delay,
-            burn_rate: burn_rate,
-            color: color,
-            available_ct: 0,
-            youtube_link: item.video || null,
-            youtube_link_start_sec: null,
-            image: item.image || null,
-            metadata: null, // New format doesn't include metadata
-            source: 'imported'
-          };
-          
-          await createInventoryItem(inventoryItem);
+          await createInventoryItem(catalogRecordToInventoryPayload(item.record));
           successCount++;
         } catch (err) {
           console.error(`Error importing item ${item.name}:`, err);
@@ -392,7 +363,7 @@ export default function ImportCatalogModal({ isOpen, onClose, onImportComplete }
                 onClick={handleRefreshCatalog}
                 disabled={refreshingCatalog}
                 className="px-4 py-2 bg-green-900 hover:bg-green-700 disabled:bg-gray-600 disabled:cursor-not-allowed text-white rounded text-sm flex items-center gap-2"
-                title="Refresh catalog from backyard-hero.com"
+                title="Reload the product catalog"
               >
                 {refreshingCatalog ? 'Refreshing...' : 'Refresh Catalog'}
               </button>

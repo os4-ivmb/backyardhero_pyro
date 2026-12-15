@@ -10,11 +10,13 @@ import ShowHealthStrip from "./ShowHealthStrip";
 import ShowDetails from "./ShowDetails";
 import ManualSequenceConsole from "./ManualSequenceConsole";
 import Timeline from "../common/Timeline";
-import VideoPreviewPopup from "../common/VideoPreviewPopup";
+import { Preview, usePreviewScene } from "@/components/simulation/Simulation";
+import { useTimelineProfiles } from "@/utils/useTimelineProfiles";
+import { buildShowReceiverCueMap } from "@/util/showReceivers";
 import { Card } from "@/design";
 import { isPollableReceiver } from "@/util/receivers";
-import { parseAudioField } from "@/utils/audioTracks";
-import { isManualSequenceShow } from "@/util/showConfig";
+import { parseAudioField, totalShowAudioDuration } from "@/utils/audioTracks";
+import { isManualSequenceShow, showConfigOf } from "@/util/showConfig";
 import { applySegmentToCue } from "@/util/segments";
 
 // ---------------------------------------------------------------------------
@@ -37,7 +39,8 @@ import { applySegmentToCue } from "@/util/segments";
 
 export default function ConsolePanel() {
   const {
-    stagedShow, shows, setStagedShow, setLoadedShow, inventoryById, systemConfig,
+    stagedShow, shows, setStagedShow, setLoadedShow, inventory, inventoryById, systemConfig,
+    simulationDefault, receivers,
   } = useAppStore();
   const stateData = useStateAppStore((s) => s.stateData);
   const { isShowLoaded } = useAppMode();
@@ -54,7 +57,6 @@ export default function ConsolePanel() {
   // be indistinguishable from an audio-driven cursor update and could loop).
   const [audioSeekReq, setAudioSeekReq] = useState(null);
   const seekSeqRef = useRef(0);
-  const [vidItems, setVidItems] = useState([]);
   const [countdownSeconds, setCountdownSeconds] = useState(null);
   const [audioIsPlaying, setAudioIsPlaying] = useState(false);
   // Working show-level audio sync offset (ms). Positive = music plays
@@ -74,11 +76,6 @@ export default function ConsolePanel() {
     // operator was working on.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stagedShow?.id]);
-  // Preview-only setting: whether to pop up the YouTube video previews as
-  // cues fire during a local Play preview. Off by default so the preview
-  // doesn't autoplay videos every time the operator scrubs the show; the
-  // operator opts in via the checkbox in ShowControl.
-  const [playVideos, setPlayVideos] = useState(false);
   const lastUpdateTimeRef = useRef(null);
   const requestRef = useRef(null);
   const countdownIntervalRef = useRef(null);
@@ -198,15 +195,38 @@ export default function ConsolePanel() {
       stagedShow.audioTracks.some((t) => t?.url)) ||
     !!stagedShow?.audioFile?.url;
 
-  // Audio time → cursor + preview items (preserved).
+  const protoStatus = stateData.fw_state?.proto_handler_status || "";
+  const isLive = !!stateData.fw_state?.show_running || protoStatus.startsWith("START");
+  const canScrub = !isShowLoaded && !isLive && protoStatus !== "LOADING" && protoStatus !== "LOADED";
+  const manual = isManualSequenceShow(stagedShow);
+  const profiles = useTimelineProfiles(manual ? null : stagedShow?.items);
+  const layoutReceivers = useMemo(() => buildShowReceiverCueMap(
+    receivers && Object.keys(receivers).length ? receivers : systemConfig?.receivers,
+    stagedShow?.showReceivers,
+  ), [receivers, systemConfig?.receivers, stagedShow?.showReceivers]);
+  const simulationEnabled = showConfigOf(stagedShow).simulation3d ?? simulationDefault;
+  const scene = usePreviewScene(simulationEnabled && canScrub && !manual,
+    stagedShow?.items, layoutReceivers, stagedShow?.receiverLocations, inventory, profiles);
+  const previewEnd = Math.max(Number(stagedShow?.duration) || 0, scene?.duration || 0,
+    totalShowAudioDuration(stagedShow?.audioTracks));
+
+  useEffect(() => {
+    if (!isLive) {
+      setTimeCursor(0);
+      setIsPlaying(false);
+      setAudioSeekReq(null);
+    }
+  }, [stagedShow?.id]);
+
+  useEffect(() => {
+    if (isPlaying && !useAudioTimeRef.current && timeCursor >= previewEnd) setIsPlaying(false);
+  }, [isPlaying, timeCursor, previewEnd]);
+
+  // Preview audio owns the cursor while a track is playing.
   const handleAudioTimeUpdate = (time) => {
     if (isPlaying && hasAudio) {
       setTimeCursor(time);
       useAudioTimeRef.current = true;
-      const items = stagedShow.items
-        .filter((o) => o.startTime - 1.5 < time)
-        .sort((a, b) => a.startTime - b.startTime);
-      setVidItems(items.map((o) => ({ ...o, hide: o.startTime + o.duration < time })));
     }
   };
 
@@ -235,15 +255,12 @@ export default function ConsolePanel() {
     }
     if (!lastUpdateTimeRef.current) lastUpdateTimeRef.current = timestamp;
     const elapsed = (timestamp - lastUpdateTimeRef.current) / 1000;
-    setTimeCursor((prev) => {
-      const next = prev + elapsed;
-      const items = stagedShow.items
-        .filter((o) => o.startTime - 1.5 < next)
-        .sort((a, b) => a.startTime - b.startTime);
-      setVidItems(items.map((o) => ({ ...o, hide: o.startTime + o.duration < next })));
-      return next >= stagedShow.duration ? stagedShow.duration : next;
-    });
-    lastUpdateTimeRef.current = timestamp;
+    // The canvas interpolates between samples. Avoid re-rendering the
+    // whole console at the display refresh rate during silent playback.
+    if (elapsed >= 0.05) {
+      setTimeCursor((prev) => Math.min(prev + elapsed, previewEnd));
+      lastUpdateTimeRef.current = timestamp;
+    }
     requestRef.current = requestAnimationFrame(updateCursor);
   };
 
@@ -259,7 +276,7 @@ export default function ConsolePanel() {
     }
     return () => cancelAnimationFrame(requestRef.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, stagedShow]);
+  }, [isPlaying, stagedShow, previewEnd]);
 
   // Countdown timer for START_CONFIRMED phase.
   useEffect(() => {
@@ -305,9 +322,6 @@ export default function ConsolePanel() {
   // Scrubbing is a pre-show rehearsal tool only. Once the show is loaded or
   // running the cursor is daemon-driven, so we neither allow manual scrubbing
   // nor surface it as available.
-  const protoStatus = stateData.fw_state?.proto_handler_status || "";
-  const isLive = !!stateData.fw_state?.show_running || protoStatus.startsWith("START");
-  const canScrub = !isShowLoaded && !isLive;
   const scrubActive = scrubEnabled && canScrub;
 
   // Preview is a pre-show rehearsal tool only. If the operator leaves it
@@ -335,31 +349,25 @@ export default function ConsolePanel() {
   // Render
   // -------------------------------------------------------------------------
   if (!stagedShow?.items) return <ShowPicker />;
-  if (isManualSequenceShow(stagedShow)) return <ManualSequenceConsole key={stagedShow.id} />;
+  if (manual) return <ManualSequenceConsole key={stagedShow.id} />;
+
+  const playPreview = (play) => {
+    setIsPlaying(play);
+    if (play) {
+      setPlaySignal((n) => n + 1);
+      lastUpdateTimeRef.current = null;
+      useAudioTimeRef.current = false;
+      if (timeCursor >= previewEnd - 0.05) setTimeCursor(0);
+    }
+  };
 
   return (
     <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col gap-3">
       <ShowControl
         timeCursor={timeCursor}
-        setTimeCursor={setTimeCursor}
+        previewDuration={canScrub ? previewEnd : undefined}
         isPlaying={isPlaying}
-        setIsPlaying={(v) => {
-          setIsPlaying(v);
-          if (v) {
-            setPlaySignal((n) => n + 1);
-            // On play, let the wall-clock ticker start fresh from the current
-            // cursor (audio takes over within its window via onAudioTime).
-            lastUpdateTimeRef.current = null;
-            useAudioTimeRef.current = false;
-            // Restart from the top when there's no audio, or when the cursor
-            // is parked at the end of a finished run; otherwise resume from
-            // wherever the operator scrubbed/paused.
-            const dur = stagedShow?.duration || 0;
-            if (!hasAudio || (dur && timeCursor >= dur - 0.05)) setTimeCursor(0);
-          } else if (!hasAudio) {
-            useAudioTimeRef.current = false;
-          }
-        }}
+        setIsPlaying={playPreview}
         audioIsPlaying={audioIsPlaying}
         onAudioTimeUpdate={handleAudioTimeUpdate}
         countdownSeconds={countdownSeconds}
@@ -367,8 +375,6 @@ export default function ConsolePanel() {
         hasErrors={hasErrors}
         allReceiversOnline={allReceiversOnline}
         errors={errors}
-        playVideos={playVideos}
-        onPlayVideosChange={setPlayVideos}
         liveAudioOffsetMs={liveAudioOffsetMs}
         onLiveAudioOffsetMsChange={setLiveAudioOffsetMs}
         scrubEnabled={scrubEnabled}
@@ -380,16 +386,24 @@ export default function ConsolePanel() {
 
       <ShowHealthStrip />
 
+      {scene && (
+        <Preview scene={scene} height="clamp(260px, 40vh, 500px)"
+          time={timeCursor} duration={previewEnd} playing={isPlaying} onPlay={playPreview}
+          onSeek={(sec) => { setTimeCursor(sec); requestAudioSeek(sec); }} />
+      )}
+
       <Card padding="none" tone="neutral" className="overflow-hidden">
         <Timeline
           persistKey="console"
+          inventory={inventory}
+          firingProfiles={profiles}
           items={stagedShow.items}
           setTimeCursor={setTimeCursor}
           timeCursor={timeCursor}
           readOnly
           allowScrub={scrubActive}
           onScrubSeek={requestAudioSeek}
-          scrubMaxTime={stagedShow.duration}
+          scrubMaxTime={previewEnd}
           audioTracks={stagedShow.audioTracks}
         />
       </Card>
@@ -401,10 +415,6 @@ export default function ConsolePanel() {
         timeCursor={timeCursor}
         playSignal={playSignal}
       />
-
-      {playVideos && vidItems.length ? (
-        <VideoPreviewPopup items={vidItems} isVisible={isPlaying && vidItems.length} />
-      ) : null}
     </div>
   );
 }

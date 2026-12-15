@@ -1088,11 +1088,24 @@ class FireworkDaemon:
             return
         self._last_dongle_resync_ts = now
         port = (msg or {}).get('port')
-        print(f"Bridge reopened dongle serial ({port}); resyncing dongle state.")
         handler = getattr(self, 'protocol_handler', None)
         if not handler:
             # No handler yet -- the normal assign path will build one and its
             # __init__ already msyncs + registers receivers.
+            return
+        # A CDC reopen can preserve the dongle's OTA session. A burst of
+        # LED, clock and poll-table writes here competes with the retry
+        # for the very first bytes through the recovered port.
+        ota = getattr(handler, 'ota_driver', None)
+        if ota and ota.defer_reopen_sync(self._start_dongle_resync):
+            print(f"Bridge reopened dongle serial ({port}); deferring resync until OTA ends.")
+            return
+        print(f"Bridge reopened dongle serial ({port}); resyncing dongle state.")
+        self._start_dongle_resync()
+
+    def _start_dongle_resync(self):
+        handler = self.protocol_handler
+        if not handler:
             return
         self.led_handler.update("tx_active", TX_ACTIVE_STATE.CONNECTED.value)
         threading.Thread(

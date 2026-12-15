@@ -1779,6 +1779,12 @@ class BYHProtocolHandler:
         return results
 
     def process_serial_in(self, msg):
+        if msg.startswith("INFO: reset_reason="):
+            # The bridge also reopens after a plain USB reconnect. Preserve
+            # the boot marker in non-debug reports to tell the two apart.
+            print(f"Dongle boot: {msg}")
+            self.ota_driver.feed_event({"phase": "reboot"})
+            return True
         if(self.parent.debug_mode):
             if not (msg.startswith('OA ') or msg.startswith('ON ')
                     or msg.startswith('OS ') or msg.startswith('OP ')
@@ -1835,6 +1841,7 @@ class BYHProtocolHandler:
             #   v14: OS <attempted> <acked> <retries> <last> <bytes_acked> <phase>
             #   v15: ... <dropped>    -- # serial lines dropped due to
             #                            USB-CDC TX backpressure
+            #   dedicated v39: ... <usb_reconnects>
             # Replaces the full status JSON during OTA so the dongle's
             # ~256B USB-CDC TX ring buffer doesn't choke under a slow
             # host. We use it only as a liveness signal -- per-chunk
@@ -1849,6 +1856,7 @@ class BYHProtocolHandler:
                     'bytes':     int(parts[5]) if len(parts) > 5 else 0,
                     'phase':     int(parts[6]) if len(parts) > 6 else 0,
                     'dropped':   int(parts[7]) if len(parts) > 7 else 0,
+                    'usb_reconnects': int(parts[8]) if len(parts) > 8 else 0,
                 }
                 self.ota_driver.feed_heartbeat(hb)
             except Exception as e:

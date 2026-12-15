@@ -2,7 +2,10 @@ import importlib
 from pathlib import Path
 import socket
 import threading
+import time
 from types import SimpleNamespace
+
+import pytest
 
 
 def bridge_module(monkeypatch):
@@ -10,7 +13,8 @@ def bridge_module(monkeypatch):
     return importlib.import_module('tcp_serial_bridge')
 
 
-def test_serial_reader_backs_off_and_recovers_on_data(monkeypatch):
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_serial_reader_backs_off_and_recovers_on_data(monkeypatch, platform):
     bridge = bridge_module(monkeypatch)
     class Serial:
         is_open = True
@@ -32,10 +36,19 @@ def test_serial_reader_backs_off_and_recovers_on_data(monkeypatch):
     monkeypatch.setattr(bridge, '_tx_drops', SimpleNamespace(flush=lambda _: None))
     monkeypatch.setitem(bridge.SERIAL_CONFIG, 'link', 'usb')
     stop = Stop()
+    sleeps = []
+
+    def sleep(interval):
+        sleeps.append(interval)
+        stop.wait(interval)
+
+    monkeypatch.setattr(bridge, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
     bridge.serial_to_tcp(SimpleNamespace(sendall=sent.append), stop)
     assert stop.waits[0] == .001
     assert .005 in stop.waits
     assert stop.waits[-1] == .001
+    assert sleeps == ([.001] * stop.waits.count(.001) if platform == "win32" else [])
     assert sent == [b'x']
 
 
@@ -70,14 +83,17 @@ def _stop_after(n):
     return Stop()
 
 
-def test_write_timeout_drops_line_and_closes_handle(monkeypatch):
+@pytest.mark.parametrize("short_write", [False, True])
+def test_write_timeout_drops_line_and_closes_handle(monkeypatch, short_write):
     bridge = bridge_module(monkeypatch)
     import serial
     closed = []
 
     class Serial:
         is_open = True
-        def write(self, _):
+        def write(self, line):
+            if short_write:
+                return len(line) - 1
             raise serial.SerialTimeoutException('Write timeout')
         def close(self):
             closed.append(1)
@@ -159,7 +175,6 @@ def test_first_read_error_keeps_reader_alive(monkeypatch):
 
 def test_second_bridge_cannot_bind(monkeypatch):
     bridge = bridge_module(monkeypatch)
-    import pytest
     first = bridge.bind_tcp_server('127.0.0.1', 0)
     try:
         port = first.getsockname()[1]

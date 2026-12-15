@@ -25,6 +25,7 @@ only deals with the serial wire protocol.
 from __future__ import annotations
 
 import binascii
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -42,6 +43,11 @@ OTA_CHUNK_BYTES = 29
 # (flash_recover level 0) even after a later chunk has reached the receiver.
 NRF_USB_WINDOW = 4
 NRF_USB_MIN_FW = 15
+# BHAR-23: on Windows the v38 base stopped answering in the middle of
+# four-deep transfers. Pace each write by its reply on that USB path.
+# A single nRF command (including the base's RF retries) needs much
+# less time than a queued burst or an SX batch.
+NRF_SINGLE_ACK_TIMEOUT_S = 1.5
 # Both dongles drain serial input before their next heartbeat and status
 # checks. Let the queue empty periodically even on a very fast USB link.
 USB_DRAIN_INTERVAL = 64
@@ -279,6 +285,9 @@ class OtaFlashDriver:
         self._last_progress = 0.0
         self._stream_started = 0.0
         self._last_pong: Optional[dict] = None
+        self._last_heartbeat: Optional[dict] = None
+        self._ack_timeout = CHUNK_ACK_TIMEOUT_S
+        self._after_reopen = None
         self._remote_error: Optional[str] = None
         self._rejoined = False
         self._rx_last_chunk = -1
@@ -413,11 +422,15 @@ class OtaFlashDriver:
         # SX already batches radio packets into large serial lines. Keep it
         # and unrecognized/legacy bases on the single-command path.
         window = 1
+        ack_timeout = CHUNK_ACK_TIMEOUT_S
         if (chunk_bytes == OTA_CHUNK_BYTES and target_radio == RADIO_NRF24
                 and getattr(self.parent, "dongle_radio", None) == RADIO_NRF24
                 and getattr(self.parent, "dongle_link", "usb") == "usb"
                 and (getattr(self.parent, "dongle_fw_version", None) or 0) >= NRF_USB_MIN_FW):
-            window = NRF_USB_WINDOW
+            if sys.platform == "win32":
+                ack_timeout = min(ack_timeout, NRF_SINGLE_ACK_TIMEOUT_S)
+            else:
+                window = NRF_USB_WINDOW
 
         if expected is not None and not check_staged(expected, image_bytes):
             return False, "Staged receiver image digest changed."
@@ -440,6 +453,9 @@ class OtaFlashDriver:
             self._abort_requested = False
             self._pending_events.clear()
             self._remote_error = None
+            self._ack_timeout = ack_timeout
+            self._last_heartbeat = None
+            self._last_pong = None
             self._rejoined = False
             self._rx_last_chunk = -1
             self._last_dongle_event = time.monotonic()
@@ -501,8 +517,12 @@ class OtaFlashDriver:
                 return
             if phase == "busy" and stage == OtaPhase.PREP:
                 self._remote_error = "dongle already in OTA mode"
+            elif phase == "reboot" and stage == OtaPhase.STREAMING:
+                self._remote_error = "Dongle restarted during the transfer. Retry the update."
             elif phase == "error":
                 self._remote_error = evt.get("err") or "dongle error"
+                if self._remote_error == "stream_timeout":
+                    self._remote_error = "Dongle stopped after 30s without a new chunk confirmation (stream_timeout)."
             elif phase in ("ack", "nack"):
                 idx = evt.get("idx")
                 if stage != OtaPhase.STREAMING or idx not in self._in_flight:
@@ -527,6 +547,7 @@ class OtaFlashDriver:
         with self._lock:
             self._last_dongle_event = time.monotonic()
             if self.state.phase == OtaPhase.STREAMING:
+                self._last_heartbeat = hb
                 self.state.serial_dropped = hb.get("dropped", 0)
 
     def feed_pong(self, pong: dict):
@@ -537,12 +558,22 @@ class OtaFlashDriver:
                 self.state.serial_dropped = pong.get("dropped", 0)
             self._event_cond.notify_all()
 
+    def defer_reopen_sync(self, callback) -> bool:
+        """Coalesce bridge reopens. Keep the wire free for the OTA worker."""
+        with self._lock:
+            if self.state.phase in (OtaPhase.IDLE, OtaPhase.DONE, OtaPhase.ERROR, OtaPhase.ABORTED):
+                return False
+            self._after_reopen = callback
+            return True
+
     def _set_phase(self, phase: OtaPhase, error: Optional[str] = None):
+        after_reopen = None
         with self._lock:
             if phase in (OtaPhase.ERROR, OtaPhase.DONE, OtaPhase.ABORTED):
                 # No further sends or shared state changes after publishing
                 # a terminal phase. The next job can start immediately.
                 self._image = None
+                after_reopen, self._after_reopen = self._after_reopen, None
             self._pending_events.clear()
             self._in_flight.clear()
             self.state.phase = phase
@@ -550,6 +581,11 @@ class OtaFlashDriver:
             if error is not None:
                 self.state.error = error
         self._mark_dirty()
+        if after_reopen:
+            try:
+                after_reopen()
+            except Exception as exc:
+                print(f"OTA: post-reconnect sync failed: {exc}")
 
     def _mark_dirty(self):
         # Push a state snapshot up to the daemon's flusher so the WS
@@ -691,6 +727,10 @@ class OtaFlashDriver:
             except Exception as exc:
                 print(f"OTA: flash_abort failed: {exc}")
         state = self.snapshot()
+        if state["phase"] == "streaming":
+            print(f"OTA: last heartbeat={self._last_heartbeat}, last pong={self._last_pong}, "
+                  f"seconds since reply={time.monotonic() - self._last_dongle_event:.2f}, "
+                  f"since progress={time.monotonic() - self._last_progress:.2f}")
         print(f"OTA: {state['target_ident']} {state['phase']} stopped at "
               f"{state['chunks_acked']}/{state['total_chunks']} chunks, "
               f"retries={state['chunks_retried']} serial_dropped={state['serial_dropped']}: {reason}")
@@ -728,7 +768,7 @@ class OtaFlashDriver:
                     print(f"OTA: chunk {idx} recovery level={level}, pong={pong}")
                     self._send(f"flash_recover {idx} {level}")
 
-            evt = self._next_event(CHUNK_ACK_TIMEOUT_S, idx, detect_gap=attempt == 0)
+            evt = self._next_event(self._ack_timeout, idx, detect_gap=attempt == 0)
             if evt and evt["phase"] == "ack":
                 with self._lock:
                     del self._in_flight[idx]
@@ -748,7 +788,14 @@ class OtaFlashDriver:
                 if 0 <= last < idx:
                     self._rx_last_chunk = last
 
-            replay = attempt == 0 and evt is None and self.state.chunks_sent > idx + 1
+            # A window can produce ON i followed by OA i+1..i+3. Sending
+            # the old data again only gets the receiver's *latest* index.
+            # Ask for OA i explicitly, even if the first reply was a NACK.
+            with self._lock:
+                replay = (attempt == 0 and self.state.chunks_sent > idx + 1
+                          and (evt is None or any(
+                              reply and reply["phase"] == "ack"
+                              for later, reply in self._in_flight.items() if later > idx)))
             print(f"OTA: chunk {idx}, attempt {attempt + 1}/{CHUNK_HOST_RETRIES}, "
                   f"serial_dropped={self.state.serial_dropped}, reply={evt or 'missing'}")
             self._mark_dirty()

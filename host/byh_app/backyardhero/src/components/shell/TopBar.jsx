@@ -8,8 +8,8 @@ import ModeBadge from "./ModeBadge";
 // danger state is communicated through the mode badge + armed rail, not by
 // hiding navigation out from under the operator.
 //
-// We deliberately use icons + labels (not icon-only) — icon-only is one of
-// the call-outs in the design brief. Text scales down before icons disappear.
+// Size the tabs to the space left by the mode badge and account controls.
+// Keep labels visible as the bar contracts so it doesn't widen the main pane.
 export default function TopBar({
   tabs,
   currentTab,
@@ -47,7 +47,7 @@ export default function TopBar({
         <ModeBadge mode={mode} size="md" />
       </div>
 
-      <nav className="flex items-stretch flex-1 min-w-0 ml-2" role="tablist">
+      <nav className="flex items-stretch flex-1 min-w-0 ml-2 [container-type:inline-size]" role="tablist">
         {visibleTabs.map((tab) => {
           const active = tab.key === currentTab;
           return (
@@ -58,14 +58,14 @@ export default function TopBar({
               onClick={() => onTabChange(tab.key)}
               className={cn(
                 "relative inline-flex items-center gap-2 px-3 h-full text-sm font-medium transition-colors",
-                "border-b-2",
+                "border-b-2 [@container(max-width:560px)]:px-1.5 [@container(max-width:480px)]:text-xs",
                 active
                   ? "text-fg-primary border-accent"
                   : "text-fg-muted border-transparent hover:text-fg-secondary"
               )}
             >
-              <span className="text-base">{tab.icon}</span>
-              <span className="hidden md:inline">{tab.label}</span>
+              <span className="text-base [@container(max-width:720px)]:hidden">{tab.icon}</span>
+              <span>{tab.label}</span>
               {tab.badge ? (
                 <span className="ml-1 px-1.5 py-0.5 text-2xs rounded-sm bg-accent-muted text-accent-fg">
                   {tab.badge}

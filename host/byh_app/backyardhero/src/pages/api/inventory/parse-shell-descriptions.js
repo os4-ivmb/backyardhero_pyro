@@ -29,10 +29,13 @@ Each description should be parsed into an object with:
 - effects: array of effect names from the list below (use underscores, not spaces). Extract ALL effects mentioned in the description and map them to the most appropriate type from the available list. Be thorough and don't miss any effects.
 
 AVAILABLE EFFECT TYPES (choose the most appropriate from this list):
-PEONY, CHRYSANTHEMUM, BROCADE, BROCADE_CROWN, WILLOW, KAMURO, PALM, HORSETAIL, CURTAIN, WATERFALL, RING, DOUBLE_RING, TRIPLE_RING, PATTERN, GEOMETRIC, SHAPE, HEART, LETTER, LOGO, DOUBLE_BREAK, TRIPLE_BREAK, MULTI_BREAK, TIME_BREAK, DELAYED_BREAK, CRACKLE, DRAGON_EGG, MICRO_CRACKLE, BROKEN, DIRTY, IRREGULAR, COMET, RISING_TAIL, FALLING_TAIL, SPINNER, TOURBILLON, SWIRL, STROBE, GLITTER, TIME_RAIN, COLOR_CHANGE, FLASH, NISHIKI, NISHIKI_WILLOW, NISHIKI_KAMURO, NISHIKI_BROCADE, COCONUT, MEATBALL, CHUNKY, SALUTE, REPORT, CROWN, HALO, GHOST, SMOKE, TAIL, DAHLIA, WAVE, WHISTLING
+PEONY, CHRYSANTHEMUM, BROCADE, BROCADE_CROWN, WILLOW, KAMURO, PALM, HORSETAIL, CURTAIN, WATERFALL, RING, DOUBLE_RING, TRIPLE_RING, PATTERN, GEOMETRIC, SHAPE, HEART, LETTER, LOGO, DOUBLE_BREAK, TRIPLE_BREAK, MULTI_BREAK, TIME_BREAK, DELAYED_BREAK, CRACKLE, DRAGON_EGG, MICRO_CRACKLE, BROKEN, DIRTY, IRREGULAR, COMET, CROSSETTE, RISING_TAIL, FALLING_TAIL, SPINNER, TOURBILLON, SWIRL, STROBE, GLITTER, TIME_RAIN, COLOR_CHANGE, FLASH, NISHIKI, NISHIKI_WILLOW, NISHIKI_KAMURO, NISHIKI_BROCADE, COCONUT, MEATBALL, CHUNKY, SALUTE, REPORT, CROWN, HALO, GHOST, FISH, SMOKE, TAIL, DAHLIA, WAVE, WHISTLING
 
 Use your best judgment to map effects from the description to the most appropriate type from the list above. Be flexible and creative in your mapping - if a description mentions an effect that could map to multiple types, choose the one that best fits. Some general guidance (but feel free to deviate if it makes more sense):
 - Peony-like effects (peony, pearls, dahlia, plum blossoms) -> typically PEONY or DAHLIA
+- Fish or swimming snakes -> FISH
+- Crossettes, crosettes or splitting comets -> CROSSETTE
+- Horsetails or horse tails -> HORSETAIL
 - Brocade effects -> BROCADE or BROCADE_CROWN
 - Palm effects -> PALM or COCONUT
 - Strobes/strobe effects -> STROBE (distinct from crackle)

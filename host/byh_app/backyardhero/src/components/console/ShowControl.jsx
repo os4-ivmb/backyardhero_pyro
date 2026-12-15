@@ -481,13 +481,12 @@ function CountdownDisplay({ seconds }) {
 }
 
 export default function ShowControl({
-  timeCursor, setTimeCursor,
+  timeCursor, previewDuration,
   isPlaying, setIsPlaying,
   audioIsPlaying, onAudioTimeUpdate,
   countdownSeconds,
   isReadyToFire, hasErrors, allReceiversOnline,
   errors,
-  playVideos, onPlayVideosChange,
   // Show-level audio sync offset (ms). Owned by ConsolePanel so the
   // sst-based start scheduler can read it directly; ShowControl just
   // exposes the scrubber UI. Convention: positive = music starts
@@ -835,7 +834,7 @@ export default function ShowControl({
   // ---------------------------------------------------------------------
   // Render
   // ---------------------------------------------------------------------
-  const previewDisabled = isShowLoaded || isLive;
+  const previewDisabled = !canScrub;
 
   return (
     <Card
@@ -963,24 +962,6 @@ export default function ShowControl({
           <label
             className={cn(
               "inline-flex items-center gap-1.5 text-xs select-none",
-              previewDisabled
-                ? "text-fg-muted cursor-not-allowed"
-                : "text-fg-secondary cursor-pointer"
-            )}
-            title="Pop up YouTube previews as cues fire during preview playback"
-          >
-            <input
-              type="checkbox"
-              className="cursor-inherit"
-              checked={!!playVideos}
-              disabled={previewDisabled}
-              onChange={(e) => onPlayVideosChange?.(e.target.checked)}
-            />
-            Play videos
-          </label>
-          <label
-            className={cn(
-              "inline-flex items-center gap-1.5 text-xs select-none",
               !canScrub
                 ? "text-fg-muted cursor-not-allowed"
                 : "text-fg-secondary cursor-pointer"
@@ -1008,7 +989,7 @@ export default function ShowControl({
             label="Cursor"
             size="sm"
             numeric
-            value={`${formatTime(timeCursor)} / ${formatTime(stagedShow?.duration || 0)}`}
+            value={`${formatTime(timeCursor)} / ${formatTime(previewDuration ?? stagedShow?.duration ?? 0)}`}
           />
         </div>
       </div>

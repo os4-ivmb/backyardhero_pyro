@@ -810,7 +810,13 @@ def serial_to_tcp(client, stop):
                     last_rx = time.monotonic()
                     continue
                 empty_polls += 1
-                stop.wait(0.005 if empty_polls >= 50 else POLL_INTERVAL_S)
+                if sys.platform == "win32" and empty_polls < 50:
+                    # The desktop's Python 3.11+ sleep uses a high-resolution
+                    # timer on Windows. Event.wait(1 ms) can cost a full
+                    # scheduler tick per USB round trip when pacing by ACK.
+                    time.sleep(POLL_INTERVAL_S)
+                else:
+                    stop.wait(0.005 if empty_polls >= 50 else POLL_INTERVAL_S)
     except Exception as e:
         print(f"Error in serial_to_tcp: {e}")
 
@@ -871,7 +877,10 @@ def tcp_to_serial(client, stop):
                     try:
                         with serial_lock:
                             if serial_conn and serial_conn.is_open:
-                                serial_conn.write(out)
+                                # pySerial on Windows can return a short
+                                # count on cancelled I/O without raising.
+                                if serial_conn.write(out) != len(out):
+                                    raise serial.SerialTimeoutException("short serial write")
                             else:
                                 # Race: closed by serial_to_tcp between
                                 # the outer check and lock acquisition.

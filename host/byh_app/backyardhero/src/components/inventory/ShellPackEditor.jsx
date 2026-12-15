@@ -35,6 +35,7 @@ const EFFECT_OPTIONS = [
   'DIRTY',
   'IRREGULAR',
   'COMET',
+  'CROSSETTE',
   'RISING_TAIL',
   'FALLING_TAIL',
   'SPINNER',
@@ -57,6 +58,9 @@ const EFFECT_OPTIONS = [
   'CROWN',
   'HALO',
   'GHOST',
+  'GHOST_RING',
+  'FISH',
+  'MINE',
   'SMOKE',
   'TAIL',
   'DAHLIA',
@@ -158,8 +162,14 @@ const EFFECT_ROOTS = {
   'dragon egg': 'DRAGON_EGG',
   // Comet
   'comet': 'COMET',
+  'crossette': 'CROSSETTE',
+  'crosette': 'CROSSETTE',
   // Ghost
   'ghost': 'GHOST',
+  'ghost ring': 'GHOST_RING',
+  'fish': 'FISH',
+  'swimming snake': 'FISH',
+  'mine': 'MINE',
   // Smoke
   'smoke': 'SMOKE',
   // Tail
@@ -196,6 +206,7 @@ const EFFECT_ROOTS = {
   'delayed break': 'DELAYED_BREAK',
   // Horsetail
   'horsetail': 'HORSETAIL',
+  'horse tail': 'HORSETAIL',
   // Curtain
   'curtain': 'CURTAIN',
   // Waterfall
@@ -259,7 +270,8 @@ export default function ShellPackEditor({ isOpen, onClose, item }) {
             number: index + 1,
             description: shell.description || '',
             colors: shell.colors || [],
-            effects: shell.effects || []
+            effects: shell.effects || [],
+            simulation3d: shell.simulation3d
           }));
           setShells(loadedShells);
           setShellCount(loadedShells.length);
@@ -637,7 +649,8 @@ export default function ShellPackEditor({ isOpen, onClose, item }) {
           number: index + 1,
           description: shell.description || '',
           colors: shell.colors,
-          effects: shell.effects
+          effects: shell.effects,
+          simulation3d: shell.simulation3d
         }))
       };
 

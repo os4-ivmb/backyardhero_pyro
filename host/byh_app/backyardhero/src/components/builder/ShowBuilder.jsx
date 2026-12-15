@@ -1,7 +1,9 @@
+import { Preview, usePreviewScene, usePreviewClock } from "@/components/simulation/Simulation";
 import { rememberDraft, forgetDraft, recoverDraft } from "@/util/localDraft.mjs";
 import React, { useEffect, useState, useRef, useMemo } from "react";
 import axios from "axios";
 import {
+  FiBox,
   FiPlay,
   FiPause,
   FiRotateCcw,
@@ -30,7 +32,7 @@ import FusedItemLineBuilderModal from "./FusedItemLineBuilderModal";
 import ShowTargetGrid from "./ShowTargetGrid";
 import ShowReceiverModal from "./ShowReceiverModal";
 import ShowStateHeader from "./ShowStateHeader";
-import VideoPreviewPopup from "../common/VideoPreviewPopup";
+import { useTimelineProfiles } from "@/utils/useTimelineProfiles";
 import { asyncPrompt, asyncConfirm, asyncAlert } from "../common/AsyncPrompt";
 import SpatialLayoutMap from "./SpatialLayoutMap";
 import RacksTab from "./RacksTab";
@@ -92,7 +94,7 @@ import {
   highestUsedCueForReceiver,
   isBilusocnEntry,
   itemsCountForReceiver,
-  materializeReceiversForShow,
+  buildShowReceiverCueMap,
   verifyShowReceivers,
 } from "@/util/showReceivers";
 
@@ -2602,6 +2604,7 @@ const AudioWaveform = ({
   tracks,                   // full list of tracks in the show
   activeTrackId,            // id of the active track
   localTime,                // controlled local-time within the active track
+  silentPreview,
   isPlaying,                // controlled play/pause state (whole-show level)
   onLocalTimeUpdate,        // (localSec) => void
   onPlayChange,             // (playing: boolean) => void
@@ -2869,10 +2872,10 @@ const AudioWaveform = ({
           key={t.id}
           track={t}
           isActive={t.id === activeTrackId}
-          isPlayingShow={!!isPlaying}
-          localTime={t.id === activeTrackId ? localTime : 0}
+          isPlayingShow={!!isPlaying && !silentPreview}
+          localTime={t.id === activeTrackId ? (silentPreview ? t.durationSec : localTime) : 0}
           onLocalTimeUpdate={onLocalTimeUpdate}
-          onPlayChange={onPlayChange}
+          onPlayChange={silentPreview ? undefined : onPlayChange}
           onTrackEnded={onTrackEnded}
           onTrackReady={handleTrackReady}
           onTrackUnready={handleTrackUnready}
@@ -3617,6 +3620,7 @@ const WarningCountBadge = ({ count }) => (
 const ShowBuilder = (props) => {
   const {
     systemConfig,
+    simulationDefault,
     receivers,
     inventory,
     inventoryById,
@@ -3689,11 +3693,6 @@ const ShowBuilder = (props) => {
   const [isChainTimingModalOpen, setIsChainTimingModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState(null);
-  const [isPopupVisible, setPopupVisible] = useState(false);
-  // Set right before a programmatic selection change (e.g. saving an edit) that
-  // should NOT auto-open the YouTube preview popup. The selection effect
-  // consumes and clears it.
-  const suppressVideoPopupRef = useRef(false);
   // Multi-track audio. The canonical list of tracks for the show; each
   // entry has its own URL, BPM, duration, etc. Tracks play sequentially
   // back-to-back with no gap. The "active" track is the one shown in
@@ -3748,11 +3747,6 @@ const ShowBuilder = (props) => {
   // Overflow menu holding the secondary "Tools" tabs (Test Show Builder, History, Controls)
   // so they don't crowd the primary authoring tabs. Purely local UI state.
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
-  // When on, selecting a cue that has a YouTube link auto-opens the floating
-  // video preview. Off by default -- operators found the unprompted popup
-  // intrusive; the preview can still be brought back via this toggle (Tools
-  // menu). Persisted so the choice sticks across sessions.
-  const [autoPreviewVideo, setAutoPreviewVideo] = usePersistentState("byh.editor.autoPreviewVideo", false);
   // Audio panel: collapse the full waveform / BPM editor down to a compact
   // transport (play / pause / restart over the waveform) to give the timeline
   // more room. The track tabs stay visible either way.
@@ -3982,15 +3976,9 @@ const ShowBuilder = (props) => {
     return out;
   }, [showReceivers, activeReceivers]);
 
-  // "All receivers in this show" view, including synthesized ephemeral
-  // rows for Bilusocn zones. Used by surfaces that need to render or
-  // address every cue target (e.g. spatial layout map, future grid
-  // overlays). Native entries pass through `activeReceivers` unchanged;
-  // each Bilusocn entry contributes 3 ephemeral 4-cue rows (1-4, 5-8,
-  // 9-12) tiling the zone. The same shape the daemon synthesizes
-  // server-side at stage time.
-  const materializedReceivers = useMemo(
-    () => materializeReceiversForShow(activeReceivers, showReceivers),
+  // Both views must resolve the same pins, including offline show receivers.
+  const layoutReceivers = useMemo(
+    () => buildShowReceiverCueMap(activeReceivers, showReceivers),
     [activeReceivers, showReceivers],
   );
 
@@ -4011,6 +3999,18 @@ const ShowBuilder = (props) => {
     [showMetadata.showConfig]
   );
   const isSequence = showConfig.showType === SHOW_TYPE_MANUAL_SEQUENCE;
+  const simulationEnabled = (showConfig.simulation3d ?? simulationDefault) && !isSequence;
+  const showPreview = simulationEnabled && activeTab === "simulation" && !tabsCollapsed;
+  const profiles = useTimelineProfiles(isSequence ? null : items);
+  const scene = usePreviewScene(showPreview, items, layoutReceivers, receiverLocations, inventory, profiles);
+  const previewEnd = Math.max(totalAudioDuration, scene?.duration || 0);
+  const outsideAudio = !activeTrack?.url || (totalAudioDuration > 0 && audioCurrentTime >= totalAudioDuration);
+  const silentPreview = !!scene && outsideAudio;
+  usePreviewClock(silentPreview && isAudioPlaying, audioCurrentTime, previewEnd, setAudioCurrentTime, setIsAudioPlaying);
+  useEffect(() => {
+    if (isSequence || (!showPreview && outsideAudio)) setIsAudioPlaying(false);
+    if (showMetadata.id && !simulationEnabled && activeTab === "simulation") setActiveTab("showdetails");
+  }, [showPreview, outsideAudio, isSequence, showMetadata.id, simulationEnabled, activeTab, setActiveTab]);
   const sequenceSteps = useMemo(
     () => groupItemsIntoSteps(showConfig.steps, items),
     [showConfig.steps, items]
@@ -4556,23 +4556,6 @@ const ShowBuilder = (props) => {
     setAddItemInsertMode(false);
   };
 
-  useEffect(() => {
-    if (selectedItem) {
-      // Skip the auto-preview when the selection changed because the user just
-      // saved an edit -- popping the video on every save is jarring.
-      if (suppressVideoPopupRef.current) {
-        suppressVideoPopupRef.current = false;
-        return;
-      }
-      // Only auto-open when the operator has opted in (Tools > Auto-preview).
-      // Reads the latest value: this effect only re-runs on selection change,
-      // so flipping the toggle never pops the video on its own.
-      if (autoPreviewVideo && selectedItem.youtube_link) {
-        setPopupVisible(true);
-      }
-    }
-  }, [selectedItem]);
-
   const handleItemSelect = (item, isMultiSelect) => {
     if (isMultiSelect) {
       // Locked cues can't join a multi-selection (they can't be multi-dragged);
@@ -4609,14 +4592,6 @@ const ShowBuilder = (props) => {
     const unlocked = (itemsToSelect || []).filter((it) => it && !it.locked);
     setSelectedItem(false);
     setSelectedItems(unlocked);
-  };
-
-  // Explicit "Preview video" from the cue context menu: select the cue and open
-  // the floating preview regardless of the auto-preview toggle.
-  const handlePreviewItem = (item) => {
-    if (!item) return;
-    handleItemSelect(item, false);
-    setPopupVisible(true);
   };
 
   const handleChainTiming = () => {
@@ -4811,9 +4786,6 @@ const ShowBuilder = (props) => {
           : it
       )
     );
-    // Keep the panel in sync with the edited values, but don't let this
-    // programmatic re-selection trigger the YouTube preview popup.
-    suppressVideoPopupRef.current = true;
     setSelectedItem(updated);
   };
 
@@ -5016,7 +4988,9 @@ const ShowBuilder = (props) => {
     }
   };
 
+  const previewFinished = !!scene && audioCurrentTime >= previewEnd;
   const handleAudioPlayChange = (playing) => {
+    if (playing && previewFinished) handleShowCursorChange(0);
     setIsAudioPlaying(!!playing);
   };
 
@@ -5048,13 +5022,13 @@ const ShowBuilder = (props) => {
       ) {
         return;
       }
-      if (!audioTracks || audioTracks.length === 0 || isSequence) return;
+      if (isSequence || (!audioTracks.length && !scene?.duration)) return;
       e.preventDefault();
-      setIsAudioPlaying((v) => !v);
+      handleAudioPlayChange(!isAudioPlaying);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [audioTracks, isSequence]);
+  }, [audioTracks, activeTrackId, isSequence, scene, isAudioPlaying, previewFinished]);
 
   // Local-time emit from the active track's wavesurfer -> show-time.
   const handleLocalTimeUpdate = (localSec) => {
@@ -5082,7 +5056,8 @@ const ShowBuilder = (props) => {
     if (activeTrackIndex < 0) return;
     const nextIdx = activeTrackIndex + 1;
     if (nextIdx >= audioTracks.length) {
-      setIsAudioPlaying(false);
+      if (scene && previewEnd > totalAudioDuration) setAudioCurrentTime(totalAudioDuration);
+      else setIsAudioPlaying(false);
       return;
     }
     setActiveTrackId(audioTracks[nextIdx].id);
@@ -5471,36 +5446,18 @@ const ShowBuilder = (props) => {
     };
   }, []);
 
-  // Save receiver locations to show data
+  // Save the same snapshot as the editor. Sending the old staged show
+  // with just new coordinates could undo a pending simulation setting or
+  // leave the console preview using an earlier version of the layout.
   const saveReceiverLocations = async () => {
-    if (!stagedShow.id) {
+    if (!showMetadata.id) {
       await asyncAlert("Please save the show first before saving receiver locations.");
       return;
     }
-
-    try {
-      // Rebuild the full audio blob from the staged tracks so this partial
-      // save doesn't clobber a multi-track show down to its first track --
-      // the API persists whatever `audioFile` we send as the show's entire
-      // `audio_file` column.
-      const audioBlob = Array.isArray(stagedShow.audioTracks) && stagedShow.audioTracks.length
-        ? audioFieldFromShow({
-            tracks: stagedShow.audioTracks,
-            audioOffsetMs: stagedShow.audioOffsetMs,
-          })
-        : (stagedShow.audioFile || null);
-      const updatedShowData = {
-        ...stagedShow,
-        audioFile: audioBlob,
-        receiver_locations: JSON.stringify(receiverLocations)
-      };
-      
-      const result = await updateShow(stagedShow.id, updatedShowData);
-      if (!result?.ok) throw new Error(result?.error || "Location save failed");
-      await asyncAlert("Receiver locations saved successfully!");
-    } catch (error) {
-      console.error('Failed to save receiver locations:', error);
-      await asyncAlert("Failed to save receiver locations. Please try again.");
+    const result = await handleSaveShow({ silent: true });
+    if (result.ok) showToast("Receiver locations saved", "ok");
+    else if (result.reason !== "in-flight") {
+      await asyncAlert("Couldn’t save receiver locations. Save the show and try again.");
     }
   };
 
@@ -5709,6 +5666,7 @@ const ShowBuilder = (props) => {
                 activeTrackId={activeTrackId}
                 localTime={activeLocalTime}
                 isPlaying={isAudioPlaying}
+                silentPreview={silentPreview}
                 compact={audioCompact}
                 onLocalTimeUpdate={handleLocalTimeUpdate}
                 onPlayChange={handleAudioPlayChange}
@@ -5788,6 +5746,13 @@ const ShowBuilder = (props) => {
               ) : (
               <Timeline
                 persistKey="editor"
+                inventory={inventory}
+                firingProfiles={profiles}
+                onPreview={simulationEnabled ? (cue) => {
+                  setTabsCollapsed(false);
+                  handleTabChange("simulation");
+                  handleShowCursorChange(Number(cue.startTime) || 0);
+                } : undefined}
                 items={items}
                 setItems={setItems}
                 openAddModal={openAddModal}
@@ -5799,9 +5764,6 @@ const ShowBuilder = (props) => {
                 selectedItem={selectedItem}
                 selectedItems={selectedItems}
                 onItemSelect={handleItemSelect}
-                onPreview={handlePreviewItem}
-                autoPreviewVideo={autoPreviewVideo}
-                setAutoPreviewVideo={setAutoPreviewVideo}
                 onSelectItems={handleSelectItems}
                 onChainSelected={handleChainTiming}
                 clearSelection={clearSelection}
@@ -5965,6 +5927,7 @@ const ShowBuilder = (props) => {
                   { key: "racks", label: "Racks", Icon: FiGrid },
                   { key: "inventory", label: "Inventory", Icon: FiPackage },
                   { key: "layout", label: "Show Layout", Icon: FiMap },
+                  ...(simulationEnabled ? [{ key: "simulation", label: "3D Preview", Icon: FiBox }] : []),
                 ].map(({ key, label, Icon }) => {
                   const isActive = activeTab === key && !tabsCollapsed;
                   return (
@@ -6136,6 +6099,8 @@ const ShowBuilder = (props) => {
                   onShowTypeChange={handleShowTypeChange}
                   onFireKeyChange={handleFireKeyChange}
                   onBeatSyncFlashesChange={handleBeatSyncFlashesChange}
+                  simulationDefault={simulationDefault}
+                  onSimulationChange={(simulation3d) => updateShowConfig((cfg) => ({ ...cfg, simulation3d }))}
                   audioTracks={audioTracks}
                 />
               )}
@@ -6188,9 +6153,15 @@ const ShowBuilder = (props) => {
                 />
               )}
               
+              {scene && (
+                <Preview scene={scene} time={audioCurrentTime} duration={previewEnd}
+                  playing={isAudioPlaying} onPlay={handleAudioPlayChange}
+                  onSeek={handleShowCursorChange} height="max(100%, 190px)" />
+              )}
+
               {activeTab === "layout" && (
                 <SpatialLayoutMap
-                  receivers={activeReceivers}
+                  receivers={layoutReceivers}
                   items={items}
                   receiverLocations={receiverLocations}
                   setReceiverLocations={setReceiverLocations}
@@ -6263,15 +6234,6 @@ const ShowBuilder = (props) => {
             availableDevices={availableDevices}
             receiverLabels={receiverLabels}
           />
-          {selectedItem ? (
-            <VideoPreviewPopup
-              items={[selectedItem]}
-              isVisible={isPopupVisible}
-              onClose={() => setPopupVisible(false)}
-            />
-          ) : (
-            ""
-          )}
           <ShowReceiverModal
             isOpen={isReceiverModalOpen}
             onClose={closeReceiverModal}
@@ -6314,6 +6276,7 @@ const ShowBuilder = (props) => {
           {/* Inline inventory add/edit form (reused from the Inventory page)
               so stock can be added or edited without leaving the editor. */}
           <AddInventoryForm
+            simulationEnabled={simulationEnabled}
             showNewItem={inventoryAddOpen}
             activeItem={inventoryEditItem}
             addItemFnc={handleSaveInventoryItem}

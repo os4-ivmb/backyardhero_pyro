@@ -406,9 +406,11 @@ function SingleReceiver({
         </div>
       )}
 
-      {/* Receiver Header */}
-      <div className="flex items-center justify-between">
-        <h2 className="text-lg font-semibold flex items-center gap-2">
+      {/* With an update, keep the badge and status together below the name. */}
+      <div className="flex flex-wrap items-center gap-1">
+        <h2
+          className={`flex flex-wrap items-baseline gap-x-2 text-lg font-semibold [overflow-wrap:anywhere] ${fwUpdateAvailable ? 'w-full' : ''}`}
+        >
           {receiverLabel ? (
             <>
               <span>{receiverLabel}</span>
@@ -417,18 +419,19 @@ function SingleReceiver({
           ) : (
             <span>{rcv_name}</span>
           )}
-          {fwUpdateAvailable && (
-            <span
-              className="inline-flex items-center rounded-sm border border-warn/40 bg-warn-bg/60 px-1.5 py-0.5 text-2xs font-medium uppercase tracking-wider text-warn-fg"
-              title={`Firmware v${latestReceiverVersion} available (running v${receiver.fw_version}). Update via OTA in Settings → Flash.`}
-            >
-              Update v{latestReceiverVersion}
-            </span>
-          )}
         </h2>
 
+        {fwUpdateAvailable && (
+          <span
+            className="shrink-0 whitespace-nowrap rounded-sm border border-warn/40 bg-warn-bg/60 px-1.5 py-0.5 text-2xs font-medium uppercase tracking-wider text-warn-fg"
+            title={`Firmware v${latestReceiverVersion} available (running v${receiver.fw_version}). Update via OTA in Settings → Flash.`}
+          >
+            Update v{latestReceiverVersion}
+          </span>
+        )}
+
         {isConnectionGood ? (
-        <div className="flex items-center gap-2.5">
+        <div className="ml-auto flex shrink-0 items-center gap-2">
           <span className="flex items-center gap-0.5">
             <BatteryIcon className={batteryClass} />
             <span className="text-xs text-gray-400 tabular-nums">
@@ -491,7 +494,7 @@ function SingleReceiver({
           )}
         </div>
         ):(
-          <div className="text-red-400 text-sm flex items-center gap-2 ">
+          <div className="ml-auto whitespace-nowrap text-sm text-red-400">
             {receiver.type && receiver.type[0] == 'B'
               ? ''
               : (!isEnabled ? 'Disabled' : ignored ? <span className="text-amber-400">Ignored</span> : 'Not Connected')}

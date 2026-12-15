@@ -20,11 +20,13 @@ class OtaRecoveryTests(unittest.TestCase):
         for sketch in ("os4_dongle/os4_dongle.ino", "byh_omni/omni_dongle.cpp"):
             with self.subTest(sketch=sketch), tempfile.TemporaryDirectory() as directory:
                 source = (DEVICES / sketch).read_text()
-                limits = re.findall(r"^#define OTA_(?:PROGRESS_TIMEOUT_MS|USB_TX_STALL_RESTART_MS) .+",
+                limits = re.findall(r"^#define OTA_(?:PROGRESS_TIMEOUT_MS|USB_\w+_MS) .+",
                                     source, re.M)
                 names = ("otaWriteSpace otaWriteJson otaEmitLineNonBlocking serviceUsbTxStallWatchdog "
                          "otaNoteProgress emitOtaAckCompact sendPreparedOtaDataFrame "
                          "abortOtaSession serviceOtaProgressTimeout pruneInactiveReceivers hexNyb parseHexBlobC handleFlashDataC")
+                if sketch.startswith("os4_dongle/"):
+                    names += " serviceOtaUsbRecovery"
                 code = "\n".join([STUBS, *limits, *(handler(source, name) for name in names.split()), TEST])
                 binary = Path(directory) / "test"
                 subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-o", binary],
@@ -44,6 +46,8 @@ STUBS = r"""
 struct { bool hubMode = false; } dcfg;
 struct {
   int room = 64;
+  int pending = 0;
+  int available() { return pending; }
   bool connected = true;
   bool drain = true;
   std::string written;
@@ -67,6 +71,12 @@ uint32_t millis() { return tick; }
 void delay(uint32_t n) { tick += n; }
 void yield() {}
 void esp_restart() { ++resets; }
+uint32_t otaLastTransferMs, disconnects, connects;
+uint16_t serialBufferIndex, otaUsbReconnects;
+bool otaUsbRetried, mounted = true;
+bool tud_mounted() { return mounted; }
+bool tud_disconnect() { ++disconnects; return true; }
+bool tud_connect() { ++connects; return true; }
 size_t otaBlockedWriteSize;
 bool otaActive=true, otaPollGrace, otaPartialLine;
 uint8_t otaPhase=1, otaLastFrame[32], otaLastFrameLen;
@@ -85,6 +95,7 @@ struct OtaAbortMessage { uint8_t type; };
 struct ReceiverOtaStatusMessage { uint8_t state, errorCode; uint16_t lastChunk; uint32_t bytesReceived; };
 int sends, aborts;
 bool sendOtaFrame(const void* payload, uint8_t len, ReceiverOtaStatusMessage* ack, bool* got) {
+  otaLastTransferMs = millis();
   if (len == 1) { assert(*(const uint8_t*)payload == OTA_ABORT); ++aborts; return false; }
   ++sends;
   *got = true;
@@ -153,9 +164,61 @@ int main() {
     assert(otaActive && numReceivers == 2 && otaChunksAcked == idx + 1);
   }
   assert(!resets && sends == otaTotalChunks);
+#ifdef OTA_USB_REQUEST_GAP_MS
+  // BHAR-23: an open COM port can stop carrying requests even while
+  // heartbeats still fit. Leave ordinary RF retries and rejoin alone.
+  tick = otaProgressMs = UINT32_MAX - 500;
+  tick += 10000;
+  otaLastTransferMs = tick;
+  serviceOtaUsbRecovery(); assert(!disconnects);
+  tick += OTA_USB_REQUEST_GAP_MS - 1;
+  serviceOtaUsbRecovery(); assert(!disconnects);
+  ++tick;
+  otaPhase = 2; serviceOtaUsbRecovery(); assert(!disconnects);
+  otaPhase = 1; mounted = false; serviceOtaUsbRecovery(); assert(!disconnects);
+  mounted = true; Serial.pending = 1; serviceOtaUsbRecovery(); assert(!disconnects);
+  Serial.pending = 0; serialBufferIndex = 42;
+  serviceOtaUsbRecovery();
+  assert(otaActive && !resets && disconnects == 1 && connects == 1);
+  assert(!serialBufferIndex && otaPartialLine && otaUsbReconnects == 1);
+  assert(otaChunksAcked == otaTotalChunks && otaProgressMs == UINT32_MAX - 500);
+  serviceOtaUsbRecovery(); assert(disconnects == 1);
+
+  // A failed USB ACK at the reported chunk must be recoverable without
+  // re-sending the frame to the receiver or buying another 30 seconds.
+  otaChunksAcked = 8351;
+  Serial.room = 0;
+  assert(sendPreparedOtaDataFrame(8351, data, sizeof(data)));
+  assert(!otaUsbRetried && otaBlockedWriteSize);
+  uint32_t progress = otaProgressMs;
+  tick += OTA_USB_TX_RECONNECT_MS - 1;
+  serviceOtaUsbRecovery(); assert(disconnects == 1);
+  ++tick; Serial.room = 64; serviceOtaUsbRecovery(); assert(disconnects == 1);
+  Serial.room = 0; serviceOtaUsbRecovery();
+  assert(connects == 2 && disconnects == 2 && !resets);
+  Serial.room = 64;
+  assert(sendPreparedOtaDataFrame(8351, data, sizeof(data)));
+  assert(sends == otaTotalChunks + 1 && otaChunksAcked == 8352);
+  assert(otaProgressMs == progress && otaUsbRetried);
+  assert(Serial.written.find("\nOA 8351 2 242208 0\n") != std::string::npos);
+
+  // Successful local writes don't prove the host received the ACK.
+  // Keep replaying it without advancing either deadline.
+  assert(sendPreparedOtaDataFrame(8352, data, sizeof(data)));
+  progress = tick;
+  for (int i = 0; i < 10; ++i) {
+    tick += 1000;
+    assert(sendPreparedOtaDataFrame(8352, data, sizeof(data)));
+    serviceOtaUsbRecovery();
+    assert(disconnects == (i < 7 ? 2 : 3));
+  }
+  assert(otaProgressMs == progress && sends == otaTotalChunks + 2);
+  tick = progress + OTA_PROGRESS_TIMEOUT_MS;
+  serviceOtaUsbRecovery(); assert(disconnects == 3);
+#endif
   // Loss of flash_end, even with repeated traffic, must release the dongle.
   tick = otaProgressMs = UINT32_MAX - 1000;
-  tick += 29999; otaNoteProgress(otaTotalChunks - 1); serviceOtaProgressTimeout();
+  tick += 29999; otaNoteProgress(otaLastAckedChunk); serviceOtaProgressTimeout();
   assert(otaActive && !aborts);
   ++tick; serviceOtaProgressTimeout(); assert(!otaActive && aborts == 1);
   tick += 50000; pruneInactiveReceivers(); assert(numReceivers == 2);

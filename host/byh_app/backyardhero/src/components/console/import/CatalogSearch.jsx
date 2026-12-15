@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { FaDownload, FaSearch, FaYoutube } from "react-icons/fa";
+import { FaDownload, FaSearch } from "react-icons/fa";
 import { Button, inputClass, selectClass, cn } from "@/design";
 import { getTypeLabel } from "@/constants";
 
@@ -129,12 +129,6 @@ export default function CatalogSearch({ label, records, onImport, className }) {
                       <span className="truncate text-sm text-fg-primary">
                         {rec.fw_name}
                       </span>
-                      {rec.yt_url ? (
-                        <FaYoutube
-                          className="w-3 h-3 text-danger shrink-0"
-                          title="Has video"
-                        />
-                      ) : null}
                     </div>
                     <div className="truncate text-2xs text-fg-muted">
                       {getTypeLabel(rec.type)}

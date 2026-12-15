@@ -8,14 +8,15 @@
 // The record → inventory payload mapping mirrors ImportCatalogModal exactly so
 // catalog-imported items look identical however they were added.
 
-import { apiUrl } from "@/util/clientEnv";
-import { normalizeItemName } from "./itemMatch";
+import { savedEffect } from "../simulation/effects.js";
+import { catalogUrl } from "../clientEnv.js";
+import { normalizeItemName } from "./itemMatch.js";
 
 // Fetch all catalog records. Returns [] when the catalog file isn't present
 // (404) so the caller can degrade gracefully (matching still works, there's
 // just nothing to import). Throws on other/network errors.
 export async function fetchCatalogRecords() {
-  const res = await fetch(apiUrl("/api/catalog"));
+  const res = await fetch(catalogUrl());
   if (res.status === 404) return [];
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -44,11 +45,11 @@ export function suggestCatalogRecord(label, index) {
   return hits[0] || null;
 }
 
-// Map a catalog record to a createInventoryItem() payload. Mirrors
-// ImportCatalogModal.handleImport: required-field defaults per type, catalog
-// fields carried over, `source: "imported"`.
+// Both import surfaces copy the catalog visual into the new inventory item.
+// Subsequent admin edits do not overwrite a user’s own customizations.
 export function catalogRecordToInventoryPayload(rec) {
   const type = rec?.type || "UNKNOWN";
+  const simulation3d = rec?.simulation3d ? savedEffect({ metadata: rec }) : null;
   let fuse_delay = null;
   let lift_delay = null;
   let burn_rate = null;
@@ -72,7 +73,7 @@ export function catalogRecordToInventoryPayload(rec) {
     youtube_link: rec?.yt_url || null,
     youtube_link_start_sec: null,
     image: null,
-    metadata: null,
+    metadata: simulation3d ? { simulation3d } : null,
     source: "imported",
   };
 }

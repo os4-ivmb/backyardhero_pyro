@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from "react";
 import axios from "axios";
 import { MdEdit, MdMoreVert } from "react-icons/md";
-import { FaImage, FaVideo, FaChartLine, FaStopwatch, FaTriangleExclamation } from "react-icons/fa6";
+import { FaImage, FaChartLine, FaStopwatch, FaTriangleExclamation } from "react-icons/fa6";
 import { FaCheckCircle, FaUpload } from "react-icons/fa";
 import { FiPackage } from "react-icons/fi";
 import { LuBlocks } from "react-icons/lu";
@@ -322,15 +322,6 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
         <TD>
           <div className="flex items-center gap-2 text-fg-muted">
             {it.image ? <FaImage title="Has image" aria-hidden /> : null}
-            {it.youtube_link ? (
-              <a
-                href={it.youtube_link} target="_blank" rel="noreferrer"
-                className="hover:text-accent" title="Open YouTube link"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <FaVideo aria-hidden />
-              </a>
-            ) : null}
             {it.youtube_link && it.youtube_link.trim() !== "" && it.type === "AERIAL_SHELL" ? (
               // Shells: estimate lift delay from the video instead of a shot profile.
               <button

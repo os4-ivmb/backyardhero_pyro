@@ -1,3 +1,4 @@
+import InventoryEffect from "@/components/simulation/InventoryEffect";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { MdClose } from "react-icons/md";
 import { FaImage } from "react-icons/fa6";
@@ -150,6 +151,23 @@ function ImageField({ value, onChange }) {
   );
 }
 
+function TimingSource({ formObject, handleInputChange, handleYouTubeLinkBlur }) {
+  return (
+    <details className="space-y-3">
+      <summary className="cursor-pointer text-xs text-fg-secondary">Timing source (optional)</summary>
+      <Field label="YouTube link">
+        <input value={formObject.youtube_link || ""} onChange={handleInputChange}
+          onBlur={handleYouTubeLinkBlur} name="youtube_link" type="text"
+          placeholder="https://youtube.com/watch?v=…" className={inputClass} />
+      </Field>
+      <Field label="Start time (seconds)">
+        <input value={formObject.youtube_link_start_sec ?? ""} onChange={handleInputChange}
+          name="youtube_link_start_sec" type="text" placeholder="0" className={inputClass} />
+      </Field>
+    </details>
+  );
+}
+
 export function CakeFields({ formObject, handleInputChange, handleYouTubeLinkBlur }) {
   return (
     <div className="space-y-3">
@@ -165,21 +183,7 @@ export function CakeFields({ formObject, handleInputChange, handleYouTubeLinkBlu
           name="fuse_delay" type="number" className={inputClass}
         />
       </Field>
-      <Field label="YouTube link">
-        <input
-          value={formObject.youtube_link || ""} onChange={handleInputChange}
-          onBlur={handleYouTubeLinkBlur} name="youtube_link" type="text"
-          placeholder="https://youtube.com/watch?v=…"
-          className={inputClass}
-        />
-      </Field>
-      <Field label="YouTube start (seconds)">
-        <input
-          value={formObject.youtube_link_start_sec || 0}
-          onChange={handleInputChange} name="youtube_link_start_sec"
-          type="text" className={inputClass}
-        />
-      </Field>
+      <TimingSource formObject={formObject} handleInputChange={handleInputChange} handleYouTubeLinkBlur={handleYouTubeLinkBlur} />
     </div>
   );
 }
@@ -195,17 +199,7 @@ export function ShellFields({ formObject, handleInputChange, handleYouTubeLinkBl
         <input value={formObject.fuse_delay} onChange={handleInputChange}
           name="fuse_delay" type="number" className={inputClass} />
       </Field>
-      <Field label="YouTube link">
-        <input
-          value={formObject.youtube_link || ""} onChange={handleInputChange}
-          onBlur={handleYouTubeLinkBlur} name="youtube_link" type="text"
-          placeholder="https://youtube.com/watch?v=…" className={inputClass}
-        />
-      </Field>
-      <Field label="YouTube start (seconds)">
-        <input value={formObject.youtube_link_start_sec} onChange={handleInputChange}
-          name="youtube_link_start_sec" type="text" className={inputClass} />
-      </Field>
+      <TimingSource formObject={formObject} handleInputChange={handleInputChange} handleYouTubeLinkBlur={handleYouTubeLinkBlur} />
     </div>
   );
 }
@@ -411,6 +405,13 @@ export const AddInventoryForm = (props) => {
               handleYouTubeLinkBlur={handleYouTubeLinkBlur}
             />
           </div>
+
+          <InventoryEffect
+            key={`${formObject.id}-${formObject.type}`}
+            item={formObject}
+            enabled={props.simulationEnabled}
+            onChange={(metadata) => setFormObject((prev) => ({ ...prev, metadata }))}
+          />
 
           {isSegmentableType(formObject.type) && (
             <div className="border-t border-border-subtle pt-4">

@@ -1,4 +1,5 @@
-import React, { useState, useMemo, useEffect } from "react";
+import SimulationSettings from "@/components/settings/SimulationSettings";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   MdOutlineSettingsRemote,
   MdOutlineBugReport,
@@ -33,50 +34,43 @@ import DataSettings from "./DataSettings";
 import CloudSyncPanel from "./CloudSyncPanel";
 import VersionFooter from "./VersionFooter";
 
-// Settings page. Top-level tabs:
-//   Dongle    — physical box knobs: LEDs, retransmit count, USB or
-//               wireless-hub connection, debug-mode toggle. Anything
-//               that controls the transmitter directly.
-//   Receivers — runtime config that lives on each receiver (FW v22+ /
-//               dongle FW v16+): broadcast fire_duration_ms, refresh
-//               every receiver's reported config, etc. Per-receiver
-//               overrides happen on the Receivers admin page.
-//   Flash     — receiver USB installs, receiver OTA and base updates.
-//   Debug     — diagnostics surface: RF spectrum scan + daemon timing
-//               knobs (receiver / command / clock-sync timeouts). This
-//               tab is "you only touch this if something is wrong."
-//   Show      — pre-fire safety knobs that travel with the show
-//               (minimum battery, continuity check). Was previously
-//               "Firing handler config".
-//   Data      — operator-owned SQLite database export / import for moving
-//               between host devices.
-
-// Tabs are rendered in this order, but `visible` can hide one based on the
-// host environment (see buildVisibleTabs). The Network tab is the only
-// Pi-specific surface today: WiFi AP config requires the host-side
-// byh-ap-apply systemd service that install_pi.sh sets up, so showing
-// the tab on a dev laptop or a non-Pi server would just dead-end.
+// The rail and content pane share the same list of available sections.
 const TABS = [
-  { key: "dongle", label: "Base", icon: <MdOutlineSettingsRemote />, visible: () => true },
-  { key: "receivers", label: "Receivers", icon: <MdOutlineRouter />, visible: () => true },
-  { key: "flash", label: "Flash", icon: <MdUsb />, visible: (_, caps) => caps?.hardware === true },
-  { key: "network", label: "Network", icon: <MdOutlineWifi />, visible: (host) => !!host?.is_raspberry_pi },
-  { key: "data", label: "Data", icon: <MdStorage />, visible: () => true },
-  { key: "cloud", label: "Cloud", icon: <MdOutlineCloudSync />, visible: () => true },
-  { key: "debug", label: "Debug", icon: <MdOutlineBugReport />, visible: () => true },
-  { key: "show", label: "Show config", icon: <MdOutlineRocketLaunch />, visible: () => true },
+  {
+    key: "dongle", label: "Base", icon: <MdOutlineSettingsRemote />, Panel: DongleTab,
+    description: "Brightness, USB or wireless hub connection, retransmit count, debug mode.",
+  },
+  {
+    key: "receivers", label: "Receivers", icon: <MdOutlineRouter />, Panel: ReceiversTab,
+    description: "Fleet-wide receiver runtime knobs (fire pulse width, radio power, etc.).",
+  },
+  {
+    key: "flash", label: "Flash", icon: <MdUsb />, Panel: FlashSection,
+    description: "Install receiver firmware over USB, update over the air, or update the base.",
+    visible: (_, caps) => caps?.hardware === true,
+  },
+  {
+    key: "network", label: "Network", icon: <MdOutlineWifi />, Panel: NetworkTab,
+    description: "WiFi access point + system update.",
+    visible: (host) => !!host?.is_raspberry_pi,
+  },
+  {
+    key: "data", label: "Data", icon: <MdStorage />, Panel: DataTab,
+    description: "Export or import your Backyard Hero database.",
+  },
+  {
+    key: "cloud", label: "Cloud", icon: <MdOutlineCloudSync />, Panel: CloudTab,
+    description: "Push inventory, receivers, and shows to your cloud editor.",
+  },
+  {
+    key: "debug", label: "Debug", icon: <MdOutlineBugReport />, Panel: DebugTab,
+    description: "Spectrum diagnostics, RF trace logs and daemon timing.",
+  },
+  {
+    key: "show", label: "Show config", icon: <MdOutlineRocketLaunch />, Panel: ShowTab,
+    description: "Audio output for this device, and pre-fire safety checks.",
+  },
 ];
-
-const SUBTITLES = {
-  dongle: "Brightness, USB or wireless hub connection, retransmit count, debug mode.",
-  receivers: "Fleet-wide receiver runtime knobs (fire pulse width, radio power, etc.).",
-  flash: "Install receiver firmware over USB, update over the air, or update the base.",
-  network: "WiFi access point + system update.",
-  data: "Export or import your Backyard Hero database.",
-  cloud: "Push inventory, receivers, and shows to your cloud editor.",
-  debug: "Spectrum diagnostics, RF trace logs and daemon timing.",
-  show: "Audio output for this device, and pre-fire safety checks.",
-};
 
 function SettingCard({ title, eyebrow, className, children }) {
   return (
@@ -89,77 +83,100 @@ function SettingCard({ title, eyebrow, className, children }) {
   );
 }
 
+// Move focus without unmounting a form until the user presses Enter or Space.
+function handleTabKeyDown(event) {
+  const tabs = event.currentTarget.querySelectorAll('[role="tab"]');
+  const index = Array.from(tabs).indexOf(event.target);
+  let next;
+  switch (event.key) {
+    case "ArrowDown": next = (index + 1) % tabs.length; break;
+    case "ArrowUp": next = (index + tabs.length - 1) % tabs.length; break;
+    case "Home": next = 0; break;
+    case "End": next = tabs.length - 1; break;
+    default: return;
+  }
+  event.preventDefault();
+  tabs[next].focus();
+}
+
 export default function SettingsPanel() {
   const [tab, setTab] = useState("dongle");
+  const contentRef = useRef(null);
   const host = useAppStore((s) => s.systemConfig?.host);
   const caps = useAppStore((s) => s.systemConfig?.caps);
 
-  // Filter tabs through `visible(host, caps)` so Pi-only sections drop out
-  // entirely on dev laptops. `host` is undefined until the first
-  // fetchSystemConfig() resolves; treat that as "not a Pi" so we don't
-  // briefly flash a tab that's about to disappear.
-  const visibleTabs = useMemo(
-    () => TABS.filter((t) => t.visible(host, caps)),
-    [host, caps]
-  );
+  // Host-specific sections stay hidden until the system config is available.
+  const visibleTabs = TABS.filter((t) => !t.visible || t.visible(host, caps));
+  const activeTab = visibleTabs.find((t) => t.key === tab) ?? visibleTabs[0];
+  const { Panel } = activeTab;
 
-  // If we're parked on a tab that just got hidden (e.g. user was on
-  // Network when the systemConfig fetch came back saying "not a Pi"),
-  // bounce back to the default rather than render an empty pane.
+  // Keep the fallback selected if host capabilities change again.
   useEffect(() => {
-    if (!visibleTabs.some((t) => t.key === tab)) {
-      setTab(visibleTabs[0]?.key ?? "dongle");
-    }
-  }, [visibleTabs, tab]);
+    if (tab !== activeTab.key) setTab(activeTab.key);
+  }, [activeTab, tab]);
+
+  useLayoutEffect(() => {
+    contentRef.current.scrollTop = 0;
+  }, [activeTab.key]);
 
   return (
-    <div className="w-full max-w-5xl mx-auto px-4 sm:px-6 py-6">
-      <Section
-        title="Settings"
-        description={SUBTITLES[tab]}
+    <div className="flex h-full">
+      <nav
+        aria-label="Settings"
+        className="w-44 lg:w-56 shrink-0 overflow-y-auto border-r border-border-subtle bg-surface-1 px-3 py-6"
       >
-        {/* Tab strip — same underline-accent style as InventoryList /
-            TopBar so the app feels coherent. */}
+        <h1 className="px-3 mb-4 text-xl font-semibold tracking-tight">Settings</h1>
         <div
           role="tablist"
           aria-label="Settings sections"
-          className="flex items-stretch gap-1 overflow-x-auto whitespace-nowrap border-b border-border-subtle mb-5"
+          aria-orientation="vertical"
+          onKeyDown={handleTabKeyDown}
+          className="flex flex-col gap-1"
         >
           {visibleTabs.map((t) => {
-            const active = t.key === tab;
+            const active = t === activeTab;
             return (
               <button
                 key={t.key}
+                type="button"
+                id={`settings-tab-${t.key}`}
                 role="tab"
+                aria-controls="settings-panel"
                 aria-selected={active}
+                tabIndex={active ? 0 : -1}
                 onClick={() => setTab(t.key)}
                 className={cn(
-                  "px-3 h-10 -mb-px border-b-2 inline-flex items-center gap-2 text-sm transition-colors",
+                  "flex items-center gap-3 rounded-md px-3 py-2.5 text-left text-sm transition-colors",
                   active
-                    ? "text-fg-primary border-accent font-semibold"
-                    : "text-fg-muted border-transparent hover:text-fg-secondary"
+                    ? "bg-surface-3 text-fg-primary font-semibold"
+                    : "text-fg-secondary hover:bg-surface-2 hover:text-fg-primary"
                 )}
               >
-                <span className="text-base shrink-0">{t.icon}</span>
+                <span aria-hidden className="text-lg shrink-0">{t.icon}</span>
                 <span>{t.label}</span>
               </button>
             );
           })}
         </div>
+      </nav>
 
-        {tab === "dongle" ? <DongleTab /> : null}
-        {tab === "receivers" ? <ReceiversTab /> : null}
-        {tab === "flash" ? <FlashSection /> : null}
-        {tab === "network" ? <NetworkTab /> : null}
-        {tab === "data" ? <DataTab /> : null}
-        {tab === "cloud" ? <CloudTab /> : null}
-        {tab === "debug" ? <DebugTab /> : null}
-        {tab === "show" ? <ShowTab /> : null}
-
-        {/* Always-visible footer: running Host + Dongle versions and update
-            availability, independent of the selected tab. */}
-        <VersionFooter />
-      </Section>
+      <div
+        ref={contentRef}
+        id="settings-panel"
+        role="tabpanel"
+        aria-labelledby={`settings-tab-${activeTab.key}`}
+        tabIndex={0}
+        className="flex-1 min-w-0 overflow-y-auto [scrollbar-gutter:stable]"
+      >
+        <Section
+          title={activeTab.label}
+          description={activeTab.description}
+          className="max-w-5xl mx-auto px-6 lg:px-8 py-6"
+        >
+          <Panel />
+          <VersionFooter />
+        </Section>
+      </div>
     </div>
   );
 }
@@ -310,6 +327,9 @@ function ShowTab() {
         </SettingCard>
       ) : null}
 
+      <SettingCard title="3D simulation" eyebrow="Show preview">
+        <SimulationSettings />
+      </SettingCard>
       <SettingCard title="Pre-fire safety" eyebrow="Per-protocol checks">
         <ProtocolConfig />
       </SettingCard>

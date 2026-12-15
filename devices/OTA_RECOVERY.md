@@ -15,11 +15,19 @@ The reported failure was a stalled transfer around 40–60% followed by a dongle
 
 An example illustrates why elapsed time matters. The checked-in 1,063,248-byte dual-radio Omni image takes 36,664 chunks on nRF24. At a simulated 3 ms per chunk, a 60-second expiry falls near 55%. This is a timing example. It does not establish the actual throughput, expiry setting or cause of the field failure.
 
+## BHAR-23 on Windows
+
+Host 0.42.2 and dedicated dongle v38 stopped at 8,351 of 13,539 confirmed chunks (61.7%). Earlier radio retries received replies. Near the stall, chunk replies disappeared, a ping went unanswered and the bridge reopened COM5 twice before the host stopped. A new attempt reached 27.3% and reported `stream_timeout` at about 50 seconds. The dongle issues that error after 30 seconds without confirming another chunk. The logs cannot establish which part of the link first stopped working.
+
+The Windows host now waits for each nRF24 USB reply and retries a missing reply after 1.5 seconds on supported bases. On a serial reopen the daemon defers clock and receiver registration traffic until OTA finishes. A boot message during streaming ends the job because a restart loses the session.
+
+Dedicated dongle v39 can disconnect and reconnect USB once per stall while retaining its session. It tries this after four seconds of blocked output or eight seconds without a transfer attempt or new progress. Cached replies and pings alone cannot postpone recovery. The 30-second progress deadline still runs. The receiver needs no protocol change.
+
 ## Measuring transfer speed
 
 The panel reports average firmware bytes acknowledged per second from the start of streaming through the most recent progress. The estimate excludes the handshake, reboot and version check. The radio bit rate only describes the time spent sending bits over the air.
 
-Check the daemon's `OTA: starting job` log for `window=4`. With a USB nRF24 base on firmware v15 or newer, the host can queue four 29-byte chunks while the base processes them one at a time. It drains the queue every 64 chunks to let the base service its heartbeat. SX1280 already batches frames. It and unknown or older bases use `window=1`.
+Check the daemon's `OTA: starting job` log for the window size. Windows uses `window=1`. Other hosts can queue four 29-byte chunks with a USB nRF24 base on firmware v15 or newer. They drain the queue every 64 chunks to let the base service its heartbeat. SX1280 already batches frames. It and unknown or older bases use `window=1`.
 
 The host counts only contiguous, individually acknowledged chunks. If a later reply arrives first, the host asks the base to replay the missing acknowledgement. After a retry, the host drains outstanding work and sends the next 16 chunks individually. The retry count covers host requests. The base can make multiple radio attempts without incrementing that count.
 
@@ -28,6 +36,7 @@ The host counts only contiguous, individually acknowledged chunks. If a later re
 Capture elapsed time, the last chunk index, the receiver and dongle firmware versions, and the corresponding daemon and bridge log window. The settings panel shows host retries and the last USB drop count received from the dongle. A completely blocked link may prevent the latest count from reaching the host.
 
 - Rising `serial_dropped` shows that the dongle could not deliver complete replies. Older firmware may report cumulative drops across jobs.
+- On dedicated v39, `usb_reconnects` in the last heartbeat counts USB recovery attempts. `Dongle boot` in the daemon log records a restart if its boot message reached the host.
 - Repeated `nack` responses with `got_ack=false` and continuing heartbeats show a live serial path with no usable receiver acknowledgment.
 - `stream_timeout` or `no chunk progress` means new data stopped advancing even if other messages continued.
 - `not in OTA stream phase` means the dongle no longer has the expected session. Correlate it with bridge reopen events or a reset. Reopening the port alone does not establish a reset.
@@ -35,6 +44,7 @@ Capture elapsed time, the last chunk index, the receiver and dongle firmware ver
 
 ## Verification and remaining work
 
+- The Windows simulation transfers 392,608 synthetic bytes with interruptions at chunks 3,696 and 8,351. A separate in-memory run paired the host worker with the compiled v39 chunk handlers and the local 392,752-byte v38 receiver image. It recovered from lost input, blocked output and lost replies, with a byte-for-byte match. The local image differs from the release in BHAR-23.
 - [Firmware simulations](tests/test_dongle_ota.py) compile the C++ handlers from both sketches against a fake serial port, clock and radio. They cover same-tick checks, clock rollover, persistent blockage, interrupted JSON, a lost midpoint ACK, short frames, expiry and abandoned streams.
 - [Host simulations](../host/pythings/tests/test_ota_recovery.py) exercise the worker and serial parser, including silence at each stage, ongoing heartbeats without progress, fatal replies, cancellation during recovery, a handler replacement and a subsequent job.
 - In a separate in-memory run, the actual dedicated v37 and dual-radio Omni v48 app images were replayed with USB replies dropped at 40%, 50% and 60%. Both byte streams matched their source images. Neither image was installed on a device.

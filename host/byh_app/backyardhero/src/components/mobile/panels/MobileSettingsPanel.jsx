@@ -1,3 +1,4 @@
+import SimulationSettings from "@/components/settings/SimulationSettings";
 import React, { useEffect, useMemo, useState } from "react";
 import {
   MdOutlineSettingsRemote, MdOutlineBugReport, MdOutlineRocketLaunch,
@@ -163,6 +164,9 @@ function DebugSection() {
 function ShowSection() {
   return (
     <div className="flex flex-col gap-3">
+      <SettingCard title="3D simulation" eyebrow="Show preview">
+        <SimulationSettings />
+      </SettingCard>
       <SettingCard title="Pre-fire safety" eyebrow="Per-protocol checks">
         <ProtocolConfig />
       </SettingCard>

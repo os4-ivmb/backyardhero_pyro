@@ -16,6 +16,7 @@ def image(size=580):
     data[32:36] = ota.ESP_APP_DESC_MAGIC.to_bytes(4, "little")
     data[48:59] = b"byh-omni 48"
     data[80:88] = b"byh_omni"
+    data[288:] = (bytes(range(256)) * (size // 256 + 1))[288:size]
     return bytes(data)
 
 
@@ -67,11 +68,95 @@ def run(link, intercept, size=580):
 
 @pytest.fixture
 def usb(link, monkeypatch):
+    monkeypatch.setattr(ota, "sys", SimpleNamespace(platform="linux"))
     link.parent.dongle_fw_version = 37
     link.parent.dongle_radio = ota.RADIO_NRF24
     link.parent.dongle_link = "usb"
     monkeypatch.setattr(ota, "CHUNK_ACK_TIMEOUT_S", 0.05)
     return link
+
+
+def test_windows_stream_survives_two_usb_stalls(link, daemon, monkeypatch):
+    # BHAR-23. Simulate a host->dongle outage with continuing heartbeats
+    # at 27.3%, then a lost ACK and total silence at 61.7%.
+    monkeypatch.setattr(ota, "sys", SimpleNamespace(platform="win32"))
+    link.parent.dongle_fw_version = 39
+    link.parent.dongle_radio = ota.RADIO_NRF24
+    link.parent.dongle_link = "usb"
+    driver = link.ota_driver
+    daemon.protocol_handler = link
+    resyncs = []
+    monkeypatch.setattr(daemon, "_start_dongle_resync", lambda: resyncs.append(driver.snapshot()["phase"]))
+    now = 100.0
+    monkeypatch.setattr(ota, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+
+    def wait(timeout):
+        nonlocal now
+        now += timeout
+        return False
+
+    monkeypatch.setattr(driver._event_cond, "wait", wait)
+    monkeypatch.setattr(driver._event_cond, "wait_for", lambda predicate, timeout: predicate() or wait(timeout))
+    received = bytearray()
+    stalls = {}
+    size = 392608
+
+    def send(cmd, *args):
+        nonlocal now
+        assert not resyncs
+        if cmd == "flash_ping":
+            return True
+        if cmd not in ("flash_data", "flash_recover"):
+            return
+        idx = int(args[0])
+        assert idx == driver.snapshot()["chunks_acked"]
+        now += 0.005
+        if idx in (3696, 8351):
+            elapsed = now - stalls.setdefault(idx, now)
+            if idx == 3696 and elapsed < 8:
+                link.process_serial_in("OS 3696 3696 0 3695 107184 1 0")
+                return True
+            if idx == 8351 and elapsed < 4:
+                if len(received) == idx * 29:
+                    received.extend(bytes.fromhex(args[1]))
+                return True
+            daemon._last_dongle_resync_ts = 0
+            daemon._handle_serial_reopened({"port": "COM5"})
+            link.process_serial_in(f"OS {idx} {idx} 0 {idx-1} {idx*29} 1 1 {len(stalls)}")
+        if len(received) == idx * 29:
+            if cmd == "flash_recover":
+                link.process_serial_in(f"ON {idx} 0 0 0 0 {idx-1} 0 0")
+                return True
+            received.extend(bytes.fromhex(args[1]))
+        link.process_serial_in(f"OA {idx} 2 {len(received)} 1")
+        return True
+
+    state, commands = run(link, send, size)
+    assert state["verified"] and state["total_chunks"] == 13539
+    assert resyncs == ["done"] and received == image(size)
+    assert commands.count("flash_begin") == commands.count("flash_end") == 1
+    assert "flash_abort" not in commands
+    assert driver._last_heartbeat["usb_reconnects"] == 2
+
+
+def test_nack_with_later_ack_gets_immediate_replay(usb):
+    sent = []
+
+    def reject(cmd, *args):
+        if cmd == "flash_data" and int(args[0]) < 4:
+            sent.append(int(args[0]))
+            if len(sent) == 4:
+                usb.process_serial_in("ON 0 0 0 0 0 65535 0 0")
+                for idx in range(1, 4):
+                    usb.process_serial_in(f"OA {idx} 2 {29*(idx+1)} 2")
+            return True
+        if cmd == "flash_recover":
+            assert args == ("0", "0")
+            assert usb.ota_driver.snapshot()["bytes_acked"] == 0
+
+    state, commands = run(usb, reject)
+    assert state["verified"] and state["chunks_retried"] == 1
+    assert sent == [0, 1, 2, 3] and commands.count("flash_recover") == 1
 
 
 def test_sliding_window_keeps_bytes_in_order_and_measures_only_streaming(usb, monkeypatch):
@@ -225,18 +310,24 @@ def test_silence_releases_session_before_retry(link, monkeypatch, stage):
 
 @pytest.mark.parametrize("response", [
     "CV flash_data: not in OTA stream phase",
+    "INFO: reset_reason=3",
     '{"type":"ota","phase":"error","err":"stream_timeout"}',
     "ON 10 0 0 0 0 9 290 1",
 ])
 def test_dongle_left_session(link, response):
+    resynced = []
+
     def reject(cmd, *args):
         if cmd == "flash_data" and args[0] == "10":
+            assert link.ota_driver.defer_reopen_sync(lambda: resynced.append(link.ota_driver.is_busy()))
             link.process_serial_in(response)
             return True
 
     state, commands = run(link, reject)
     assert state["phase"] == "error" and state["progress_pct"] == 50
     assert commands[-1] == "flash_data" and not state["chunks_retried"]
+    assert resynced == [False]
+    assert not link.ota_driver.defer_reopen_sync(lambda: None)
 
 
 def test_pongs_do_not_keep_stalled_session_alive(link, monkeypatch):

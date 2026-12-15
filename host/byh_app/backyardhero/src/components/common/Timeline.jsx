@@ -2,8 +2,8 @@ import { INV_COLOR_CODE, itemColorOf } from "@/constants";
 import { asyncConfirm, asyncPrompt } from "@/components/common/AsyncPrompt";
 import React, { useState, useRef, memo, useEffect, useMemo } from "react";
 import { FaTrash, FaLock, FaLockOpen, FaPencil, FaArrowRightArrowLeft, FaRegClone } from "react-icons/fa6";
-import { FiZoomIn, FiZoomOut, FiPlus, FiClock, FiZap, FiX, FiVideo, FiEye, FiChevronDown, FiCheck } from "react-icons/fi";
-import axios from "axios";
+import { FiZoomIn, FiZoomOut, FiPlus, FiClock, FiZap, FiX, FiBox, FiEye, FiChevronDown, FiCheck } from "react-icons/fi";
+import { computeShots } from "@/util/timelineShots";
 import { cn } from "@/design";
 import {
   anyTrackHasBpm,
@@ -56,133 +56,6 @@ const fmtDuration = (sec) => {
   const r = Math.round(s - m * 60);
   return `${m}:${String(r).padStart(2, "0")}`;
 };
-
-const cakeTypesWithFiringProfiles = (type) =>
-  type === "CAKE_200G" ||
-  type === "CAKE_350G" ||
-  type === "CAKE_500G" ||
-  type === "COMPOUND_CAKE";
-
-// Derive a cue's shot-overlay timings + FUSED_LINE step boundaries. This is the
-// expensive per-cue work (fused lines / rack shells); it lives here so it can
-// be wrapped in a per-item useMemo inside TimelineItem, running only when the
-// cue (or the fetched firing profiles / inventory) changes — not on every
-// timeline re-render (scroll, playhead, another cue's drag). Returns times in
-// the same [start_ms, end_ms(, color)] format the renderer expects.
-function computeShots(item, firingProfiles, inventory) {
-  // A cue firing one section of a segmented piece has no shot profile of its
-  // own -- the item's profile covers the whole piece, so don't overlay it.
-  const firingProfile =
-    cakeTypesWithFiringProfiles(item.type) && item.itemId && item.segmentId == null
-      ? firingProfiles[item.itemId]
-      : null;
-  let shots = firingProfile?.shot_timestamps || [];
-  let fusedLineStepBoundariesSec = [];
-
-  if (
-    (item.type === "FUSED_AERIAL_LINE" || item.type === "FUSED_SHELL_LINE") &&
-    item.shells && item.fuse && item.spacing
-  ) {
-    const burn_rate = item.fuse.burn_rate || 0;
-    const spacing_inches = parseFloat(item.spacing) || 0;
-    const fuse_burn_time_per_shell = (spacing_inches / 12) * burn_rate;
-    shots = item.shells
-      .map((shell, index) => {
-        if (!shell) return null;
-        let shotStartSec = 0;
-        if (index > 0) {
-          for (let i = 1; i <= index; i++) shotStartSec += fuse_burn_time_per_shell;
-        }
-        const shotEndSec = shotStartSec + 1.0;
-        return [shotStartSec * 1000, shotEndSec * 1000];
-      })
-      .filter((shot) => shot !== null);
-  }
-
-  if (item.type === "FUSED_LINE" && Array.isArray(item.steps) && item.steps.length > 0) {
-    const stepShots = [];
-    const offsets = [];
-    let acc = 0;
-    item.steps.forEach((step, idx) => {
-      if (idx > 0) acc += Math.max(0, Number(step.fuseDelay) || 0);
-      offsets.push(acc);
-      acc += Math.max(0, Number(step.duration) || 0);
-    });
-    fusedLineStepBoundariesSec = offsets.slice(1);
-    item.steps.forEach((step, idx) => {
-      const offsetSec = offsets[idx];
-      const stepDur = Math.max(0, Number(step.duration) || 0);
-      if (step.type === "FUSED_SHELL_LINE" && step.fusedShellLine) {
-        const fl = step.fusedShellLine;
-        const burn_rate = fl.fuse?.burn_rate || 0;
-        const spacing_inches = parseFloat(fl.spacing) || 0;
-        const fuse_burn_time_per_shell = (spacing_inches / 12) * burn_rate;
-        (fl.shells || []).forEach((shell, sIdx) => {
-          if (!shell) return;
-          const inStepSec = sIdx * fuse_burn_time_per_shell;
-          const startSec = offsetSec + inStepSec;
-          const endSec = startSec + 1.0;
-          stepShots.push([startSec * 1000, endSec * 1000]);
-        });
-      } else if (cakeTypesWithFiringProfiles(step.type) && step.itemId && firingProfiles[step.itemId]) {
-        const ts = firingProfiles[step.itemId].shot_timestamps || [];
-        ts.forEach((shot) => {
-          const shotStartMs = shot[0];
-          const shotEndMs = shot[1];
-          const color = shot.length >= 3 ? shot[2] : null;
-          const startMs = offsetSec * 1000 + shotStartMs;
-          const endMs = offsetSec * 1000 + shotEndMs;
-          if (color) stepShots.push([startMs, endMs, color]);
-          else stepShots.push([startMs, endMs]);
-        });
-      } else {
-        const startSec = offsetSec;
-        const endSec = offsetSec + Math.max(0.2, stepDur);
-        stepShots.push([startSec * 1000, endSec * 1000]);
-      }
-    });
-    shots = stepShots;
-  }
-
-  if (item.type === "RACK_SHELLS" && item.fireableItem && item.rackSpacing && inventory.length > 0) {
-    const fireableItem = item.fireableItem;
-    const rackSpacing = item.rackSpacing;
-    if (fireableItem.type === "fused" && fireableItem.fuse && fireableItem.cellData && fireableItem.cells) {
-      const fuse = fireableItem.fuse;
-      const fuseItem = inventory.find((inv) => inv.type === "FUSE" && inv.id === parseInt(fuse.type));
-      const burn_rate = fuseItem?.burn_rate || 0;
-      shots = fireableItem.cellData
-        .map((cellData, index) => {
-          if (!cellData || !cellData.shellId) return null;
-          let shotStartSec = 0;
-          if (index > 0) {
-            for (let i = 1; i <= index; i++) {
-              const prevCellKey = fireableItem.cells[i - 1];
-              const currentCellKey = fireableItem.cells[i];
-              const [x1, y1] = prevCellKey.split("_").map(Number);
-              const [x2, y2] = currentCellKey.split("_").map(Number);
-              const xDiff = Math.abs(x2 - x1);
-              const yDiff = Math.abs(y2 - y1);
-              const distance_inches = xDiff * rackSpacing.x + yDiff * rackSpacing.y;
-              const fuse_burn_time = (distance_inches / 12) * burn_rate;
-              shotStartSec += fuse_burn_time;
-            }
-          }
-          const shotEndSec = shotStartSec + 0.5;
-          return [shotStartSec * 1000, shotEndSec * 1000];
-        })
-        .filter((shot) => shot !== null);
-    } else if (fireableItem.type === "single" && fireableItem.cellData && fireableItem.cellData[0]) {
-      const cellData = fireableItem.cellData[0];
-      const shell = inventory.find((inv) => inv.id === cellData.shellId);
-      if (shell) {
-        shots = [[0, 0.5 * 1000]];
-      }
-    }
-  }
-
-  return { shots, fusedLineStepBoundariesSec };
-}
 
 // One cue on the timeline: its floating label row, duration bar, FUSED_LINE
 // step separators and shot-profile overlays. Memoised so that a re-render of
@@ -449,12 +322,10 @@ const Timeline = memo((props) => {
   // (pinch-to-zoom) can read the current value without re-binding.
   const zoomRef = useRef(ZOOM_DEFAULT);
   zoomRef.current = zoom;
-  const {items, setItems} = props; // Track item positions
+  const { items, setItems, firingProfiles, inventory } = props; // Track item positions
   const timelineRef = useRef(null); // Reference to the timeline container
   const ticksRef = useRef(null); // Reference to the ticks container
   const isReadOnly = props.readOnly
-  const [firingProfiles, setFiringProfiles] = useState({}); // Map of itemId -> firing profile
-  const [inventory, setInventory] = useState([]); // Inventory for RACK_SHELLS calculations
   // Tracks the timestamp (ms) of the last copy-place click so a trailing
   // dblclick from the same gesture doesn't also pop the AddItemModal.
   const recentCopyPlaceRef = useRef(0);
@@ -1568,66 +1439,6 @@ const Timeline = memo((props) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [displayItems, groupOf, innerWidthPx]);
 
-  // cakeTypesWithFiringProfiles is a module-level helper (shared with computeShots).
-
-  // Fetch firing profiles for cakes that use shot profiles. Also walks
-  // FUSED_LINE steps so cake steps inside a fused line render shot overlays.
-  useEffect(() => {
-    const fetchFiringProfiles = async () => {
-      const profiles = {};
-      const itemIds = new Set();
-      items.forEach((item) => {
-        if (cakeTypesWithFiringProfiles(item.type) && item.itemId) {
-          itemIds.add(item.itemId);
-        }
-        if (item.type === "FUSED_LINE" && Array.isArray(item.steps)) {
-          item.steps.forEach((step) => {
-            if (cakeTypesWithFiringProfiles(step.type) && step.itemId) {
-              itemIds.add(step.itemId);
-            }
-          });
-        }
-      });
-
-      const promises = Array.from(itemIds).map(async (itemId) => {
-        try {
-          const response = await axios.get(`/api/inventory/${itemId}/firing-profile`);
-          if (response.data) {
-            profiles[itemId] = response.data;
-          }
-        } catch (error) {
-          // Profile doesn't exist for this item, which is fine
-          if (error.response?.status !== 404) {
-            console.error(`Error fetching firing profile for item ${itemId}:`, error);
-          }
-        }
-      });
-
-      await Promise.all(promises);
-      setFiringProfiles(profiles);
-    };
-
-    if (items.length > 0) {
-      fetchFiringProfiles();
-    }
-  }, [items]);
-
-  // Fetch inventory if we have RACK_SHELLS items
-  useEffect(() => {
-    const hasRackShells = items.some(item => item.type === 'RACK_SHELLS');
-    if (hasRackShells && inventory.length === 0) {
-      const fetchInventory = async () => {
-        try {
-          const response = await axios.get('/api/inventory');
-          setInventory(response.data || []);
-        } catch (error) {
-          console.error('Failed to fetch inventory for RACK_SHELLS:', error);
-        }
-      };
-      fetchInventory();
-    }
-  }, [items, inventory.length]);
-
   // Major/minor tick hierarchy. The previous implementation drew a single
   // dense grid which created the "visual vibration" called out in the brief.
   // Now we render minor ticks faintly (or not at all at low zooms) and
@@ -2057,9 +1868,6 @@ const Timeline = memo((props) => {
                     { key: "compact", label: "Compact view", checked: compactItems, set: setCompactItems, title: "Smaller item bars. Off = taller bars with larger labels." },
                     { key: "scrollZoom", label: "Scroll zoom", checked: scrollZoom, set: setScrollZoom, title: "Scroll wheel zooms instead of panning (Shift pans, Alt scrolls vertically)." },
                     { key: "followPlayhead", label: "Follow playhead", checked: followPlayhead, set: setFollowPlayhead, title: "Keep the playhead framed during playback. Turns off when you scroll manually." },
-                    ...(props.setAutoPreviewVideo
-                      ? [{ key: "autoPreview", label: "Auto-preview video on select", checked: !!props.autoPreviewVideo, set: props.setAutoPreviewVideo, title: "Selecting a cue that has a video auto-opens the floating preview." }]
-                      : []),
                   ];
                   return toggles.map((t) => (
                     <button
@@ -2427,12 +2235,12 @@ const Timeline = memo((props) => {
               <ContextMenuItem icon={<FaPencil aria-hidden />} onClick={() => handleMenuEdit(ctxMenu.item)}>
                 Edit…
               </ContextMenuItem>
-              {props.onPreview && ctxMenu.item.youtube_link ? (
+              {props.onPreview ? (
                 <ContextMenuItem
-                  icon={<FiVideo aria-hidden />}
+                  icon={<FiBox aria-hidden />}
                   onClick={() => handlePreview(ctxMenu.item)}
                 >
-                  Preview video
+                  Preview in 3D
                 </ContextMenuItem>
               ) : null}
               <ContextMenuItem

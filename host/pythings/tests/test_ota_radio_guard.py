@@ -85,6 +85,7 @@ def test_chunk_size_out_of_range_falls_back(monkeypatch):
     (49, None, 29, 1),
 ])
 def test_usb_window_only_for_supported_nrf_bases(monkeypatch, fw, radio, chunk_bytes, expected):
+    monkeypatch.setattr("protocol_handler.OtaFlashDriver.sys", SimpleNamespace(platform="linux"))
     parent = SimpleNamespace(dongle_radio=radio, dongle_fw_version=fw, dongle_link="usb")
     drv = OtaFlashDriver(parent)
     monkeypatch.setattr("threading.Thread.start", lambda self: None)
@@ -92,3 +93,21 @@ def test_usb_window_only_for_supported_nrf_bases(monkeypatch, fw, radio, chunk_b
                             expected_project="byh_omni", target_radio=radio, chunk_bytes=chunk_bytes)
     assert ok, why
     assert drv.snapshot()["max_in_flight"] == expected
+
+
+@pytest.mark.parametrize("fw,radio,chunk_bytes,timeout", [
+    (38, RADIO_NRF24, 29, 1.5),
+    (39, RADIO_NRF24, 29, 1.5),
+    (None, RADIO_NRF24, 29, 5.0),
+    (49, RADIO_SX1280, 702, 5.0),
+])
+def test_windows_paces_nrf_usb_by_ack(monkeypatch, fw, radio, chunk_bytes, timeout):
+    monkeypatch.setattr("protocol_handler.OtaFlashDriver.sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr("threading.Thread.start", lambda self: None)
+    parent = SimpleNamespace(dongle_radio=radio, dongle_fw_version=fw, dongle_link="usb")
+    drv = OtaFlashDriver(parent)
+    ok, why = drv.start_job("RX1", fake_image("byh-omni 49 nrf24,sx1280"),
+                            expected_project="byh_omni", target_radio=radio, chunk_bytes=chunk_bytes)
+    assert ok, why
+    assert drv.snapshot()["max_in_flight"] == 1
+    assert drv._ack_timeout == timeout

@@ -125,7 +125,7 @@ const cacheRowFromSave = (base, payload, id) => {
   return normalizeShowRow(merged);
 };
 
-// We persist only a tiny subset (the staged show ID) to localStorage. The
+// We persist the staged show ID and preview preference to localStorage. The
 // rich `stagedShow` object — items merged with inventory metadata, parsed
 // audioFile, etc. — is *re-derived* from the canonical shows/inventory
 // data on rehydration. That avoids the classic persistence trap where an
@@ -133,6 +133,9 @@ const cacheRowFromSave = (base, payload, id) => {
 // frozen in localStorage.
 const detailRequests = new Map();
 const useAppStore = create(persist((set, get) => ({
+  simulationDefault: false,
+  setSimulationDefault: (simulationDefault) => set({ simulationDefault }),
+
   // Shows state
   shows: [],
   showById: {}, // Lookup dictionary for shows
@@ -658,11 +661,11 @@ const useAppStore = create(persist((set, get) => ({
 }), {
   name: 'byh-app-store',
   storage: createJSONStorage(() => (typeof window !== 'undefined' ? window.localStorage : undefined)),
-  // Persist only the staged show ID. Everything else is server-owned
+  // Persist the show ID and browser preference. Everything else is server-owned
   // (shows, inventory, system config, receivers) and gets re-fetched on
   // mount. Heavy in-memory shapes (`stagedShow`) are re-derived from the
   // persisted id once those server fetches complete.
-  partialize: (state) => ({ stagedShowId: state.stagedShowId }),
+  partialize: (state) => ({ stagedShowId: state.stagedShowId, simulationDefault: state.simulationDefault }),
   // Skip rehydration when there's no window (SSR pass) so Next.js
   // pre-renders don't trip on localStorage.
   skipHydration: false,

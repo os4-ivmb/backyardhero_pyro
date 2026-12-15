@@ -4,6 +4,7 @@
 //   {
 //     showType: 'timeline' | 'manual_sequence',
 //     fireKey:  { code, key, label } | null,   // manual_sequence only
+//     simulation3d?: boolean, // absent inherits the browser preference
 //     steps:    [{ id, fireMode, intervalMs }], // manual_sequence only, in order
 //     beatSyncFlashes: 0..MAX_BEAT_SYNC_FLASHES, // timeline only, see below
 //   }
@@ -75,13 +76,15 @@ export function normalizeShowConfig(raw) {
     ? cfg.steps.filter((s) => s && s.id != null).map(normalizeStep)
     : [];
   const beatSyncFlashes = clampBeatSyncFlashes(cfg.beatSyncFlashes ?? 0);
-  return { showType, fireKey, steps, beatSyncFlashes };
+  const config = { showType, fireKey, steps, beatSyncFlashes };
+  if (typeof cfg.simulation3d === "boolean") config.simulation3d = cfg.simulation3d;
+  return config;
 }
 
 // True when the show config would be lost if the column were left NULL.
 export function showConfigNeedsSave(cfg) {
   const c = normalizeShowConfig(cfg);
-  return c.showType !== SHOW_TYPE_TIMELINE || c.beatSyncFlashes > 0;
+  return c.showType !== SHOW_TYPE_TIMELINE || c.beatSyncFlashes > 0 || c.simulation3d !== undefined;
 }
 
 // The first audio track's beat grid as the daemon will use it for beat sync

@@ -1,5 +1,7 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/pages/api-reference/create-next-app).
 
+See [3D previews](SIMULATION.md) for show settings, inventory effects and supported import formats.
+
 ## Getting Started
 
 First, run the development server:
