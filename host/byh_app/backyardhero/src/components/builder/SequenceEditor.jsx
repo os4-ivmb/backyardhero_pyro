@@ -14,18 +14,14 @@ import {
 // Manual-sequence replacement for the editor Timeline. Steps scroll
 // horizontally in firing order with an always-present "new step" box at the
 // end. Each step stacks the cues it fires, top to bottom in firing order for
-// interval steps. Steps are dragged by their header to reorder; cues can be
-// dragged within a step to reorder or onto another step; inventory rows
-// dropped on a step (or the new-step box) open the normal add flow for that
-// step.
+// interval steps. Drag a step by its header to reorder it. Cues can be
+// dragged within a step or moved to another step.
 
 const STEP_MIME = "application/x-byh-step";
 const ITEM_MIME = "application/x-byh-item";
-const INVENTORY_MIME = "newinventoryid";
 
 const hasType = (e, type) => Array.from(e.dataTransfer?.types || []).includes(type);
-const acceptsDrop = (e) =>
-  hasType(e, STEP_MIME) || hasType(e, ITEM_MIME) || hasType(e, INVENTORY_MIME);
+const acceptsDrop = (e) => hasType(e, STEP_MIME) || hasType(e, ITEM_MIME);
 
 // Id of the cue a dragged cue would land in front of, from the pointer's
 // height over the step's cue rows; null means after the last cue.
@@ -160,7 +156,6 @@ export default function SequenceEditor({
   steps,
   receiverLabels,
   onAddToStep,
-  onDropInventory,
   onEditItem,
   onRemoveItem,
   onRemoveStep,
@@ -196,10 +191,7 @@ export default function SequenceEditor({
     if (draggedItem) {
       const beforeId = stepId == null ? null : insertBeforeId(e.currentTarget, e.clientY);
       onMoveItem(Number(draggedItem), stepId, beforeId);
-      return;
     }
-    const invId = e.dataTransfer.getData("newInventoryId");
-    if (invId) onDropInventory(parseInt(invId, 10), stepId);
   };
 
   const dropProps = (key, stepId, stepIndex) => ({
@@ -335,7 +327,7 @@ export default function SequenceEditor({
             </span>
             <div className="text-sm font-medium text-fg-secondary">New step</div>
             <p className="text-2xs text-fg-muted">
-              Double-click, or drop an inventory item here, to start step {steps.length + 1}.
+              Double-click or drag a cue here to start step {steps.length + 1}.
             </p>
             <button
               type="button"

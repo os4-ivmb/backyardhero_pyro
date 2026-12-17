@@ -8,11 +8,15 @@ import { cn } from "./cn";
 //   - rows are clickable -- secondary actions hide behind a meatball or
 //     reveal on hover
 
-export function Table({ className, children }) {
+export function Table({ className, children, stickyHeader = false }) {
   return (
     <div
       className={cn(
-        "w-full overflow-x-auto rounded-md bg-surface-1 border border-border-subtle",
+        "w-full rounded-md bg-surface-1 border border-border-subtle",
+        // Let the main pane scroll both axes so the header sticks to it.
+        // Clipping preserves the rounded corners without creating a scroll container.
+        stickyHeader ? "min-w-min overflow-clip" : "overflow-x-auto",
+        stickyHeader && "[&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10 [&_thead]:bg-surface-1 [&_thead]:shadow-e1",
         className
       )}
     >
@@ -98,8 +102,8 @@ export function TR({
 
 export function TD({
   children,
-  align = "left",
   numeric = false,
+  align = numeric ? "right" : "left",
   className,
   ...rest
 }) {

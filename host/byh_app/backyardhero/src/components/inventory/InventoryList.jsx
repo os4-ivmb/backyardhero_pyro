@@ -529,7 +529,7 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
         )}
       </Card>
 
-      <Table>
+      <Table stickyHeader>
         <THead>
           {activeColumns.map((colKey) => {
             const col = cols[colKey];

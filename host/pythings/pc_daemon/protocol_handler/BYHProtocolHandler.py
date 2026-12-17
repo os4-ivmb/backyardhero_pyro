@@ -1841,7 +1841,7 @@ class BYHProtocolHandler:
             #   v14: OS <attempted> <acked> <retries> <last> <bytes_acked> <phase>
             #   v15: ... <dropped>    -- # serial lines dropped due to
             #                            USB-CDC TX backpressure
-            #   dedicated v39: ... <usb_reconnects>
+            #   dedicated v39 / Omni v50: ... <usb_reconnects>
             # Replaces the full status JSON during OTA so the dongle's
             # ~256B USB-CDC TX ring buffer doesn't choke under a slow
             # host. We use it only as a liveness signal -- per-chunk
@@ -1856,7 +1856,7 @@ class BYHProtocolHandler:
                     'bytes':     int(parts[5]) if len(parts) > 5 else 0,
                     'phase':     int(parts[6]) if len(parts) > 6 else 0,
                     'dropped':   int(parts[7]) if len(parts) > 7 else 0,
-                    'usb_reconnects': int(parts[8]) if len(parts) > 8 else 0,
+                    'usb_reconnects': int(parts[8]) if len(parts) > 8 else None,
                 }
                 self.ota_driver.feed_heartbeat(hb)
             except Exception as e:

@@ -76,11 +76,17 @@ def usb(link, monkeypatch):
     return link
 
 
-def test_windows_stream_survives_two_usb_stalls(link, daemon, monkeypatch):
-    # BHAR-23. Simulate a host->dongle outage with continuing heartbeats
-    # at 27.3%, then a lost ACK and total silence at 61.7%.
-    monkeypatch.setattr(ota, "sys", SimpleNamespace(platform="win32"))
-    link.parent.dongle_fw_version = 39
+@pytest.mark.parametrize("platform,port,fw,missing_data,missing_ack", [
+    ("win32", "COM5", 39, 3696, 8351),
+    ("linux", "/dev/cu.usbmodem01", 50, 2628, 3552),
+])
+def test_desktop_stream_survives_two_usb_stalls(link, daemon, monkeypatch, platform, port, fw,
+                                              missing_data, missing_ack):
+    # Simulate lost input with continuing heartbeats, then a lost ACK and
+    # total silence. The macOS bridge runs outside the Linux container.
+    monkeypatch.setattr(ota, "sys", SimpleNamespace(platform=platform))
+    link.parent.serial_addr = port
+    link.parent.dongle_fw_version = fw
     link.parent.dongle_radio = ota.RADIO_NRF24
     link.parent.dongle_link = "usb"
     driver = link.ota_driver
@@ -111,17 +117,17 @@ def test_windows_stream_survives_two_usb_stalls(link, daemon, monkeypatch):
         idx = int(args[0])
         assert idx == driver.snapshot()["chunks_acked"]
         now += 0.005
-        if idx in (3696, 8351):
+        if idx in (missing_data, missing_ack):
             elapsed = now - stalls.setdefault(idx, now)
-            if idx == 3696 and elapsed < 8:
-                link.process_serial_in("OS 3696 3696 0 3695 107184 1 0")
+            if idx == missing_data and elapsed < 8:
+                link.process_serial_in(f"OS {idx} {idx} 0 {idx-1} {idx*29} 1 0")
                 return True
-            if idx == 8351 and elapsed < 4:
+            if idx == missing_ack and elapsed < 4:
                 if len(received) == idx * 29:
                     received.extend(bytes.fromhex(args[1]))
                 return True
             daemon._last_dongle_resync_ts = 0
-            daemon._handle_serial_reopened({"port": "COM5"})
+            daemon._handle_serial_reopened({"port": port})
             link.process_serial_in(f"OS {idx} {idx} 0 {idx-1} {idx*29} 1 1 {len(stalls)}")
         if len(received) == idx * 29:
             if cmd == "flash_recover":
@@ -133,6 +139,7 @@ def test_windows_stream_survives_two_usb_stalls(link, daemon, monkeypatch):
 
     state, commands = run(link, send, size)
     assert state["verified"] and state["total_chunks"] == 13539
+    assert state["max_in_flight"] == 1 and driver._ack_timeout == 1.5
     assert resyncs == ["done"] and received == image(size)
     assert commands.count("flash_begin") == commands.count("flash_end") == 1
     assert "flash_abort" not in commands
@@ -328,6 +335,25 @@ def test_dongle_left_session(link, response):
     assert commands[-1] == "flash_data" and not state["chunks_retried"]
     assert resynced == [False]
     assert not link.ota_driver.defer_reopen_sync(lambda: None)
+
+
+def test_boot_log_preserves_silence_and_missing_recovery_counter(link, monkeypatch, capsys):
+    now = 100.0
+    monkeypatch.setattr(ota, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+
+    def restart(cmd, *args):
+        nonlocal now
+        if cmd == "flash_data" and args[0] == "10":
+            link.process_serial_in("OS 10 10 10 9 290 1 0")
+            now += 13.11
+            link.process_serial_in("INFO: reset_reason=3 cause=ota_usb_tx_stall")
+            return True
+
+    state, commands = run(link, restart)
+    assert "restarted" in state["error"] and "flash_end" not in commands
+    assert link.ota_driver._last_heartbeat["usb_reconnects"] is None
+    log = capsys.readouterr().out
+    assert "cause=ota_usb_tx_stall" in log and "seconds since reply=13.11" in log
 
 
 def test_pongs_do_not_keep_stalled_session_alive(link, monkeypatch):

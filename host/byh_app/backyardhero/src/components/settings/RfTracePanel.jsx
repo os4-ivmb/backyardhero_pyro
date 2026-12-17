@@ -39,12 +39,11 @@ function errText(e, fallback) {
   return e?.response?.data?.error || e?.message || fallback;
 }
 
-// Lines worth noticing. bad: a frame not delivered, a disconnect, a reply
-// stuck in the FIFO, the host marking a receiver offline. warn: an ACK with
-// no status in it, a poll backoff, a host update that didn't count as contact.
+// Older receivers inferred "stuck" and "sent" from FIFO occupancy. A radio
+// can retain a delivered reply for retries. Use the base for delivery.
 function lineTone(text) {
-  if (/ ok=0 | ack=stuck| stuck=[1-9]|TR D |TR e \S+ recovery|TR h online .*(daemon=0|ui=0)/.test(text)) return "bad";
-  if (/ ok=1 .*ack=0\/| ack=empty| empty=[1-9]|TR e |TR h up .*contact=0|unknown-ident/.test(text)) return "warn";
+  if (/ ok=0 | loadFail=[1-9]|TR D |TR e \S+ recovery|TR h online .*(daemon=0|ui=0)/.test(text)) return "bad";
+  if (/ ok=1 .*ack=0\/|TR s .* empty=[1-9]|TR e |TR h up .*contact=0|unknown-ident/.test(text)) return "warn";
   if (/TR h online /.test(text)) return "good";
   if (text.startsWith("# ")) return "note";
   return null;
@@ -199,8 +198,8 @@ function LogView({ rows, withSource, onClear, fileStem, tall }) {
       <p className={fieldHintClass}>
         {shown.length} of {rows.length} lines match
         {shown.length > MAX_RENDERED ? ` (newest ${MAX_RENDERED} shown; Copy and Download take all)` : ""}.
-        Red: not delivered, disconnect, stuck reply, or the host marking a receiver offline. Amber: an
-        ACK without a status, a poll backoff, or a host update that didn&apos;t count as contact.
+        Red marks failed transmissions, reply queue errors, disconnects and offline receivers.
+        Amber marks empty ACKs, poll backoff and updates that didn&apos;t count as contact.
       </p>
     </div>
   );
@@ -456,9 +455,11 @@ function ReceiverTab({ source, onRemove, onClear }) {
         </form>
       </div>
       <p className={fieldHintClass}>
-        TRACE 1 prints a summary a second: frames heard, and what each frame&apos;s ACK carried (sent =
-        status went out, empty = no status was loaded, stuck = it never left). TRACE 2 adds a line per
-        frame. Tracing turns off when the receiver reboots. GETID names this tab after the receiver.
+        TRACE 1 summarizes received frames and reply writes each second. TRACE 2 adds each frame.
+        On Omni v51+, <code>loadFail</code> counts rejected writes. Older <code>stuck</code> and{" "}
+        <code>sent</code> labels only describe the local queue. Check the base&apos;s <code>TR x</code>{" "}
+        lines for delivery. <code>ack=1/10/32</code> is a status reply and <code>ack=0/0/0</code>{" "}
+        means no payload arrived. Tracing turns off on reboot. GETID names the tab.
       </p>
       {msg || source.error ? <p className="text-xs text-danger-fg">{msg || source.error}</p> : null}
       <LogView rows={source.lines} onClear={onClear} fileStem={`receiver-${source.label}`} />

@@ -1138,10 +1138,6 @@ const Timeline = memo((props) => {
     props.openEditModal?.(item);
   };
 
-  const handleDragOver = (e) => {
-    e.preventDefault();
-  };
-
   const handleTimeCursorClick = (e) => {
     const timelineOffset = timelineRef.current.scrollLeft;
     const clickX =
@@ -1237,27 +1233,6 @@ const Timeline = memo((props) => {
     // Hold Shift while double-clicking to INSERT: the parent shifts every cue
     // at/after this time back by the new item's duration, making room for it.
     props.openAddModal(startTime, { insert: e.shiftKey });
-  };
-
-  const handleDrop = (e) => {
-    e.preventDefault();
-
-    // Placing a NEW cue from the inventory list (see InventoryTab). Its drag
-    // payload carries `newInventoryId` rather than a timeline item `id`; drop
-    // it at the absolute time under the cursor and let the parent open the
-    // add flow pre-seeded with that inventory item.
-    const newInvId = e.dataTransfer.getData("newInventoryId");
-    if (newInvId) {
-      const el = timelineRef.current;
-      if (el) {
-        const dropX = e.clientX - el.getBoundingClientRect().left + el.scrollLeft;
-        const dropTime = Math.max(0, (dropX / el.scrollWidth) * maxTime);
-        props.onDropInventory?.(parseInt(newInvId, 10), dropTime);
-      }
-      return;
-    }
-    // Moving existing cues is handled by the pointer-drag path
-    // (onItemPointerDown/Move/Up); the timeline only accepts inventory drops.
   };
 
   const handleScroll = (e) => {
@@ -2026,8 +2001,6 @@ const Timeline = memo((props) => {
               : undefined,
         }}
         onPointerDown={handleBodyPointerDown}
-        onDragOver={isReadOnly ? () => {} : handleDragOver}
-        onDrop={isReadOnly ? () => {} : handleDrop}
         onScroll={handleScroll}
         onDoubleClick={isReadOnly ? () => {} : handleDoubleClick}
         onClick={handleTimelineClick}

@@ -10,6 +10,7 @@ import { FaCircleQuestion, FaTriangleExclamation } from "react-icons/fa6";
 
 import useAppStore from "@/store/useAppStore";
 import { Card, Button, Badge, Section, cn } from "@/design";
+import ReceiverCueGrid from "@/components/receivers/ReceiverCueGrid";
 import { isPollableReceiver } from "@/util/receivers";
 import { SHOW_RECEIVER_STATUS } from "@/util/showReceivers";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
@@ -94,26 +95,6 @@ function MobileReceiverCard({
   const cues = (firstZone && receiver.cues?.[firstZone]) || [];
   const isBilusocn = receiver.type === "BILUSOCN_433_TX_ONLY";
 
-  // Continuity bits, mirrored from the desktop card -- BigInt-decoded
-  // out of the two 64-bit blocks the daemon publishes.
-  const continuityBits = useMemo(() => {
-    const cont = receiver.status?.continuity;
-    if (!Array.isArray(cont) || cont.length !== 2) return null;
-    return cont;
-  }, [receiver.status?.continuity]);
-
-  const cueHasContinuity = (idx) => {
-    if (!continuityBits) return null;
-    try {
-      const block = Math.floor(idx / 64);
-      const pos = idx % 64;
-      const big = typeof continuityBits[block] === "bigint"
-        ? continuityBits[block]
-        : BigInt(continuityBits[block]);
-      return (big & (BigInt(1) << BigInt(pos))) !== BigInt(0);
-    } catch { return null; }
-  };
-
   const successPercent = receiver.status?.successPercent ?? null;
   const healthPercent = successPercent != null
     ? Math.max(0, Math.min(100, successPercent))
@@ -197,8 +178,6 @@ function MobileReceiverCard({
         </div>
       ) : null}
 
-      {/* Cue grid -- 5 wide on mobile (matches desktop) so it's still
-          easy to spot a bad block of 8. */}
       {cues.length > 0 ? (
         <div>
           <div className="flex items-center justify-between mb-1.5">
@@ -211,32 +190,12 @@ function MobileReceiverCard({
               {cues.length} cue{cues.length === 1 ? "" : "s"}
             </span>
           </div>
-          <div className="grid grid-cols-5 gap-1.5">
-            {cues.map((target, idx) => {
-              const item = showMapping?.[firstZone]?.[target];
-              const continuityActive = cueHasContinuity(idx);
-              const bg = continuityActive
-                ? "bg-ok-bg border-ok/60 text-ok-fg"
-                : continuityActive === false
-                ? "bg-danger-bg/70 border-danger/40 text-danger-fg"
-                : "bg-surface-1 border-border-subtle text-fg-muted";
-              const ring = item ? "ring-2 ring-accent/70" : "";
-              return (
-                <div
-                  key={`${target}-${idx}`}
-                  className={cn(
-                    "h-9 rounded-sm border flex items-center justify-center",
-                    "text-xs font-mono num",
-                    bg,
-                    ring
-                  )}
-                  title={item ? `Cue ${target} -- ${item.name || "assigned"}` : `Cue ${target}`}
-                >
-                  {target}
-                </div>
-              );
-            })}
-          </div>
+          <ReceiverCueGrid
+            cues={cues}
+            continuity={receiver.status?.continuity}
+            itemsByTarget={showMapping?.[firstZone]}
+            mobile
+          />
         </div>
       ) : null}
 

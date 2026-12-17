@@ -2,6 +2,7 @@ import useStateFields from "@/store/useStateFields";
 import useAppStore from "@/store/useAppStore"
 import useStateAppStore, { serverElapsedMs, getReceiverTimeoutMs, isLmtOnline } from "@/store/useStateAppStore";
 import { asyncConfirm } from "@/components/common/AsyncPrompt";
+import { Button } from "@/design/Button";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { 
   MdBatteryFull, 
@@ -24,6 +25,8 @@ import {
 import { FaSpinner } from 'react-icons/fa';
 import { FaCircleQuestion, FaTriangleExclamation } from 'react-icons/fa6';
 import ShowHealth from "../homepanel/ShowHealth";
+import ReceiverCueGrid from "./ReceiverCueGrid";
+import { cueHasContinuity } from "@/util/receiverCues";
 import { isPollableReceiver } from "@/util/receivers";
 import { toAsciiDigits } from "@/util/digits";
 import {
@@ -65,7 +68,8 @@ import { formatTxPower, formatLinkQuality, linkRssiColor, linkWorstRssi, sxProfi
 // v1.8.1: "Hide Ignored" header checkbox moves ignored receivers into a
 //   collapsed "Ignored Receivers" section (locked page only; a staged show's
 //   own receivers stay in its grid).
-const FW_VERSION = "1.8.1";
+// v1.9.0: Lay out receiver cues in physical eight-output modules.
+const FW_VERSION = "1.9.0";
 
 // Selectable values for the "Force zones" override on non-Bilusocn
 // receivers. 0 means "no override" -- read the receiver's NUM_BOARDS
@@ -227,9 +231,6 @@ function SingleReceiver({
   ignoreBusy = false,
   ignoreLockedReason = null,
 }) {
-  const [popup, setPopup] = useState(null);
-  const receiverRef = useRef(null);
-
   // The freshness calculation below compares `Date.now()` against
   // `receiver.status.lmt` which the daemon stamps with the Pi's wall
   // clock. On an offline-boot Pi (no NTP, no RTC) that clock can be
@@ -239,23 +240,6 @@ function SingleReceiver({
   const clockOffsetMs = useStateAppStore(
     (s) => s.clockOffsetMs,
   );
-
-  const handleTargetClick = (target, item, event) => {
-    if (item) {
-      const rect = event.target.getBoundingClientRect();
-      const containerRect = receiverRef.current.getBoundingClientRect();
-      setPopup({
-        target,
-        item,
-        position: {
-          top: rect.top - containerRect.top,
-          left: rect.left - containerRect.left + rect.width / 2,
-        },
-      });
-    } else {
-      setPopup(null);
-    }
-  };
 
   // Defensive: callers occasionally pass undefined when the row they index
   // by `id` doesn't exist in the local `receivers` map (e.g. Bilusocn-zone
@@ -384,7 +368,6 @@ function SingleReceiver({
 
   return (
     <div
-      ref={receiverRef}
       className={`border rounded-xl p-4 ${bgColor} text-white shadow-md dark:bg-gray-700 dark:border-gray-600 flex flex-col gap-3 w-72 relative ${
         isBilusocn ? "border-amber-500/60" : ""
       }`}
@@ -514,17 +497,14 @@ function SingleReceiver({
               attempt to this receiver. Locked while a show is staged so a
               show's receiver set can't change under it. */}
           {showIgnore && (
-            <button
+            <Button
               type="button"
+              size="xs"
+              variant={ignored ? "warn" : "subtle"}
+              leading={<MdBlock className={ignoreBusy ? 'animate-pulse' : ''} />}
               aria-pressed={ignored}
               disabled={ignoreBusy || !!ignoreLockedReason}
               onClick={() => onToggleIgnore(rcv_name, !ignored)}
-              className={`flex items-center gap-1 px-2 py-1 text-xs rounded
-                ${ignoreBusy || ignoreLockedReason
-                  ? (ignored ? 'bg-amber-900/60 text-amber-300/70' : 'bg-gray-700 text-gray-400') + ' cursor-not-allowed'
-                  : ignored
-                    ? 'bg-amber-700 hover:bg-amber-600 text-white'
-                    : 'bg-gray-700 hover:bg-gray-600 text-gray-200'}`}
               title={
                 ignoreLockedReason
                   ? `Can't change while ${ignoreLockedReason}. Unstage the show first.`
@@ -533,43 +513,39 @@ function SingleReceiver({
                     : 'Ignore this receiver: stop all polling and connection attempts to it'
               }
             >
-              <MdBlock className={ignoreBusy ? 'animate-pulse' : ''} />
               {ignored ? 'Ignored' : 'Ignore'}
-            </button>
+            </Button>
           )}
           {showRetry && typeof onFetchConfig === 'function' && (
-            <button
+            <Button
               type="button"
+              size="xs"
+              variant="subtle"
+              leading={<MdSettingsBackupRestore className={fetchConfigBusy ? 'animate-spin' : ''} />}
               disabled={fetchConfigBusy || !isConnectionGood}
               onClick={() => onFetchConfig(rcv_name)}
-              className={`flex items-center gap-1 px-2 py-1 text-xs rounded
-                ${fetchConfigBusy || !isConnectionGood
-                  ? 'bg-gray-700 text-gray-400 cursor-not-allowed'
-                  : 'bg-gray-700 hover:bg-gray-600 text-gray-200'}`}
               title={
                 isConnectionGood
                   ? 'Fetch receiver config (NUM_BOARDS, fire duration, FW)'
                   : 'Receiver is not connected'
               }
             >
-              <MdSettingsBackupRestore className={fetchConfigBusy ? 'animate-spin' : ''} />
               Fetch cfg
-            </button>
+            </Button>
           )}
           {showRetry && (
-          <button
-            type="button"
-            disabled={retryBusy}
-            onClick={() => onRetry(rcv_name)}
-            className={`ml-auto flex items-center gap-1 px-2 py-1 text-xs rounded
-              ${retryBusy
-                ? 'bg-gray-700 text-gray-400 cursor-not-allowed'
-                : 'bg-gray-700 hover:bg-gray-600 text-gray-200'}`}
-            title="Retry connection (re-register with base)"
-          >
-            <MdRefresh className={retryBusy ? 'animate-spin' : ''} />
-            Retry
-          </button>
+            <Button
+              type="button"
+              size="xs"
+              variant="subtle"
+              leading={<MdRefresh className={retryBusy ? 'animate-spin' : ''} />}
+              className="ml-auto"
+              disabled={retryBusy}
+              onClick={() => onRetry(rcv_name)}
+              title="Retry connection (re-register with base)"
+            >
+              Retry
+            </Button>
           )}
         </div>
       )}
@@ -646,71 +622,18 @@ function SingleReceiver({
       {/* Cues Section. For Bilusocn the zone is independent of ident, so
           surface it in the header to disambiguate sibling modules sharing
           the same zone. */}
-      <b className="text-gray-300 mt-1 mb-1">
-        {isBilusocn && firstZone
-          ? `Zone ${firstZone} • Cues ${bilusocnCurrent.rangeStart}-${bilusocnCurrent.rangeStart + BILUSOCN_RANGE_LEN - 1}`
-          : 'Cues'}
-      </b>
-      <div className="grid grid-cols-5 gap-2 mt-1">
-        {firstZone && receiver.cues[firstZone] && receiver.cues[firstZone].map((target, k) => {
-          // In the previous version, showMapping was keyed by zone. With a single zone, we assume:
-          const item = showMapping?.[firstZone]?.[target]
-          const borderClass = item ? "border-4 border-purple-800" : "border border-gray-500";
-
-          // Determine if this cue is active by checking the continuity bits.
-          // receiver.continuity is an array of 4 64-bit numbers covering 256 outputs.
-          let continuityActive = false;
-          if (receiver.status?.continuity && receiver.status?.continuity.length === 2) {
-            const blockIndex = Math.floor(k / 64);
-            const bitIndex = k % 64;
-            const block = receiver.status.continuity[blockIndex];
-            if (block !== undefined) {
-              // Use BigInt to safely handle 64-bit operations.
-              continuityActive = (BigInt(block) & (BigInt(1) << BigInt(bitIndex))) !== BigInt(0);
-            }
-          }
-          const bgClass = continuityActive ? "bg-green-400" : "bg-red-200";
-
-          return (
-            <div
-              key={k}
-              className={`min-w-0 h-10 px-3 rounded-lg text-sm text-black flex items-center justify-center ${bgClass} cursor-pointer ${borderClass}`}
-              onClick={(e) => handleTargetClick(target, item, e)}
-            >
-              {target}
-            </div>
-          );
-        })}
+      <div className="space-y-2">
+        <b className="block text-gray-300">
+          {isBilusocn && firstZone
+            ? `Zone ${firstZone} • Cues ${bilusocnCurrent.rangeStart}-${bilusocnCurrent.rangeStart + BILUSOCN_RANGE_LEN - 1}`
+            : 'Cues'}
+        </b>
+        <ReceiverCueGrid
+          cues={receiver.cues?.[firstZone]}
+          continuity={receiver.status?.continuity}
+          itemsByTarget={showMapping?.[firstZone]}
+        />
       </div>
-
-      {/* Popup for Item Details */}
-      {popup && (
-        <div
-          className="absolute bg-gray-700 text-white p-4 rounded-md shadow-lg border border-gray-500"
-          style={{
-            top: `${popup.position.top}px`,
-            left: `${popup.position.left}px`,
-            transform: "translate(-50%, -100%)",
-            zIndex: 10,
-          }}
-        >
-          <h4 className="text-sm font-semibold">{popup.item.name}</h4>
-          {popup.item.image && (
-            <img
-              src={popup.item.image}
-              alt={popup.item.name}
-              className="mt-2 w-24 h-24 object-cover rounded-md"
-            />
-          )}
-          <button
-            className="mt-2 px-2 py-1 text-sm bg-red-500 rounded-md hover:bg-red-600"
-            onClick={() => setPopup(null)}
-          >
-            Close
-          </button>
-        </div>
-      )}
-
 
       {/* Health Bar - Muted at bottom */}
       {healthPercent !== null && (
@@ -1742,18 +1665,8 @@ export default function ReceiverDisplay({ setCurrentTab }) {
               // Only count cues that have items assigned in the show
               if (zoneMapping[target]) {
                 totalCues++;
-                
-                // Check continuity for this cue
-                if (receiver.status?.continuity && receiver.status.continuity.length === 2) {
-                  const blockIndex = Math.floor(targetIndex / 64);
-                  const bitIndex = targetIndex % 64;
-                  const block = receiver.status.continuity[blockIndex];
-                  if (block !== undefined) {
-                    const continuityActive = (BigInt(block) & (BigInt(1) << BigInt(bitIndex))) !== BigInt(0);
-                    if (continuityActive) {
-                      connectedCues++;
-                    }
-                  }
+                if (cueHasContinuity(receiver.status?.continuity, targetIndex)) {
+                  connectedCues++;
                 }
               }
             });

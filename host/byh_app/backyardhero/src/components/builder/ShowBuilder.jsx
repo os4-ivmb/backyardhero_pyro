@@ -12,7 +12,6 @@ import {
   FiInfo,
   FiTarget,
   FiGrid,
-  FiPackage,
   FiZap,
   FiMap,
   FiHelpCircle,
@@ -36,7 +35,6 @@ import { useTimelineProfiles } from "@/utils/useTimelineProfiles";
 import { asyncPrompt, asyncConfirm, asyncAlert } from "../common/AsyncPrompt";
 import SpatialLayoutMap from "./SpatialLayoutMap";
 import RacksTab from "./RacksTab";
-import InventoryTab from "./InventoryTab";
 import ControlsTab from "./ControlsTab";
 import HistoryPanel from "./HistoryPanel";
 import SequenceEditor from "./SequenceEditor";
@@ -187,7 +185,7 @@ const packShellOf = (item, shellNumber) => {
 const aerialShellLabel = (item, shellNumber) =>
   item ? (shellNumber != null ? `${item.name} #${shellNumber}` : item.name) : "";
 
-const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, items, inventory, availableDevices, receiverLabels, showMetadata, editItem, presetItem, presetTarget, stepLabel = null }) => {
+const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, items, inventory, availableDevices, receiverLabels, showMetadata, editItem, presetTarget, stepLabel = null }) => {
   // editItem present => the modal is editing an already-placed cue rather than
   // adding a new one. Same UI, but it pre-populates from the cue, keeps the
   // existing start time, excludes the cue itself from occupancy checks, and on
@@ -323,8 +321,7 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, availableDevices, zone, isEdit]);
 
-  // Seed a fresh add from the last added cue. Declared before the preset
-  // effects below so a dragged item / Target-Grid "+" still wins.
+  // Seed from the last added cue before applying any Target Grid routing.
   useEffect(() => {
     if (!isOpen || isEdit) return;
     const last = lastAddRef.current;
@@ -353,24 +350,6 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, isEdit]);
 
-  // Seed the form from an inventory item dragged onto the timeline. Only for
-  // the add flow (never when editing), and only for directly-placeable types
-  // (the drag palette already filters to those). Zone/target still default
-  // via the effect below.
-  useEffect(() => {
-    if (!isOpen || isEdit || !presetItem) return;
-    setSelectedType(presetItem.type || "CAKE_FOUNTAIN");
-    setSelectedItem(presetItem);
-    setMetaLabel(presetItem.name ?? "");
-    setSegmentId("");
-    setFireMultiple(false);
-    setMultipleCount(2);
-    setNoFuseDelay(false);
-    setShellNumber(null);
-    setError(null);
-  }, [isOpen, presetItem, isEdit]);
-
-
   // Force the routing to the receiver:cue picked from the Target Grid "+".
   // Runs after the default-zone effect above so it wins on first open.
   useEffect(() => {
@@ -379,11 +358,8 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
     setTarget(presetTarget.target);
   }, [isOpen, presetTarget, isEdit]);
 
-  // Reset transient form state whenever the modal closes. The component stays
-  // mounted (it just renders null when closed), so without this a cancelled
-  // preset add — dragging an inventory item or clicking a Target-Grid "+" then
-  // hitting Cancel — would leave the previous item/type/routing seeded for the
-  // next plain "add". The seeding effects above only *set* on open, never clear.
+  // The modal stays mounted. Clear cancelled edits and Target Grid routing
+  // so they don't carry over to the next add.
   useEffect(() => {
     if (isOpen) return;
     setSelectedType("CAKE_FOUNTAIN");
@@ -3408,11 +3384,8 @@ const SAVEABLE_ITEM_ATTRIBUTES = [
   "delay", "rackId", "rackCells", "rackName", "rackSpacing", "fireableItem",
   "fireableItemId", "fuse", "spacing", "leadInInches", "shells", "multiple",
   "steps", "firstStepFuseDelay",
-  // Operator-entered EXTRA delay on top of the item's fuse/lift delay. Must
-  // persist: the inventory-edit re-sync recomputes `delay = metaDelaySec +
-  // item fuse/lift`, so if this were dropped on save a later edit would
-  // silently collapse the cue's firing delay to just the fuse/lift. See
-  // handleSaveInventoryItem.
+  // Preserve the extra delay when refreshInventory recalculates cue timing
+  // from the item's current fuse and lift delays.
   "metaDelaySec",
   // Aerial shell lit directly into the lift charge: its delay omits the
   // shell's fuse delay (see itemFuseLiftDelay).
@@ -3629,8 +3602,6 @@ const ShowBuilder = (props) => {
     updateShow,
     createShow,
     createInventoryItem,
-    updateInventoryItem,
-    deleteInventoryItem,
     fetchInventory,
   } = useAppStore();
   const [items, setItems] = useState([]);
@@ -3648,9 +3619,6 @@ const ShowBuilder = (props) => {
   // push every existing cue at/after the insertion point back by the new
   // item's duration so it slots into the middle of the show.
   const [addItemInsertMode, setAddItemInsertMode] = useState(false);
-  // Inventory item to pre-seed the Add modal with (set when a cue is dragged
-  // from the Inventory tab onto the timeline).
-  const [addPresetItem, setAddPresetItem] = useState(null);
   // Receiver:cue to pre-seed the Add modal with (set when the "+" on an empty
   // Target Grid cell is clicked). { zone, target } | null.
   const [addPresetTarget, setAddPresetTarget] = useState(null);
@@ -3740,7 +3708,11 @@ const ShowBuilder = (props) => {
     () => computeShowWarnings(items, inventoryById, { bilusocnZones, rf433RepeatCt }),
     [items, inventoryById, bilusocnZones, rf433RepeatCt]
   );
-  const [activeTab, setActiveTab] = usePersistentState("byh.editor.activeTab", "target"); // "showdetails", "target", "racks", "inventory", "test", "layout"
+  const [activeTab, setActiveTab] = usePersistentState("byh.editor.activeTab", "target");
+  // Older sessions may have saved the retired Inventory tab.
+  useEffect(() => {
+    if (activeTab === "inventory") setActiveTab("target");
+  }, [activeTab, setActiveTab]);
   // Collapse the whole bottom tab panel (nav stays; content hides) so the
   // timeline can take the full height when the operator doesn't need the tabs.
   const [tabsCollapsed, setTabsCollapsed] = usePersistentState("byh.editor.tabsCollapsed", false);
@@ -3754,16 +3726,8 @@ const ShowBuilder = (props) => {
   // Shown when an "add from inventory" flow is triggered but the inventory is
   // empty — nudges the operator to populate their inventory first.
   const [emptyInventoryModalOpen, setEmptyInventoryModalOpen] = useState(false);
-  // Controls the inline inventory add/edit modal (reused from the Inventory
-  // page) so the operator can manage stock without leaving the editor.
   const [inventoryAddOpen, setInventoryAddOpen] = useState(false);
-  const [inventoryEditItem, setInventoryEditItem] = useState(null);
-  const openInventoryAdd = () => { setInventoryEditItem(null); setInventoryAddOpen(true); };
-  const openInventoryEdit = (item) => { setInventoryAddOpen(false); setInventoryEditItem(item); };
-  const closeInventoryForm = () => { setInventoryAddOpen(false); setInventoryEditItem(null); };
 
-  // Create or update an inventory item from the inline form, mirroring the
-  // Inventory page's normalization, then refresh so changes show immediately.
   // Fuse (+ lift, for aerial shells) delay contributed by an inventory item.
   // A cue flagged `noFuseDelay` (aerial shell lit straight into the lift
   // charge) skips the fuse term.
@@ -3773,69 +3737,14 @@ const ShowBuilder = (props) => {
       : Number(inv?.fuse_delay ?? inv?.fuseDelay ?? 0) || 0) +
     (inv?.type === "AERIAL_SHELL" ? (Number(inv?.lift_delay ?? 0) || 0) : 0);
 
-  const handleSaveInventoryItem = async (item) => {
+  const handleAddInventoryItem = async (item) => {
     const normalized = { ...item, unit_cost: parseOptionalUnitCost(item.unit_cost) };
     if (item.youtube_link && item.youtube_link.trim() !== "") {
       normalized.youtube_link = normalizeYouTubeUrl(item.youtube_link) || "";
     }
-    // Snapshot the item's fuse/lift delay BEFORE the edit so we can back out
-    // the operator's extra delay from legacy cues that never persisted
-    // `metaDelaySec` (delay = metaDelaySec + fuse/lift, so metaDelaySec =
-    // delay − old fuse/lift).
-    const preEditDelay = normalized.id
-      ? itemFuseLiftDelay((useAppStore.getState().inventoryById || {})[Number(normalized.id)])
-      : 0;
-    if (normalized.id) {
-      let metadata = normalized.metadata;
-      if (metadata && typeof metadata === "object") metadata = JSON.stringify(metadata);
-      await updateInventoryItem(normalized.id, { ...normalized, metadata });
-    } else {
-      await createInventoryItem(normalized);
-    }
+    await createInventoryItem(normalized);
     await fetchInventory?.();
-    // After an *edit*, re-sync placed cues sourced from that exact item so its
-    // changes show on the timeline immediately. A brand-new item has no placed
-    // cues yet, so only edits need this. We scope to the edited item (untouched
-    // cues keep their identity), preserve any field the record doesn't define
-    // (?? it.x, so undefined never blanks an existing value), and recompute the
-    // cue's total delay from the item's (possibly edited) fuse/lift delays plus
-    // the cue's own additional delay. Composite cues (fused lines, rack shells)
-    // carry no `itemId`, so they're skipped and keep their built-in timing.
-    if (normalized.id) {
-      const savedId = Number(normalized.id);
-      const inv = (useAppStore.getState().inventoryById || {})[savedId];
-      if (inv) {
-        setItems((prev) =>
-          prev.map((it) => {
-            if (it.itemId == null || Number(it.itemId) !== savedId) return it;
-            const dur =
-              inv.duration != null && inv.duration !== "" ? Number(inv.duration) : it.duration;
-            const itemDelay = itemFuseLiftDelay(inv, it);
-            // Preserve the operator's extra delay. Prefer the persisted
-            // `metaDelaySec`; for legacy cues that predate it, back it out of
-            // the cue's current total delay using the item's pre-edit
-            // fuse/lift so the firing time is preserved (not collapsed).
-            const extraDelay = Number.isFinite(Number(it.metaDelaySec))
-              ? Number(it.metaDelaySec)
-              : Math.max(0, (Number(it.delay) || 0) - preEditDelay);
-            return withDefaultShellDuration(applySegmentToCue({
-              ...it,
-              color: inv.color ?? it.color,
-              image: inv.image ?? it.image,
-              unit_cost: inv.unit_cost ?? it.unit_cost,
-              youtube_link: inv.youtube_link ?? it.youtube_link,
-              fuse_delay: inv.fuse_delay ?? it.fuse_delay,
-              lift_delay: inv.lift_delay ?? it.lift_delay,
-              duration: dur,
-              // Persist the resolved extra delay so future re-syncs are exact.
-              metaDelaySec: extraDelay,
-              delay: extraDelay + itemDelay,
-            }, inv));
-          })
-        );
-      }
-    }
-    closeInventoryForm();
+    setInventoryAddOpen(false);
   };
 
   // Gate the add-from-inventory entry points: returns false (and pops the
@@ -4143,11 +4052,6 @@ const ShowBuilder = (props) => {
     openAddModal(0);
   };
 
-  const handleDropInventoryOnStep = (inventoryId, stepId) => {
-    setAddStepTarget(stepId);
-    handleDropInventory(inventoryId, 0);
-  };
-
   const handleTabChange = (tabName) => {
     // Save current scroll position
     const scrollY = window.scrollY;
@@ -4401,8 +4305,7 @@ const ShowBuilder = (props) => {
       // inventory item OWNS its length + fuse/lift timing, so re-derive those
       // from the live item -- otherwise a cue's stale `duration` snapshot
       // shadows a later inventory edit and "adding length to a non-lengthed
-      // item" never shows on the timeline, even after reload. Mirrors the
-      // in-builder re-sync in handleSaveInventoryItem.
+      // item" never shows on the timeline, even after reload.
       const merged = { ...InvItemWithoutId, ...item };
       // Duration: prefer the item's current value when it has one set.
       if (inv_item.duration != null && inv_item.duration !== "") {
@@ -4461,12 +4364,7 @@ const ShowBuilder = (props) => {
   };
 
   const openAddModal = (time, opts = {}) => {
-    // Don't gate on inventory here: the Add modal also supports GENERIC cues
-    // (name + typed duration) that need no inventory item, so an operator with
-    // an empty inventory can still lay out a show. The inventory-item flows
-    // (target-grid "+", drag-from-inventory) keep their own requireInventory
-    // gate.
-    setAddPresetItem(null);
+    // Generic cues need no inventory. Only the Target Grid checks for stock.
     setAddPresetTarget(null);
     setAddItemStartTime(time);
     setAddItemInsertMode(!!opts.insert);
@@ -4478,23 +4376,8 @@ const ShowBuilder = (props) => {
     // Clear insert mode so a cancelled insert doesn't leak into the next add
     // (e.g. a copy/place, which calls addItemToTimeline directly).
     setAddItemInsertMode(false);
-    setAddPresetItem(null);
     setAddPresetTarget(null);
     setAddStepTarget(null);
-  };
-
-  // An inventory item was dragged from the Inventory tab onto the timeline at
-  // `time`. Open the add flow pre-seeded with that item so the operator only
-  // needs to confirm the receiver/cue routing.
-  const handleDropInventory = (inventoryId, time) => {
-    // inventoryId arrives as a number (Timeline parseInt's the drag payload);
-    // coerce each candidate id too so string/number id shapes still match.
-    const inv = inventory.find((i) => Number(i.id) === Number(inventoryId));
-    if (!inv) return;
-    setAddPresetItem(inv);
-    setAddPresetTarget(null);
-    setAddItemStartTime(Math.max(0, time));
-    setIsAddModalOpen(true);
   };
 
   // The "+" on an empty Target Grid cell was clicked. Open the add flow with
@@ -4502,7 +4385,6 @@ const ShowBuilder = (props) => {
   // item. Start time defaults to 0; it can be dragged on the timeline after.
   const openAddModalAtTarget = (zone, target) => {
     if (!requireInventory()) return;
-    setAddPresetItem(null);
     setAddPresetTarget({ zone, target });
     setAddItemStartTime(0);
     setIsAddModalOpen(true);
@@ -5735,7 +5617,6 @@ const ShowBuilder = (props) => {
                   steps={sequenceSteps}
                   receiverLabels={receiverLabels}
                   onAddToStep={openAddModalForStep}
-                  onDropInventory={handleDropInventoryOnStep}
                   onEditItem={openEditModal}
                   onRemoveItem={handleItemDelete}
                   onRemoveStep={handleRemoveStep}
@@ -5758,7 +5639,6 @@ const ShowBuilder = (props) => {
                 openAddModal={openAddModal}
                 openEditModal={openEditModal}
                 onItemDelete={handleItemDelete}
-                onDropInventory={handleDropInventory}
                 bodyFill
                 setSelectedItem={(item) => handleItemSelect(item, false)}
                 selectedItem={selectedItem}
@@ -5925,7 +5805,6 @@ const ShowBuilder = (props) => {
                   { key: "showdetails", label: "Show Details", Icon: FiInfo },
                   { key: "target", label: "Target Grid", Icon: FiTarget },
                   { key: "racks", label: "Racks", Icon: FiGrid },
-                  { key: "inventory", label: "Inventory", Icon: FiPackage },
                   { key: "layout", label: "Show Layout", Icon: FiMap },
                   ...(simulationEnabled ? [{ key: "simulation", label: "3D Preview", Icon: FiBox }] : []),
                 ].map(({ key, label, Icon }) => {
@@ -6131,15 +6010,6 @@ const ShowBuilder = (props) => {
                 />
               )}
 
-              {activeTab === "inventory" && (
-                <InventoryTab
-                  inventory={inventory}
-                  onAddInventory={openInventoryAdd}
-                  onEditInventory={openInventoryEdit}
-                  onRefreshInventory={fetchInventory}
-                />
-              )}
-
               {activeTab === "test" && (
                 <TestShowBuilder
                   receivers={testShowReceivers}
@@ -6189,7 +6059,6 @@ const ShowBuilder = (props) => {
             onAdd={addItemToTimeline}
             startTime={addItemStartTime}
             insertMode={addItemInsertMode}
-            presetItem={addPresetItem}
             presetTarget={addPresetTarget}
             items={items}
             inventory={inventory}
@@ -6258,7 +6127,7 @@ const ShowBuilder = (props) => {
                   variant="primary"
                   onClick={() => {
                     setEmptyInventoryModalOpen(false);
-                    openInventoryAdd();
+                    setInventoryAddOpen(true);
                   }}
                 >
                   Add inventory item
@@ -6267,22 +6136,16 @@ const ShowBuilder = (props) => {
             }
           >
             <p className="text-sm text-fg-secondary">
-              There are no items in your inventory yet, so there's nothing to
-              place on the timeline. Add a cake, shell, or other item to your
-              inventory, then it'll be ready to drop on the timeline.
+              Add a cake, shell, or other item to your inventory, then select
+              it when you add a cue.
             </p>
           </Modal>
 
-          {/* Inline inventory add/edit form (reused from the Inventory page)
-              so stock can be added or edited without leaving the editor. */}
           <AddInventoryForm
             simulationEnabled={simulationEnabled}
             showNewItem={inventoryAddOpen}
-            activeItem={inventoryEditItem}
-            addItemFnc={handleSaveInventoryItem}
-            deleteInventoryItem={deleteInventoryItem}
-            onItemDeleted={closeInventoryForm}
-            onDismiss={closeInventoryForm}
+            addItemFnc={handleAddInventoryItem}
+            onDismiss={() => setInventoryAddOpen(false)}
           />
         </div>
 

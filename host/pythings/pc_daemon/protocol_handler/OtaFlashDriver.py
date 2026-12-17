@@ -43,8 +43,8 @@ OTA_CHUNK_BYTES = 29
 # (flash_recover level 0) even after a later chunk has reached the receiver.
 NRF_USB_WINDOW = 4
 NRF_USB_MIN_FW = 15
-# BHAR-23: on Windows the v38 base stopped answering in the middle of
-# four-deep transfers. Pace each write by its reply on that USB path.
+# Both Windows (BHAR-23) and macOS (Omni v49) lost USB traffic during
+# four-deep transfers. Pace each write by its reply on those paths.
 # A single nRF command (including the base's RF retries) needs much
 # less time than a queued burst or an SX batch.
 NRF_SINGLE_ACK_TIMEOUT_S = 1.5
@@ -427,7 +427,10 @@ class OtaFlashDriver:
                 and getattr(self.parent, "dongle_radio", None) == RADIO_NRF24
                 and getattr(self.parent, "dongle_link", "usb") == "usb"
                 and (getattr(self.parent, "dongle_fw_version", None) or 0) >= NRF_USB_MIN_FW):
-            if sys.platform == "win32":
+            # Docker Desktop runs this daemon on Linux. The serial bridge
+            # reports the Mac's actual device path in its config reply.
+            port = getattr(self.parent, "serial_addr", None) or ""
+            if sys.platform in ("win32", "darwin") or port.startswith(("/dev/cu.", "/dev/tty.")):
                 ack_timeout = min(ack_timeout, NRF_SINGLE_ACK_TIMEOUT_S)
             else:
                 window = NRF_USB_WINDOW
@@ -511,8 +514,11 @@ class OtaFlashDriver:
                 return
             if evt.get("ident") and evt["ident"] != self.state.target_ident:
                 return
-            self._last_dongle_event = time.monotonic()
             phase = evt.get("phase")
+            # Preserve the duration of the outage in the failure log.
+            # A boot banner is not a reply from the lost session.
+            if phase != "reboot":
+                self._last_dongle_event = time.monotonic()
             if self._rejoined:
                 return
             if phase == "busy" and stage == OtaPhase.PREP:

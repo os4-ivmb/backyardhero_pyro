@@ -71,10 +71,6 @@ const ControlsTab = () => {
           Insert an item — every cue at or after that time shifts back to make
           room for the new one.
         </Row>
-        <Row keys={["Drag from Inventory"]}>
-          Drag a row from the Inventory tab onto the timeline to add that item
-          at the drop time.
-        </Row>
         <Row keys={["Drag"]}>Move an item along the timeline.</Row>
         <Row keys={["Alt", "Drag"]}>Bypass snap while dragging for fine adjustment.</Row>
         <Row keys={["Drag selection"]}>

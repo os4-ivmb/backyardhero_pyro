@@ -1,10 +1,12 @@
 import React, { useState, useMemo } from "react";
-import axios from "axios";
 import { FaMusic, FaTrashAlt, FaArrowDown } from "react-icons/fa";
 import { FiPlay, FiDownload, FiChevronDown, FiRotateCcw } from "react-icons/fi";
 
 import useAppStore from "@/store/useAppStore";
-import { Section, Card, Button, IconButton, Badge, cn } from "@/design";
+import {
+  Section, Card, Button, IconButton, Badge, cn,
+  Table, THead, TH, TBody, TR, TD,
+} from "@/design";
 import { computeShowStats, formatShowCreatedAt } from "@/util/showStats";
 import { parseAudioField } from "@/utils/audioTracks";
 import { asyncAlert, asyncConfirm } from "@/components/common/AsyncPrompt";
@@ -13,12 +15,12 @@ import { isManualSequenceShow } from "@/util/showConfig";
 import ImportShowModal from "@/components/console/import/ImportShowModal";
 import { applySegmentToCue } from "@/util/segments";
 
-// Empty-state surface for the console: a clean picker for staging shows.
-// Replaces:
-//   - the "No Show Staged Yet!" copy + heavy table inside StatusPanel
-//   - the slide-out ShowBrowser drawer that lived behind a `<` toggle
-// Both anti-patterns from the brief: weak primary action and table chrome
-// noise.
+const statColumns = [
+  { key: "cues", label: "Cues" },
+  { key: "shells", label: "Shells" },
+  { key: "racks", label: "Racks" },
+  { key: "nonShellItems", label: "Other items" },
+];
 
 const formatDuration = (s) => {
   if (!s || !Number.isFinite(s)) return "—";
@@ -88,8 +90,8 @@ export default function ShowPicker({
     if (!r.ok) await asyncAlert({ title: "Un-archive failed", message: r.error });
   };
 
-  const renderTile = (show) => (
-    <ShowTile
+  const renderRow = (show) => (
+    <ShowRow
       key={show.id}
       show={show}
       stats={show.stats ?? computeShowStats(show, inventoryById)}
@@ -102,7 +104,7 @@ export default function ShowPicker({
   );
 
   return (
-    <div className="w-full max-w-5xl mx-auto px-4 sm:px-6 py-8">
+    <div className="w-full max-w-5xl mx-auto px-4 lg:px-6 py-8">
       <Section
         title={title}
         description={description}
@@ -137,9 +139,7 @@ export default function ShowPicker({
         ) : (
           <div className="flex flex-col gap-4">
             {activeShows.length > 0 ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                {activeShows.map(renderTile)}
-              </div>
+              <ShowTable>{activeShows.map(renderRow)}</ShowTable>
             ) : (
               <Card padding="lg" tone="neutral" className="text-center">
                 <p className="text-fg-secondary">
@@ -161,9 +161,7 @@ export default function ShowPicker({
                   <span className="num text-2xs text-fg-muted">{archivedShows.length}</span>
                 </button>
                 {archivedOpen ? (
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {archivedShows.map(renderTile)}
-                  </div>
+                  <ShowTable archived>{archivedShows.map(renderRow)}</ShowTable>
                 ) : null}
               </div>
             ) : null}
@@ -179,59 +177,70 @@ export default function ShowPicker({
   );
 }
 
-function ShowTile({ show, stats, isLoaded, stageLabel, onStage, onDelete, onUnarchive }) {
+function ShowTable({ archived, children }) {
   return (
-    <Card
-      padding="md"
-      tone="neutral"
-      className="group hover:border-border-strong transition-colors flex flex-col gap-3"
-    >
-      <div className="flex items-start justify-between gap-2 min-w-0">
-        <div className="min-w-0">
-          <h3 className="text-base font-semibold text-fg-primary truncate">
-            {show.name || "Untitled show"}
-          </h3>
-          <div className="flex items-center gap-2 mt-1 text-2xs text-fg-muted">
-            {(show.manual ?? isManualSequenceShow(show)) ? (
-              <span className="text-accent">Manual sequence</span>
-            ) : (
-              <span className="num">{formatDuration(show.duration)}</span>
-            )}
-            {(show.hasAudio || show.audio_file) ? (
-              <>
-                <span>·</span>
-                <span className="inline-flex items-center gap-1 text-accent">
-                  <FaMusic aria-hidden /> Audio
-                </span>
-              </>
-            ) : null}
-            {(show.imported ?? isImportedShow(show)) ? (
-              <>
-                <span>·</span>
-                <span
-                  className="inline-flex items-center gap-1 text-fg-secondary"
-                  title="Imported show"
-                >
-                  <FaArrowDown aria-hidden /> Imported
-                </span>
-              </>
-            ) : null}
-          </div>
+    <Table className="[&_thead]:bg-surface-2 [&_thead]:text-fg-secondary max-lg:[&_tr>*]:px-2">
+      <caption className="sr-only">{archived ? "Archived shows" : "Active shows"}</caption>
+      <THead>
+        <TH>Show</TH>
+        <TH align="right">Duration</TH>
+        {statColumns.map(({ key, label }) => (
+          <TH key={key} align="right">{label}</TH>
+        ))}
+        <TH>{archived ? "Archived" : "Created"}</TH>
+        <TH align="right">Actions</TH>
+      </THead>
+      <TBody>{children}</TBody>
+    </Table>
+  );
+}
+
+function ShowRow({ show, stats, isLoaded, stageLabel, onStage, onDelete, onUnarchive }) {
+  const name = show.name || "Untitled show";
+  return (
+    <TR className="hover:bg-surface-2/60 focus-within:bg-surface-2/60">
+      <th scope="row" className="min-w-36 px-3 py-2 text-left font-normal">
+        <div className="text-base font-semibold text-fg-primary [overflow-wrap:anywhere]">
+          {name}
         </div>
-        {isLoaded ? <Badge tone="ok">Loaded</Badge> : null}
-      </div>
-
-      <ShowStatGrid stats={stats} />
-
-      <div className="flex items-center justify-between gap-2 mt-auto pt-2 border-t border-border-subtle">
-        <span className="text-2xs text-fg-muted">
-          {show.archived_at
-            ? `Archived ${formatShowCreatedAt(show.archived_at)}`
-            : `Created ${formatShowCreatedAt(stats.createdAt)}`}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary">
+          {isLoaded ? <Badge tone="ok" size="xs">Loaded</Badge> : null}
+          {(show.hasAudio || show.audio_file) ? (
+            <span className="inline-flex items-center gap-1 text-accent">
+              <FaMusic aria-hidden /> Audio
+            </span>
+          ) : null}
+          {(show.imported ?? isImportedShow(show)) ? (
+            <span className="inline-flex items-center gap-1" title="Imported show">
+              <FaArrowDown aria-hidden /> Imported
+            </span>
+          ) : null}
+        </div>
+      </th>
+      <TD align="right">
+        {(show.manual ?? isManualSequenceShow(show)) ? (
+          <span className="text-xs text-accent lg:whitespace-nowrap">Manual sequence</span>
+        ) : (
+          <span className="num font-mono">{formatDuration(show.duration)}</span>
+        )}
+      </TD>
+      {statColumns.map(({ key }) => (
+        <TD key={key} align="right" numeric>{stats[key]}</TD>
+      ))}
+      <TD className="min-w-24">
+        <span className="block text-balance text-xs text-fg-secondary lg:whitespace-nowrap">
+          {formatShowCreatedAt(show.archived_at || stats.createdAt)}
         </span>
-        <div className="flex items-center gap-1.5">
+      </TD>
+      <TD align="right">
+        <div className={cn(
+          "flex items-center justify-end gap-1.5 py-2",
+          onUnarchive && "max-lg:grid max-lg:grid-flow-col max-lg:grid-rows-2"
+        )}>
           <IconButton
             label="Delete show"
+            aria-label={`Delete show ${name}`}
+            className="row-span-2"
             variant="danger"
             size="sm"
             onClick={onDelete}
@@ -243,6 +252,7 @@ function ShowTile({ show, stats, isLoaded, stageLabel, onStage, onDelete, onUnar
               size="sm"
               variant="outline"
               leading={<FiRotateCcw />}
+              aria-label={`Un-archive ${name}`}
               onClick={onUnarchive}
             >
               Un-archive
@@ -252,38 +262,13 @@ function ShowTile({ show, stats, isLoaded, stageLabel, onStage, onDelete, onUnar
             size="sm"
             variant="primary"
             leading={<FiPlay />}
+            aria-label={`${stageLabel} ${name}`}
             onClick={onStage}
           >
             {stageLabel}
           </Button>
         </div>
-      </div>
-    </Card>
-  );
-}
-
-// Compact 4-up of the headline figures for a show. Sized to fit two rows
-// inside a picker card without crowding the title or actions.
-function ShowStatGrid({ stats }) {
-  const cells = [
-    { label: "Cues", value: stats.cues },
-    { label: "Shells", value: stats.shells },
-    { label: "Racks", value: stats.racks },
-    { label: "Other items", value: stats.nonShellItems },
-  ];
-  return (
-    <div className="grid grid-cols-4 gap-2">
-      {cells.map((c) => (
-        <div
-          key={c.label}
-          className="rounded-sm bg-surface-1 border border-border-subtle px-2 py-1.5 min-w-0"
-        >
-          <div className="text-2xs text-fg-muted truncate">{c.label}</div>
-          <div className="num text-sm text-fg-primary leading-none mt-0.5 tabular-nums">
-            {c.value}
-          </div>
-        </div>
-      ))}
-    </div>
+      </TD>
+    </TR>
   );
 }

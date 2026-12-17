@@ -23,11 +23,19 @@ The Windows host now waits for each nRF24 USB reply and retries a missing reply 
 
 Dedicated dongle v39 can disconnect and reconnect USB once per stall while retaining its session. It tries this after four seconds of blocked output or eight seconds without a transfer attempt or new progress. Cached replies and pings alone cannot postpone recovery. The 30-second progress deadline still runs. The receiver needs no protocol change.
 
+## RX157 on macOS, December 17
+
+The local Docker daemon sent the 392,608-byte dedicated v38 image through an Omni v49 USB base with four nRF24 chunks in flight. On two runs the bridge lost the port and the base reported `reset_reason=3` after 3,552 and 4,816 confirmed chunks. This records a software reset. The v49 USB output watchdog calls `esp_restart()` after eight seconds of persistent blockage, but the boot message cannot identify the caller. The earlier replies with `last=144` and `last=2404` came from a receiver already ahead of the host's retries.
+
+On a third attempt, progress slowed to about one chunk per second, then stopped at 2,628. The bridge reopened twice without a boot message. The host ended the job after 20 seconds of silence. This run establishes a loss of communication. The initiating fault remains unknown.
+
+The daemon now uses the single-chunk Windows pacing on macOS, including a Linux container connected to a Mac serial port. This change works with the existing v49 base. Omni v50 also brings the dedicated base's USB recovery to the Omni USB role. If a full restart is still necessary, the boot message can include `cause=ota_usb_tx_stall` or `cause=ota_usb_connect_failed`.
+
 ## Measuring transfer speed
 
 The panel reports average firmware bytes acknowledged per second from the start of streaming through the most recent progress. The estimate excludes the handshake, reboot and version check. The radio bit rate only describes the time spent sending bits over the air.
 
-Check the daemon's `OTA: starting job` log for the window size. Windows uses `window=1`. Other hosts can queue four 29-byte chunks with a USB nRF24 base on firmware v15 or newer. They drain the queue every 64 chunks to let the base service its heartbeat. SX1280 already batches frames. It and unknown or older bases use `window=1`.
+Check the daemon's `OTA: starting job` log for the window size. Windows and macOS use `window=1`. Other hosts can queue four 29-byte chunks with a USB nRF24 base on firmware v15 or newer. They drain the queue every 64 chunks to let the base service its heartbeat. SX1280 already batches frames. It and unknown or older bases use `window=1`.
 
 The host counts only contiguous, individually acknowledged chunks. If a later reply arrives first, the host asks the base to replay the missing acknowledgement. After a retry, the host drains outstanding work and sends the next 16 chunks individually. The retry count covers host requests. The base can make multiple radio attempts without incrementing that count.
 
@@ -36,7 +44,7 @@ The host counts only contiguous, individually acknowledged chunks. If a later re
 Capture elapsed time, the last chunk index, the receiver and dongle firmware versions, and the corresponding daemon and bridge log window. The settings panel shows host retries and the last USB drop count received from the dongle. A completely blocked link may prevent the latest count from reaching the host.
 
 - Rising `serial_dropped` shows that the dongle could not deliver complete replies. Older firmware may report cumulative drops across jobs.
-- On dedicated v39, `usb_reconnects` in the last heartbeat counts USB recovery attempts. `Dongle boot` in the daemon log records a restart if its boot message reached the host.
+- On dedicated v39 and Omni v50 or later, `usb_reconnects` in the last heartbeat counts USB recovery attempts. `None` means the field was absent. `Dongle boot` in the daemon log records a restart if its boot message reached the host.
 - Repeated `nack` responses with `got_ack=false` and continuing heartbeats show a live serial path with no usable receiver acknowledgment.
 - `stream_timeout` or `no chunk progress` means new data stopped advancing even if other messages continued.
 - `not in OTA stream phase` means the dongle no longer has the expected session. Correlate it with bridge reopen events or a reset. Reopening the port alone does not establish a reset.
@@ -44,6 +52,7 @@ Capture elapsed time, the last chunk index, the receiver and dongle firmware ver
 
 ## Verification and remaining work
 
+- An offline replay paired the daemon with the compiled Omni v50 chunk handlers and the staged RX157 v38 image (CRC32 `4552609c`). With simulated lost replies, missing input at chunk 2,628, blocked output at 3,552 and a truncated command at 4,816, the simulated receiver got all 13,539 chunks in order. The bytes matched the staged image after two USB reconnects and no full reset.
 - The Windows simulation transfers 392,608 synthetic bytes with interruptions at chunks 3,696 and 8,351. A separate in-memory run paired the host worker with the compiled v39 chunk handlers and the local 392,752-byte v38 receiver image. It recovered from lost input, blocked output and lost replies, with a byte-for-byte match. The local image differs from the release in BHAR-23.
 - [Firmware simulations](tests/test_dongle_ota.py) compile the C++ handlers from both sketches against a fake serial port, clock and radio. They cover same-tick checks, clock rollover, persistent blockage, interrupted JSON, a lost midpoint ACK, short frames, expiry and abandoned streams.
 - [Host simulations](../host/pythings/tests/test_ota_recovery.py) exercise the worker and serial parser, including silence at each stage, ongoing heartbeats without progress, fatal replies, cancellation during recovery, a handler replacement and a subsequent job.
