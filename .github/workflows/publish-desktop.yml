@@ -26,7 +26,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: npm install --prefix "$RUNNER_TEMP/release" --ignore-scripts --no-audit yaml@2.7.0
+      - run: npm ci --prefix .github/scripts --ignore-scripts --no-audit
       - name: Test desktop promotion
         env:
           DIGEST: ${{ inputs.digest }}
@@ -35,7 +35,7 @@ jobs:
             echo "::error::Missing or invalid Docker digest from the build job"
             exit 1
           fi
-          NODE_PATH="$RUNNER_TEMP/release/node_modules" node .github/scripts/test-release.cjs desktop
+          npm test --prefix .github/scripts
       - uses: actions/download-artifact@v4
         with:
           path: dist-artifacts
@@ -50,7 +50,11 @@ jobs:
       - name: Promote signed platform release
         env:
           DESKTOP_PLATFORM: ${{ inputs.platform }}
-          NODE_PATH: ${{ runner.temp }}/release/node_modules
+          DOWNLOAD_STORAGE: ${{ vars.DOWNLOAD_STORAGE }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           VERSION: ${{ inputs.version }}
           FIRMWARE_SIGNING_KEY: ${{ secrets.FIRMWARE_SIGNING_KEY }}
           HOST_IMAGE_DIGEST: ${{ vars.HOST_IMAGE || 'os4ivmb/backyardhero' }}@${{ inputs.digest }}

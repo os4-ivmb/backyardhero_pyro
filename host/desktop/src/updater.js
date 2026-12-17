@@ -5,8 +5,8 @@
  *
  * electron-updater pulls latest.yml / latest-mac.yml from the generic feed
  * configured in electron-builder.yml (https://backyard-hero.com/download/desktop/),
- * which is the same static path the publish job rsyncs the installers + feed
- * files to. On Windows (NSIS) it downloads the new installer in the background
+ * which stays the same when Cloudflare serves installer bytes from R2.
+ * On Windows (NSIS) it downloads the new installer in the background
  * and applies it on quit; on macOS the same flow works once the app is signed
  * + notarized.
  *

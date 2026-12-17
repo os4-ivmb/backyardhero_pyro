@@ -1,0 +1,29 @@
+name: Copy current downloads to R2
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    if: github.repository == 'os4-ivmb/backyardhero_pyro' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-downloads
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --prefix .github/scripts --ignore-scripts --no-audit
+      - run: node --test .github/scripts/test-storage.cjs
+      - name: Verify signed public releases and copy current binaries
+        env:
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: node .github/scripts/migrate-downloads.cjs --mirror-current

@@ -75,6 +75,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - run: npm ci --prefix .github/scripts --ignore-scripts --no-audit
+      - run: node --test .github/scripts/test-storage.cjs
       - uses: actions/download-artifact@v4
         with:
           name: firmware
@@ -83,6 +85,11 @@ jobs:
         env:
           DEVICE: ${{ needs.candidate.outputs.device }}
           SRC_DIR: artifacts
+          DOWNLOAD_STORAGE: ${{ vars.DOWNLOAD_STORAGE }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           FIRMWARE_SIGNING_KEY: ${{ secrets.FIRMWARE_SIGNING_KEY }}
           DEPLOY_KEY: ${{ secrets.DOWNLOAD_DEPLOY_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.DOWNLOAD_DEPLOY_KNOWN_HOSTS }}

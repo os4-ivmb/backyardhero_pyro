@@ -165,12 +165,35 @@ async function verifyRemote(base, entries) {
     const resp = await fetch(base + '/' + encodeURIComponent(name), {
       redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(240000),
     });
-    check(resp.ok, 'Missing published file ' + name);
+    check(resp.status === 200, 'Cannot verify ' + name + ' HTTP ' + resp.status);
     const hash = crypto.createHash('sha256');
     for await (const bytes of resp.body) hash.update(bytes);
     check(hash.digest('hex') === (Buffer.isBuffer(source) ? digest(source) : fileHash(source)),
       'Public file differs from candidate ' + name);
   }
+}
+
+function releaseStorage(env) {
+  const mode = env.DOWNLOAD_STORAGE || 'ssh';
+  if (mode === 'ssh') return { mode };
+  check(mode === 'mirror' || mode === 'r2', 'Invalid DOWNLOAD_STORAGE');
+  const { openBucket, syncAsset } = require('./r2.cjs');
+  const bucket = openBucket(env);
+  return { mode, upload: (key, file) => syncAsset(bucket, key, file) };
+}
+
+// Only versioned binaries move to R2. The SSH origin continues to serve signed
+// recovery records, feeds and indexes. Verify the customer URL in every mode.
+async function publishImmutable(storage, subdir, base, assets, snapshot, copy = send, verify = verifyRemote) {
+  if (storage.mode !== 'ssh') {
+    check(new URL(base).pathname === '/download/' + subdir, 'Unexpected R2 public path ' + base);
+    for (const [name, file] of Object.entries(assets)) {
+      await storage.upload('download/' + subdir + '/' + name, file);
+    }
+  }
+  const immutable = { ...assets, ...snapshot };
+  copy(subdir, storage.mode === 'r2' ? snapshot : immutable, true);
+  await verify(base, immutable);
 }
 
 function canAdvance(previous, candidate) {
@@ -195,6 +218,10 @@ async function main() {
   const key = env.FIRMWARE_SIGNING_KEY;
   delete env.FIRMWARE_SIGNING_KEY;
   check(key, 'Configure FIRMWARE_SIGNING_KEY before publishing');
+  const storage = env.DRY_RUN === '1' ? null : releaseStorage(env);
+  // Do not pass bucket credentials to Python, Docker or rsync.
+  delete env.R2_ACCESS_KEY_ID;
+  delete env.R2_SECRET_ACCESS_KEY;
   const stage = env.DESKTOP_PLATFORM;
   if (host) check(stage === 'windows' || stage === 'macos', 'Missing desktop platform');
   let app = await read(desk + '/manifest.json');
@@ -229,9 +256,8 @@ async function main() {
   const base = host ? desk : fw + '/' + product;
   // Keep the signed record usable for recovery after the next feed change.
   const suffix = host && stage === 'windows' ? '-windows' : '';
-  const immutable = { ...candidate.assets, ['release-v' + candidate.latest.version + suffix + '.json']: json(candidate.latest) };
-  send(subdir, immutable, true);
-  await verifyRemote(base, immutable);
+  const snapshot = { ['release-v' + candidate.latest.version + suffix + '.json']: json(candidate.latest) };
+  await publishImmutable(storage, subdir, base, candidate.assets, snapshot);
   if (host && !macOnly) {
     const [repo, sha] = app.image.split('@');
     const inspect = ref => execFileSync('docker', ['buildx', 'imagetools', 'inspect', ref], { encoding: 'utf8' });
@@ -260,5 +286,7 @@ async function main() {
   await verifyRemote(fw.slice(0, fw.lastIndexOf('/')), { 'manifest.json': indexes['manifest.json'] });
 }
 
-module.exports = { firmware, desktop, canAdvance, checkHost };
+module.exports = {
+  firmware, desktop, canAdvance, checkHost, releaseStorage, publishImmutable, verifyRemote, read, fileHash,
+};
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });

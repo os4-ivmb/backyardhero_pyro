@@ -10,8 +10,8 @@ directories:
 # this URL; configuring it here makes electron-builder (a) emit those feed
 # files + .blockmap during the build and (b) embed app-update.yml into the
 # packaged app so the runtime knows where to look. We DON'T let
-# electron-builder upload (CI runs `--publish never`): the installers + feed
-# files are rsynced to this same static path by .github/scripts/publish_desktop.sh.
+# electron-builder upload (CI runs `--publish never`). The promotion job
+# preserves these public paths whether the binaries live on R2 or the site.
 publish:
   - provider: generic
     url: https://backyard-hero.com/download/desktop/
