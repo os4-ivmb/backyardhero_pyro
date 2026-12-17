@@ -20,13 +20,12 @@ class OtaRecoveryTests(unittest.TestCase):
         for sketch in ("os4_dongle/os4_dongle.ino", "byh_omni/omni_dongle.cpp"):
             with self.subTest(sketch=sketch), tempfile.TemporaryDirectory() as directory:
                 source = (DEVICES / sketch).read_text()
-                limits = re.findall(r"^#define OTA_(?:PROGRESS_TIMEOUT_MS|USB_\w+_MS) .+",
+                limits = re.findall(r"^#define OTA_(?:PROGRESS_TIMEOUT_MS|USB_\w+) .+",
                                     source, re.M)
-                names = ("otaWriteSpace otaWriteJson otaEmitLineNonBlocking serviceUsbTxStallWatchdog "
+                names = ("otaWriteSpace otaWriteJson otaEmitLineNonBlocking serviceOtaUsbRecovery "
+                         "serviceUsbTxStallWatchdog "
                          "otaNoteProgress emitOtaAckCompact sendPreparedOtaDataFrame "
                          "abortOtaSession serviceOtaProgressTimeout pruneInactiveReceivers hexNyb parseHexBlobC handleFlashDataC")
-                if sketch.startswith("os4_dongle/"):
-                    names += " serviceOtaUsbRecovery"
                 code = "\n".join([STUBS, *limits, *(handler(source, name) for name in names.split()), TEST])
                 binary = Path(directory) / "test"
                 subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-o", binary],
@@ -71,12 +70,12 @@ uint32_t millis() { return tick; }
 void delay(uint32_t n) { tick += n; }
 void yield() {}
 void esp_restart() { ++resets; }
-uint32_t otaLastTransferMs, disconnects, connects;
+uint32_t otaLastTransferMs, disconnects, connects, otaUsbResetTag;
 uint16_t serialBufferIndex, otaUsbReconnects;
-bool otaUsbRetried, mounted = true;
+bool otaUsbRetried, mounted = true, canConnect = true;
 bool tud_mounted() { return mounted; }
 bool tud_disconnect() { ++disconnects; return true; }
-bool tud_connect() { ++connects; return true; }
+bool tud_connect() { ++connects; return canConnect; }
 size_t otaBlockedWriteSize;
 bool otaActive=true, otaPollGrace, otaPartialLine;
 uint8_t otaPhase=1, otaLastFrame[32], otaLastFrameLen;
@@ -164,7 +163,6 @@ int main() {
     assert(otaActive && numReceivers == 2 && otaChunksAcked == idx + 1);
   }
   assert(!resets && sends == otaTotalChunks);
-#ifdef OTA_USB_REQUEST_GAP_MS
   // BHAR-23: an open COM port can stop carrying requests even while
   // heartbeats still fit. Leave ordinary RF retries and rejoin alone.
   tick = otaProgressMs = UINT32_MAX - 500;
@@ -178,6 +176,11 @@ int main() {
   otaPhase = 1; mounted = false; serviceOtaUsbRecovery(); assert(!disconnects);
   mounted = true; Serial.pending = 1; serviceOtaUsbRecovery(); assert(!disconnects);
   Serial.pending = 0; serialBufferIndex = 42;
+#ifdef OTA_USB_RESET_STALL
+  dcfg.hubMode = true;
+  serviceOtaUsbRecovery(); assert(!disconnects && !otaUsbRetried);
+  dcfg.hubMode = false;
+#endif
   serviceOtaUsbRecovery();
   assert(otaActive && !resets && disconnects == 1 && connects == 1);
   assert(!serialBufferIndex && otaPartialLine && otaUsbReconnects == 1);
@@ -214,8 +217,8 @@ int main() {
   }
   assert(otaProgressMs == progress && sends == otaTotalChunks + 2);
   tick = progress + OTA_PROGRESS_TIMEOUT_MS;
+  otaUsbRetried = false;
   serviceOtaUsbRecovery(); assert(disconnects == 3);
-#endif
   // Loss of flash_end, even with repeated traffic, must release the dongle.
   tick = otaProgressMs = UINT32_MAX - 1000;
   tick += 29999; otaNoteProgress(otaLastAckedChunk); serviceOtaProgressTimeout();
@@ -226,6 +229,25 @@ int main() {
   tick += 10001; pruneInactiveReceivers(); assert(numReceivers == 1);
   otaActive = true; otaPhase = 2;
   serviceOtaProgressTimeout(); assert(otaActive && aborts == 1);
+
+  // Just one USB reconnect per stall. A persistently blocked, open
+  // port must still reach the restart backstop after that attempt.
+  otaPhase = 1; otaProgressMs = otaLastTransferMs = tick;
+  Serial.room = 0;
+  otaEmitLineNonBlocking("OA", 2);
+  tick += OTA_USB_TX_RECONNECT_MS;
+  serviceOtaUsbRecovery(); serviceUsbTxStallWatchdog();
+  assert(disconnects == 4 && connects == 4 && !resets);
+  otaEmitLineNonBlocking("OA", 2);
+  tick += OTA_USB_TX_STALL_RESTART_MS;
+  serviceOtaUsbRecovery(); serviceUsbTxStallWatchdog();
+  assert(disconnects == 4 && connects == 4 && resets == 1);
+#ifdef OTA_USB_RESET_STALL
+  assert(otaUsbResetTag == OTA_USB_RESET_STALL);
+  otaUsbRetried = false; canConnect = false;
+  serviceOtaUsbRecovery();
+  assert(resets == 2 && otaUsbResetTag == OTA_USB_RESET_CONNECT);
+#endif
 }
 """
 

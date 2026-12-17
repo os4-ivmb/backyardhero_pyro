@@ -115,6 +115,178 @@ int main() {
 }
 """)
 
+    def test_receiver_ack_pipeline(self):
+        for name in ("byh_omni", "os4_receiver"):
+            with self.subTest(name=name):
+                source = (ROOT / name / (name + ".ino")).read_text()
+                helpers = "refreshAckPayload serviceAckRefresh loadConfigResponseIntoAck refreshOtaAckPayload"
+                if name == "byh_omni":
+                    helpers = "radioLoadReply " + helpers
+                run("""
+#include <cstring>
+#include <deque>
+uint32_t tick, lastAckPayloadRefresh;
+uint32_t millis() {return tick;}
+bool configResponsePending, lastAckPayloadValid, sx;
+uint8_t rftReplyType;
+struct {int loads, cfgHold, loadsSame, loadFail, cfgLoads;} rft;
+bool isSx() {return sx;}
+namespace omni_sx {
+  uint8_t reply;
+  void setReply(const void* buf, uint8_t) {reply = *(const uint8_t*)buf;}
+}
+enum {RECEIVER_STATUS=10, RECEIVER_CONFIG_RESPONSE=19,
+      RECEIVER_CONFIG_RESPONSE_LEN=17, RECEIVER_CONFIG_RESPONSE_EXT_LEN=25};
+enum {RF24_FIFO_EMPTY, RF24_FIFO_OCCUPIED, OTA_STATE_RUNNING};
+int otaState=OTA_STATE_RUNNING;
+struct ReceiverStatusMessage {uint8_t type, sample, stateFlags, pad[29];} lastAckPayload;
+struct ReceiverConfigResponseMessage {uint8_t type, data[16];};
+struct ReceiverConfigExt {uint8_t data[8];};
+struct ReceiverOtaStatusMessage {uint8_t type, chunk, data[9];};
+const uint32_t ACK_PAYLOAD_REFRESH_MS = 250;
+uint8_t sample, flags, chunk;
+uint8_t currentStateFlags() {return flags;}
+void buildStatus(ReceiverStatusMessage* m) {*m = {10, sample, flags};}
+void buildConfigResponse(ReceiverConfigResponseMessage* m) {*m = {19};}
+void buildConfigExt(ReceiverConfigExt* m) {*m = {};}
+void buildOtaStatus(ReceiverOtaStatusMessage* m) {*m = {17, chunk};}
+
+// Model Enhanced ShockBurst PRX (Nordic figures 21 and 23). A duplicate
+// gets the retained reply without another delivery to the receiver MCU.
+struct {
+  std::deque<int> fifo;
+  bool retained=false, pending=false, reject=false;
+  int flushes=0;
+  bool available(uint8_t* pipe=nullptr) {if (pipe) *pipe=0; return pending;}
+  int isFifo(bool tx) {assert(tx); return fifo.empty() ? RF24_FIFO_EMPTY : RF24_FIFO_OCCUPIED;}
+  void flush_tx() {++flushes; fifo.clear(); retained=false;}
+  bool writeAckPayload(int pipe, const void* buf, int len) {
+    assert(pipe==0 && (len==32 || len==17 || len==25 || len==11));
+    if (reject || fifo.size()==3) return false;
+    auto p = (const uint8_t*)buf;
+    fifo.push_back(p[0]==10 ? p[1] : p[0]==17 ? 1000+p[1] : -p[0]);
+    return true;
+  }
+  int request() {
+    if (retained) fifo.pop_front();
+    retained = !fifo.empty();
+    return retry();
+  }
+  int retry() {return retained ? fifo.front() : -1;}
+} radio;
+""" + functions(source, helpers) + """
+int main() {
+  refreshAckPayload(false);  // boot
+  radio.flush_tx();          // radio lost its payload while the sample stayed constant
+  tick+=251;
+  serviceAckRefresh();
+  assert(radio.fifo.size()==1);
+  for (int i=0; i<100; ++i) {
+    tick+=1000;
+    assert(radio.request()==i);
+    ++sample;
+    refreshAckPayload(false);  // MCU finishes before the first ACK is over
+    assert(radio.retry()==i);
+    tick+=251;
+    serviceAckRefresh();
+    assert(radio.fifo.size()==2);
+  }
+  assert(radio.request()==100);
+  loadConfigResponseIntoAck();
+  assert(configResponsePending && radio.retry()==100);
+  int before=radio.flushes;
+  tick+=251;
+  ++sample;
+  serviceAckRefresh();
+  assert(radio.flushes==before && radio.request()==-19);
+  configResponsePending=false;
+  refreshAckPayload(false);
+  assert(radio.retry()==-19 && radio.request()==101);
+  refreshAckPayload(false);
+
+  // During idle, collapse multiple battery/continuity changes into the
+  // latest sample, but leave an arriving poll's ACK alone.
+  for (int i=0; i<5; ++i) {
+    tick+=251;
+    ++sample;
+    serviceAckRefresh();
+    assert(radio.fifo.size()==1);
+  }
+  tick+=251;
+  ++sample;
+  radio.pending=true;
+  serviceAckRefresh();
+  radio.pending=false;
+  assert(radio.request()==106);
+  radio.reject=true;
+  refreshAckPayload(false);
+  assert(!lastAckPayloadValid && radio.retry()==106);
+  radio.reject=false;
+  tick+=251;
+  serviceAckRefresh();
+  assert(radio.request()==107);
+
+  // A command that changes flags already included them in its new reply.
+  // A subsequent local change waits through the current ACK, across wrap.
+  tick=UINT32_MAX-1;
+  flags=1;
+  refreshAckPayload(false);
+  before=radio.flushes;
+  serviceAckRefresh();
+  assert(radio.flushes==before && lastAckPayload.stateFlags==1);
+  flags=0;
+  tick+=2;
+  serviceAckRefresh();
+  assert(radio.flushes==before);
+  ++tick;
+  serviceAckRefresh();
+  assert(radio.flushes==before+1 && lastAckPayload.stateFlags==0);
+
+  // Two requests waiting in RX should not queue a stale intermediate reply.
+  assert(radio.request()==107);
+  assert(radio.request()==-1);
+  radio.pending=true;
+  refreshAckPayload(false);
+  radio.pending=false;
+  ++sample;
+  refreshAckPayload(false);
+  assert(radio.request()==108);
+  radio.reject=true;
+  loadConfigResponseIntoAck();
+  assert(!configResponsePending);
+  radio.reject=false;
+  tick+=251;
+  serviceAckRefresh();
+  assert(radio.request()==108);
+
+  // The ACK of the first data request still carries the BEGIN response.
+  // A hardware retry repeats that ACK. A new application-level probe
+  // for the same chunk must pick up the new progress.
+  refreshOtaAckPayload();
+  assert(radio.retry()==108 && radio.request()==1000);
+  radio.pending=true;
+  refreshOtaAckPayload();
+  assert(radio.fifo.size()==1);
+  radio.pending=false;
+  for (chunk=1; chunk<=50; ++chunk) {
+    refreshOtaAckPayload();
+    assert(radio.retry()==1000+chunk-1 && radio.request()==1000+chunk);
+    refreshOtaAckPayload();
+    assert(radio.request()==1000+chunk);
+  }
+  refreshAckPayload(false);
+  assert(radio.request()==108);
+""" + ("""
+  assert(rft.loadFail==2 && rft.cfgLoads==1);
+  sx=true;
+  refreshAckPayload(false);
+  assert(omni_sx::reply==10);
+  loadConfigResponseIntoAck();
+  assert(omni_sx::reply==19 && configResponsePending);
+""" if name == "byh_omni" else "") + """
+}
+""")
+
     def test_refresh_rates(self):
         for name in ("byh_omni", "os4_receiver"):
             with self.subTest(name=name):

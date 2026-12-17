@@ -26,10 +26,12 @@
 #include <RF24.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <esp_attr.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>   // esp_restart() for the host-requested soft reboot
 #include <esp_timer.h>
 #include <soc/gpio_reg.h>
+#include <tusb.h>
 
 // Max pixels on the base expansion board; the configured count is clamped to this.
 #define MAX_HOST_PIXELS 16
@@ -802,6 +804,9 @@ uint32_t otaSerialDropped     = 0;
 size_t   otaBlockedWriteSize  = 0;
 bool     otaPartialLine       = false;
 uint32_t otaUsbTxStallSinceMs = 0;
+uint32_t otaLastTransferMs    = 0;
+bool     otaUsbRetried        = false;
+uint16_t otaUsbReconnects     = 0;
 uint32_t otaProgressMs        = 0;
 uint32_t otaRejoinStartedMs   = 0;
 uint32_t otaPollResumedMs     = 0;
@@ -856,13 +861,17 @@ void sxOtaReleaseBuffer();
 // 16x headroom for that and keeps the dongle silence window short
 // enough that the host's retry budget can actually save the transfer.
 #define OTA_DONGLE_WDT_TIMEOUT_S 10
-// USB-CDC TX stall restart. If the TX FIFO stays full this long while the
-// host still has the port open (DTR up), the USB IN pipe is dead: every OTA
-// line is dropped, the loop keeps feeding the task WDT, and nothing short of
-// a restart brings the dongle back. That is the 2026-12-03 failure flashing
-// RX216 (Omni receiver): the dongle went mute mid-stream, never reset,
-// never re-enumerated, and needed a replug.
+// Re-enumerate USB once per stall, before the bridge's 10 s silence
+// watchdog. A fresh, persistent TX blockage still has a restart backstop.
+#define OTA_USB_TX_RECONNECT_MS 4000
+#define OTA_USB_REQUEST_GAP_MS 8000
 #define OTA_USB_TX_STALL_RESTART_MS 8000
+
+// Both fallback paths have the same esp_reset_reason() as a host reboot.
+// Retain a one-shot tag in RTC RAM because the blocked port can't log it.
+#define OTA_USB_RESET_STALL   0x4f544101u
+#define OTA_USB_RESET_CONNECT 0x4f544102u
+static RTC_NOINIT_ATTR uint32_t otaUsbResetTag;
 
 // `flash_recover` level: how aggressively to try to revive the link
 // before bouncing the failure back to the host. Each escalation costs
@@ -2828,10 +2837,36 @@ static inline size_t otaEmitLineNonBlocking(const char* buf, size_t len) {
   return n;
 }
 
-// Restart when the USB IN pipe has been dead for OTA_USB_TX_STALL_RESTART_MS
-// mid-OTA. Without this, the non-blocking OTA emitter keeps the loop alive
-// (and the task WDT fed) while the host hears nothing, forever. After the
-// restart the host detects a dropped session and can start a new job.
+// As on the dedicated v39 base, let the bridge reopen the port and retry
+// the missing chunk. Keep the target, cached ACK and progress deadline.
+void serviceOtaUsbRecovery() {
+  if (dcfg.hubMode || !otaActive || otaPhase != 1 || otaUsbRetried || !tud_mounted()) return;
+  uint32_t now = millis();
+  uint32_t idle = now - otaProgressMs;
+  if (idle >= OTA_PROGRESS_TIMEOUT_MS) return;
+  // RF attempts show traffic is still getting through, even when the
+  // receiver is slow. Pings and cached replies alone do not show that.
+  bool noRequests = idle >= OTA_USB_REQUEST_GAP_MS &&
+                    (uint32_t)(now - otaLastTransferMs) >= OTA_USB_REQUEST_GAP_MS;
+  bool blocked = otaBlockedWriteSize &&
+                 (uint32_t)(now - otaUsbTxStallSinceMs) >= OTA_USB_TX_RECONNECT_MS &&
+                 Serial.availableForWrite() < (int)otaBlockedWriteSize;
+  if ((!noRequests && !blocked) || Serial.available() > 0) return;
+  otaUsbRetried = true;
+  if (!tud_disconnect()) return;
+  ++otaUsbReconnects;
+  serialBufferIndex = 0;
+  otaPartialLine = true;
+  otaBlockedWriteSize = 0;
+  delay(300);
+  if (!tud_connect()) {
+    otaUsbResetTag = OTA_USB_RESET_CONNECT;
+    esp_restart();
+  }
+}
+
+// Last resort when USB recovery failed and an open port still cannot
+// accept output. A full restart loses the session.
 void serviceUsbTxStallWatchdog() {
   if (!otaBlockedWriteSize) return;
   if (!otaActive || dcfg.hubMode || !Serial) {
@@ -2844,6 +2879,7 @@ void serviceUsbTxStallWatchdog() {
       otaBlockedWriteSize = 0;
       return;
     }
+    otaUsbResetTag = OTA_USB_RESET_STALL;
     esp_restart();
   }
 }
@@ -2854,6 +2890,7 @@ void otaNoteProgress(uint16_t idx) {
   if (idx >= otaTotalChunks || idx < otaChunksAcked) return;
   otaLastAckedChunk = idx;
   otaChunksAcked = idx + 1;
+  otaUsbRetried = false;
   otaProgressMs = millis();
 }
 
@@ -2907,6 +2944,7 @@ bool sendOtaFrame(const void* payload, uint8_t payloadLen,
                   ReceiverOtaStatusMessage* ackOut, bool* gotAck) {
   *gotAck = false;
   if (otaTargetNodeID == 0) return false;
+  otaLastTransferMs = millis();
   if (isSx()) {
     uint8_t rep[SX_MAX_PAYLOAD];
     omni_sx::TxResult tr;
@@ -3435,7 +3473,9 @@ void handleFlashBegin(const String& args) {
   otaSerialDropped = 0;
   otaBlockedWriteSize = 0;
   otaLastFrameLen = 0;
-  otaProgressMs = millis();
+  otaUsbRetried = false;
+  otaUsbReconnects = 0;
+  otaLastTransferMs = otaProgressMs = millis();
 
   OtaBeginMessage msg;
   msg.type = OTA_BEGIN;
@@ -4963,9 +5003,13 @@ void setup(const OmniDongleConfig& cfg) {
   Host.println(dcfg.hubMode ? F("M+ (RF24 Master Hub Online v4: ACK-payloads, WiFi hub)")
                             : F("M+ (RF24 Master Hub Online v4: ACK-payloads)"));
   }  // nRF24
-  // esp_reset_reason(): 1 power-on, 3 esp_restart (USB TX stall or host
-  // reboot), 4 panic, 6 task WDT. Lets a bench test see which net fired.
-  Host.print(F("INFO: reset_reason=")); Host.println((int)esp_reset_reason());
+  esp_reset_reason_t reason = esp_reset_reason();
+  uint32_t tag = otaUsbResetTag;
+  otaUsbResetTag = 0;
+  Host.print(F("INFO: reset_reason=")); Host.print((int)reason);
+  if (reason == ESP_RST_SW && tag == OTA_USB_RESET_STALL) Host.print(F(" cause=ota_usb_tx_stall"));
+  if (reason == ESP_RST_SW && tag == OTA_USB_RESET_CONNECT) Host.print(F(" cause=ota_usb_connect_failed"));
+  Host.println();
 
   // Static memory check for the receiver table and command queue (T11).
   Host.print(F("INFO: rx_entry=")); Host.print((unsigned)sizeof(ReceiverInfo));
@@ -5143,6 +5187,7 @@ void loop() {
   // Feed the task watchdog. Long inner loops (OTA recovery, radio.write
   // bursts) also feed it inline -- this is the baseline tick.
   esp_task_wdt_reset();
+  serviceOtaUsbRecovery();
   serviceUsbTxStallWatchdog();
   serviceOtaProgressTimeout();
 
@@ -5191,9 +5236,9 @@ void loop() {
   if (now - lastPrintTime >= 1000) {
     lastPrintTime = now;
     if (otaActive) {
-      //   OS <attempted> <acked> <retries> <last> <bytes> <phase> <dropped>
+      //   OS <attempted> <acked> <retries> <last> <bytes> <phase> <dropped> <usb_reconnects>
       char buf[80];
-      int n = snprintf(buf, sizeof(buf), "OS %u %u %u %u %lu %u %lu\n",
+      int n = snprintf(buf, sizeof(buf), "OS %u %u %u %u %lu %u %lu %u\n",
                        (unsigned)otaChunksAttempted,
                        (unsigned)otaChunksAcked,
                        (unsigned)otaHwRetryBursts,
@@ -5202,7 +5247,8 @@ void loop() {
                                               : (uint32_t)otaChunksAcked *
                                                 (uint32_t)OTA_MAX_CHUNK_BYTES),
                        (unsigned)otaPhase,
-                       (unsigned long)otaSerialDropped);
+                       (unsigned long)otaSerialDropped,
+                       (unsigned)otaUsbReconnects);
       if (n > 0 && n < (int)sizeof(buf)) {
         otaEmitLineNonBlocking(buf, (size_t)n);
       }

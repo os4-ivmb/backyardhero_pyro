@@ -28,6 +28,10 @@
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
 //
+// v51: Preserve nRF24 ACK payloads during retries. Receiver traces report
+//   queue state and write failures. The base reports what arrived.
+// v50: USB dongle role recovers a stalled CDC link during receiver OTA
+//   and reports the cause if the fallback still needs a full restart.
 // v49: One dual-radio app for all Omni boards and roles.
 //
 // v48: 2026-12-11 - Default fire pulse 250 ms (was 1000 ms) on receivers
@@ -727,38 +731,27 @@ uint8_t  otaPendingDataRate = 0;       // applied after we ACK OTA_BEGIN
 uint32_t otaStartedMs = 0;
 uint32_t otaProgressMs = 0;
 
-// True between handling a RECEIVER_CONFIG_QUERY and the next inbound
-// command. While set, refreshAckPayload() and the periodic 250ms
-// refresh both keep the CONFIG_RESPONSE loaded in the ACK FIFO instead
-// of the regular RECEIVER_STATUS, so the dongle's follow-up command
-// (it queues a CLOCK_SYNC right after the query for exactly this
-// reason) carries the response in its auto-ACK. Cleared on the first
-// non-config inbound command -- whatever ACK that command rode away
-// with was the response, and we should resume normal status piggyback.
+// Hold an accepted config reply through idle refreshes until the next
+// unicast (normally the base's follow-up CLOCK_SYNC) or a radio reset.
 bool configResponsePending = false;
 // v47: RF trace, set with `TRACE <0|1|2>` on USB serial (RAM only; a
 // reboot turns it off). Lines start with "TR " so a log viewer can pick
 // them out of the rest of the serial output.
 //   1: one `TR S` summary line a second, plus `TR D` on a disconnect.
 //   2: also one `TR r` line per addressed frame and `TR b` per broadcast.
-// Each addressed frame is classified by what its auto-ACK carried:
-//   sent  - a reply was loaded and this frame's ACK took it (fifo now empty)
-//   empty - nothing was loaded since the previous frame took the last one,
-//           so the ACK went out with no payload (the dongle sees TX OK but no
-//           status, and the host never sees the receiver's clock advance)
-//   stuck - a reply is still sitting in the TX FIFO after the frame arrived
-// The SX1280 reply buffer is persistent, so there it is always "sent".
+// rt = last reply type loaded, fifo = TX queue state at read time.
+// A retained payload can be retransmitted. Only the base can report
+// whether a particular exchange actually returned data (TR x ack=...).
 uint8_t rfTraceLevel = 0;
 struct RfTraceCounters {
-  uint16_t rx, bcast, ackSent, ackEmpty, ackStuck, ackCfg;
-  uint16_t loads, loadsSame, cfgHold, disconnects;
+  uint16_t rx, bcast, fifoEmpty, fifoFull, cfgLoads;
+  uint16_t loads, loadFail, loadsSame, cfgHold, disconnects;
   uint32_t loopMaxUs, buildMaxUs, procMaxUs;
 };
 static RfTraceCounters rft;
-static bool rftReplyArmed = false;    // a reply was loaded and no frame has taken it yet
-static uint8_t rftReplyType = 0;      // message type of the loaded reply
+static uint8_t rftReplyType = 0;
 static uint32_t rftLastFrameMs = 0;
-// Last RECEIVER_STATUS written to the ACK FIFO (refreshAckPayloadIfChanged).
+// Last RECEIVER_STATUS written to the ACK FIFO (refreshAckPayload).
 ReceiverStatusMessage lastAckPayload;
 bool lastAckPayloadValid = false;
 // Only successfully appended bytes extend the inactivity window.
@@ -1398,15 +1391,20 @@ void serviceOtaLoopIteration();
 // v37 radio glue: every place the receiver touches the radio goes through
 // these, so the protocol code is the same for the nRF24 and the SX1280.
 // ---------------------------------------------------------------------------
-// Load the payload the next request is answered with (the nRF24 ACK
-// payload; the SX1280 software reply).
-void radioLoadReply(const void* buf, uint8_t len) {
+// The nRF24 retains the current ACK for duplicates until a new request
+// arrives (nRF24L01+ spec, figs. 21, 23). Append one reply per request.
+// Flushing here can destroy the ACK still on the air at 250 kbps.
+bool radioLoadReply(const void* buf, uint8_t len) {
+  if (isSx()) {
+    omni_sx::setReply(buf, len);
+  } else if (!radio.writeAckPayload(0, buf, len)) {
+    rft.loadFail++;
+    return false;
+  }
   rft.loads++;
-  rftReplyArmed = true;
   rftReplyType = len ? ((const uint8_t*)buf)[0] : 0;
-  if (isSx()) { omni_sx::setReply(buf, len); return; }
-  radio.flush_tx();
-  radio.writeAckPayload(0, buf, len);
+  if (rftReplyType == RECEIVER_CONFIG_RESPONSE) rft.cfgLoads++;
+  return true;
 }
 
 // Next inbound frame, if any. *bcast: it came to the broadcast address (no
@@ -1508,16 +1506,15 @@ void buildOtaStatus(ReceiverOtaStatusMessage* msg) {
   msg->nodeIDHigh    = (uint8_t)(NODE_ID >> 8);
 }
 
-// Refresh the ACK payload while we're in flash mode. Mirrors the normal
-// refreshAckPayload() flow: flush the TX FIFO so a stale entry doesn't
-// land on the dongle, then write exactly one fresh status frame so the
-// next inbound command's auto-ACK carries up-to-the-millisecond OTA
-// progress.
+// Append the new progress once per request. If additional chunks have
+// already arrived while writing flash, queue only the latest progress.
 void refreshOtaAckPayload() {
+  lastAckPayloadValid = false;
+  uint8_t pipe;
+  if (!isSx() && otaState == OTA_STATE_RUNNING && radio.available(&pipe) && pipe == 0) return;
   ReceiverOtaStatusMessage msg;
   buildOtaStatus(&msg);
   radioLoadReply(&msg, sizeof(msg));
-  lastAckPayloadValid = false;
   lastAckPayloadRefresh = millis();
 }
 
@@ -1525,6 +1522,7 @@ void refreshOtaAckPayload() {
 // switch the radio back to 250kbps so the receiver re-joins the normal
 // fleet polling without needing a reboot. Update.abort() rolls back the
 // in-progress write so the OTA partition stays in a known state.
+// The caller queues the error once, just like a successful response.
 void otaTeardown(uint8_t err) {
   // Log BEFORE we tear down so the operator can see WHY a transfer
   // suddenly stopped working from the receiver's side. The dongle has
@@ -1552,7 +1550,6 @@ void otaTeardown(uint8_t err) {
   // Restore the standard data rate. The dongle does the same on its
   // side after timing out / aborting, so the channel is symmetric again.
   radioNormalRate();
-  refreshOtaAckPayload();
 }
 
 // OTA_BEGIN: configure Update for `totalSize` bytes and ready the receiver
@@ -1844,6 +1841,11 @@ void serviceOtaLoopIteration() {
   uint8_t budget = 8;
   if (otaTimedOut(millis())) {
     otaTeardown(OTA_ERR_HOST_ABORT);
+    // No request consumed the queued progress on a timeout.
+    if (isSx() || !radio.available()) {
+      if (!isSx()) radio.flush_tx();
+      refreshOtaAckPayload();
+    }
     return;
   }
   uint8_t buf[RX_FRAME_CAP];
@@ -1986,52 +1988,48 @@ void buildStatus(ReceiverStatusMessage* msg) {
   if (buildUs > rft.buildMaxUs) rft.buildMaxUs = buildUs;
 }
 
-// Refresh the ACK-payload FIFO so the next incoming command's auto-ACK carries
-// fresh status. Call after every command processed and periodically.
-//
-// We flush the TX FIFO first, then write a single fresh payload. Without
-// the flush, the FIFO (3 slots deep) accumulates entries when the
-// periodic 250ms refresh outpaces command consumption -- the dongle
-// would then see the *oldest* queued payload, up to ~750ms stale, which
-// matters for battery / continuity / showState bits during loading.
-// flush_tx() on the receiver side affects only outgoing payloads (the
-// auto-ACK queue) and is safe to call any time we own the radio.
-void refreshAckPayload() {
-  // FW v22: while a CONFIG_RESPONSE is sitting in the ACK FIFO waiting
-  // to ride out on the dongle's follow-up command, leave it alone.
-  // Overwriting with RECEIVER_STATUS here would cause the response to
-  // be silently dropped (the dongle would just see a stale status and
-  // never learn about the receiver's NUM_BOARDS / fire_duration / etc).
-  // The flag clears on the first non-config inbound command (see the
-  // dispatch loop), at which point the next refresh restores normal
-  // status piggybacking.
-  if (configResponsePending) { rft.cfgHold++; return; }
-
-  ReceiverStatusMessage msg;
-  buildStatus(&msg);
-  radioLoadReply(&msg, sizeof(msg));
-  lastAckPayload = msg;
-  lastAckPayloadValid = true;
-  lastAckPayloadRefresh = millis();
-}
-
-// Periodic refresh (T24): skip the flush + rewrite when the status is
-// unchanged. Each flush is a short window in which an arriving frame gets
-// an ACK with no payload. Every command still goes through
-// refreshAckPayload(), because the ACK that went out consumed the payload.
-void refreshAckPayloadIfChanged() {
-  if (configResponsePending) return;
-  ReceiverStatusMessage msg;
-  buildStatus(&msg);
-  if (lastAckPayloadValid && memcmp(&msg, &lastAckPayload, sizeof(msg)) == 0) {
-    rft.loadsSame++;
+// Append once at startup and once per addressed command. The radio may
+// still need the previous payload to finish the ACK or answer a duplicate.
+// Only an idle refresh replaces a queued status, so repeated samples don't
+// fill the three slots with stale battery / continuity readings.
+void refreshAckPayload(bool idleRefresh) {
+  if (configResponsePending) {
+    rft.cfgHold++;
     lastAckPayloadRefresh = millis();
     return;
   }
-  radioLoadReply(&msg, sizeof(msg));
-  lastAckPayload = msg;
-  lastAckPayloadValid = true;
+  ReceiverStatusMessage msg;
+  buildStatus(&msg);
+  if (!isSx()) {
+    // A request may have arrived while sampling. Let the last unicast in
+    // a burst queue its own updated status, and never flush over an RX.
+    uint8_t pipe;
+    if (radio.available(&pipe) && (idleRefresh || pipe == 0)) return;
+  }
+  if (idleRefresh) {
+    // An unchanged sample can be skipped only if a reply is still loaded.
+    if (lastAckPayloadValid && memcmp(&msg, &lastAckPayload, sizeof(msg)) == 0 &&
+        (isSx() || radio.isFifo(true) != RF24_FIFO_EMPTY)) {
+      rft.loadsSame++;
+      lastAckPayloadRefresh = millis();
+      return;
+    }
+    if (!isSx()) radio.flush_tx();
+  }
+  lastAckPayloadValid = radioLoadReply(&msg, sizeof(msg));
+  if (lastAckPayloadValid) lastAckPayload = msg;
   lastAckPayloadRefresh = millis();
+}
+
+// A local flag change needs a fresh reply sooner than the periodic tick.
+// Allow the current ACK to finish first (130 us + 329 bits at 250 kbps).
+void serviceAckRefresh() {
+  uint32_t age = millis() - lastAckPayloadRefresh;
+  if (age > ACK_PAYLOAD_REFRESH_MS ||
+      (lastAckPayloadValid && lastAckPayload.stateFlags != currentStateFlags() &&
+       (isSx() || age >= 3))) {
+    refreshAckPayload(true);
+  }
 }
 
 // FW v22: build the receiver-side configuration snapshot. cuesAvailable
@@ -2089,9 +2087,8 @@ void loadConfigResponseIntoAck() {
   uint8_t buf[RECEIVER_CONFIG_RESPONSE_EXT_LEN];
   buildConfigResponse((ReceiverConfigResponseMessage*)buf);
   buildConfigExt((ReceiverConfigExt*)(buf + RECEIVER_CONFIG_RESPONSE_LEN));
-  radioLoadReply(buf, sizeof(buf));
+  configResponsePending = radioLoadReply(buf, sizeof(buf));
   lastAckPayloadValid = false;
-  configResponsePending = true;
   lastAckPayloadRefresh = millis();
 }
 
@@ -2566,8 +2563,9 @@ void receiverTrace(const char* fmt, ...) {
 // v47: once-a-second RF trace summary (TRACE 1 or 2). Counters reset after
 // each line, so every field is "in the last second" unless noted:
 //   rx / bc     addressed / broadcast frames received
-//   sent / empty / stuck / cfg   what the addressed frames' ACKs carried
-//   loads       replies written to the radio; same = periodic refreshes
+//   fifoE / fifoF   empty / full nRF24 TX FIFO observations on receipt
+//   loads / cfg / loadFail   accepted writes, config subset, rejected writes
+//               same = periodic refreshes
 //               skipped because the status hadn't changed; hold = refreshes
 //               skipped because a config response was waiting to go out
 //   loop / build / proc   longest loop gap, buildStatus() and frame
@@ -2583,11 +2581,12 @@ void serviceRfTraceSummary() {
   char rssi[24] = {};
   if (isSx() && omni_sx::lastRxRssi() != SX_LQ_NONE)
     snprintf(rssi, sizeof(rssi), " rssi=%d", omni_sx::lastRxRssi());
-  receiverTrace("TR S %lu id=%u rx=%u bc=%u sent=%u empty=%u stuck=%u cfg=%u "
-                "loads=%u same=%u hold=%u loop=%lu build=%lu proc=%lu "
+  receiverTrace("TR S %lu id=%u rx=%u bc=%u fifoE=%u fifoF=%u cfg=%u "
+                "loads=%u loadFail=%u same=%u hold=%u loop=%lu build=%lu proc=%lu "
                 "since=%lu gapest=%lu disc=%lu conn=%u nb=%d nbd=%u play=%u ch=%u%s disconnects=%u dropped=%lu\n",
-                (unsigned long)nowMs, (unsigned)NODE_ID, rft.rx, rft.bcast, rft.ackSent,
-                rft.ackEmpty, rft.ackStuck, rft.ackCfg, rft.loads, rft.loadsSame, rft.cfgHold,
+                (unsigned long)nowMs, (unsigned)NODE_ID, rft.rx, rft.bcast,
+                rft.fifoEmpty, rft.fifoFull, rft.cfgLoads, rft.loads, rft.loadFail,
+                rft.loadsSame, rft.cfgHold,
                 (unsigned long)rft.loopMaxUs, (unsigned long)rft.buildMaxUs,
                 (unsigned long)rft.procMaxUs,
                 (unsigned long)(rftLastFrameMs ? nowMs - rftLastFrameMs : 0),
@@ -3575,7 +3574,7 @@ void setup() {
   }
 
   // Load the first reply before the nRF24 starts accepting requests.
-  refreshAckPayload();
+  refreshAckPayload(false);
   if (!isSx()) radio.startListening();
 
   // Arduino feeds the loop watchdog on each pass after setup.
@@ -3640,16 +3639,6 @@ void loop() {
 
   runPlayLoop();
 
-  // Playing / paused changed outside a command (the show finished): put
-  // the new flags in the ACK payload now rather than at the next 250ms
-  // refresh, so a stop / completion is visible on the next exchange (T12).
-  static uint8_t lastAckFlags = 0;
-  uint8_t flagsNow = currentStateFlags();
-  if (flagsNow != lastAckFlags) {
-    lastAckFlags = flagsNow;
-    refreshAckPayload();
-  }
-
   uint8_t buf[RX_FRAME_CAP];
   uint8_t msgSize = 0;
   bool isBcast = false;
@@ -3677,30 +3666,23 @@ void loop() {
     // tracks whatever clockSyncIntervalMs the dongle is running on.
     notePollContact(millis());
 
-    // v47 trace: what did this frame's auto-ACK carry?
+    // FIFO occupancy is a local snapshot, not proof of delivery.
     {
       rft.rx++;
       char fifo = '-';
-      const char* ack;
-      if (isSx()) {
-        ack = "sent";
-        rft.ackSent++;
-      } else {
+      if (!isSx() && rfTraceLevel) {
         rf24_fifo_state_e fs = radio.isFifo(true);
         fifo = fs == RF24_FIFO_EMPTY ? 'E' : fs == RF24_FIFO_FULL ? 'F'
              : fs == RF24_FIFO_OCCUPIED ? 'O' : '?';
-        if (fs != RF24_FIFO_EMPTY)  { ack = "stuck"; rft.ackStuck++; }
-        else if (rftReplyArmed)     { ack = "sent";  rft.ackSent++; }
-        else                        { ack = "empty"; rft.ackEmpty++; }
+        if (fs == RF24_FIFO_EMPTY) rft.fifoEmpty++;
+        if (fs == RF24_FIFO_FULL) rft.fifoFull++;
       }
-      if (rftReplyArmed && rftReplyType == RECEIVER_CONFIG_RESPONSE) rft.ackCfg++;
       if (rfTraceLevel >= 2) {
-        receiverTrace("TR r %lu t=%u l=%u gap=%lu ack=%s rt=%u fifo=%c\n",
+        receiverTrace("TR r %lu t=%u l=%u gap=%lu rt=%u fifo=%c\n",
                       (unsigned long)rxMs, mType, msgSize,
                       (unsigned long)(rftLastFrameMs ? rxMs - rftLastFrameMs : 0),
-                      ack, rftReplyArmed ? rftReplyType : 0, fifo);
+                      rftReplyType, fifo);
       }
-      if (isSx() || fifo == 'E') rftReplyArmed = false;
       rftLastFrameMs = rxMs;
     }
 
@@ -3739,8 +3721,7 @@ void loop() {
       case OTA_BEGIN:
         if (receiverIdleForOta() && msgSize >= sizeof(OtaBeginMessage)) {
           handleOtaBegin((OtaBeginMessage*)buf);
-          // This frame already consumed the previous reply. Prepare the
-          // next reply before switching rates and hand off immediately.
+          // Queue the next reply before switching rates.
           configResponsePending = false;
           refreshOtaAckPayload();
           if (otaState == OTA_STATE_PREP_OK) {
@@ -3759,12 +3740,7 @@ void loop() {
       case RECEIVER_CONFIG_QUERY:
         if (msgSize >= sizeof(ReceiverConfigSetMessage)) {
           handleConfigQuery(buf, msgSize);
-          // Skip the normal post-command refreshAckPayload() below --
-          // it would no-op anyway thanks to configResponsePending, but
-          // bail explicitly so the intent is obvious. The response is
-          // already loaded in the ACK FIFO; the next inbound command
-          // (the dongle queues a CLOCK_SYNC right after) will ride it
-          // out and clear the flag.
+          // Queue only the config reply for the follow-up CLOCK_SYNC.
           lastCmdReceivedMs = millis();
           continue;
         }
@@ -3775,15 +3751,10 @@ void loop() {
         break;
     }
 
-    // FW v22: any non-config inbound command means the dongle has
-    // already pulled the previously-loaded CONFIG_RESPONSE off the
-    // wire (it rode out in *this* command's auto-ACK). Clear the flag
-    // so refreshAckPayload() below can resume normal status piggyback.
-    if (mType != RECEIVER_CONFIG_QUERY) configResponsePending = false;
-
-    // Refresh the ACK payload immediately so the next command's auto-ACK
-    // carries fresh status. This replaces the old sendStatus() TX pattern.
-    refreshAckPayload();
+    // A valid config query installed its own reply and continued above.
+    // Every other unicast needs a new status, even a malformed query.
+    configResponsePending = false;
+    refreshAckPayload(false);
 
     // Trigger non-blocking decorative animations on certain commands.
     if (mType == SHOW_START)         requestAnim(ANIM_SMOOTH_WAVE);
@@ -3796,11 +3767,7 @@ void loop() {
     if (procUs > rft.procMaxUs) rft.procMaxUs = procUs;
   }
 
-  // Periodic ACK payload refresh so battery/continuity stays current even
-  // during quiet periods.
-  if (millis() - lastAckPayloadRefresh > ACK_PAYLOAD_REFRESH_MS) {
-    refreshAckPayloadIfChanged();
-  }
+  serviceAckRefresh();
 
   updateNonBlockingAnim();
   serviceBeatFlash();
@@ -3853,9 +3820,10 @@ void loop() {
     pollGapCount = 0;
     pollGapNextIdx = 0;
     prevPollMs = 0;
-    // Re-arm the radio in case it's stuck in a weird state.
+    // Re-arming drops any outstanding config response with the old FIFO.
+    configResponsePending = false;
     radioRearm();
-    refreshAckPayload();
+    refreshAckPayload(false);
     // Bump lastCmdReceivedMs so we don't re-trigger every loop iter
     // until the next real contact arrives.
     lastCmdReceivedMs = nowMs;
