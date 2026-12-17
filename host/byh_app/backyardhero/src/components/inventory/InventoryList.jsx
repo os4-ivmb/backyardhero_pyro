@@ -1,11 +1,12 @@
 import React, { useState, useMemo, useEffect } from "react";
 import axios from "axios";
 import { MdEdit, MdMoreVert } from "react-icons/md";
-import { FaImage, FaChartLine, FaStopwatch, FaTriangleExclamation } from "react-icons/fa6";
+import { FaImage, FaVideo, FaChartLine, FaStopwatch, FaTriangleExclamation } from "react-icons/fa6";
 import { FaCheckCircle, FaUpload } from "react-icons/fa";
 import { FiPackage } from "react-icons/fi";
 import { LuBlocks } from "react-icons/lu";
 import { getSegments } from "@/util/segments";
+import { normalizeYouTubeUrl } from "@/util/youtube";
 
 import { INV_TYPES, getTypeLabel } from "@/constants";
 import {
@@ -322,6 +323,7 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
         <TD>
           <div className="flex items-center gap-2 text-fg-muted">
             {it.image ? <FaImage title="Has image" aria-hidden /> : null}
+            <InventoryVideoLink item={it} />
             {it.youtube_link && it.youtube_link.trim() !== "" && it.type === "AERIAL_SHELL" ? (
               // Shells: estimate lift delay from the video instead of a shot profile.
               <button
@@ -613,6 +615,25 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
         onImportComplete={() => refreshInventory && refreshInventory()}
       />
     </div>
+  );
+}
+
+export function InventoryVideoLink({ item, className }) {
+  const href = normalizeYouTubeUrl(item.youtube_link);
+  if (!href) return null;
+
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      title="Open YouTube link"
+      aria-label={`Watch ${item.name} on YouTube`}
+      className={cn("inline-flex shrink-0 items-center justify-center hover:text-accent", className)}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <FaVideo aria-hidden />
+    </a>
   );
 }
 

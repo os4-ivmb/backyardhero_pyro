@@ -16,7 +16,7 @@ import {
   FuseFields,
 } from "@/components/inventory/InventoryManager";
 import SegmentsEditor from "@/components/inventory/SegmentsEditor";
-import { SegmentsBadge } from "@/components/inventory/InventoryList";
+import { InventoryVideoLink, SegmentsBadge } from "@/components/inventory/InventoryList";
 import { isSegmentableType } from "@/util/segments";
 
 // Card-based inventory listing for mobile. The desktop version uses a
@@ -263,49 +263,48 @@ function MobileInventoryEditor({
 function ItemCard({ item, onTap }) {
   const reason = attentionFlag(item);
   return (
-    <button
-      type="button"
-      onClick={() => onTap(item)}
-      className={cn(
-        "w-full text-left rounded-md border bg-surface-1 px-3 py-3",
-        "border-border-subtle hover:border-border-strong active:bg-surface-2",
-        "flex items-start gap-3 transition-colors"
-      )}
-    >
-      <div className="w-12 h-12 rounded-sm bg-surface-2 border border-border-subtle shrink-0 overflow-hidden flex items-center justify-center text-fg-muted">
-        {item.image ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={item.image}
-            alt=""
-            className="w-full h-full object-cover"
-            loading="lazy"
-          />
-        ) : (
-          <FaImage aria-hidden />
-        )}
-      </div>
-      <div className="min-w-0 flex-1">
-        <div className="flex items-start gap-2">
-          {reason ? (
-            <FaTriangleExclamation className="text-warn mt-0.5 shrink-0" title={reason} aria-label={reason} />
-          ) : null}
-          <div className="font-medium text-fg-primary truncate">{item.name}</div>
-          <SegmentsBadge item={item} className="mt-1" />
+    <div className="flex items-center rounded-md border border-border-subtle bg-surface-1 hover:border-border-strong transition-colors">
+      <button
+        type="button"
+        onClick={() => onTap(item)}
+        className="flex min-w-0 flex-1 items-start gap-3 rounded-md p-3 text-left active:bg-surface-2"
+      >
+        <div className="w-12 h-12 rounded-sm bg-surface-2 border border-border-subtle shrink-0 overflow-hidden flex items-center justify-center text-fg-muted">
+          {item.image ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={item.image}
+              alt=""
+              className="w-full h-full object-cover"
+              loading="lazy"
+            />
+          ) : (
+            <FaImage aria-hidden />
+          )}
         </div>
-        <div className="mt-0.5 text-xs text-fg-muted truncate">
-          {getTypeLabel(item.type)}
+        <div className="min-w-0 flex-1">
+          <div className="flex items-start gap-2">
+            {reason ? (
+              <FaTriangleExclamation className="text-warn mt-0.5 shrink-0" title={reason} aria-label={reason} />
+            ) : null}
+            <div className="font-medium text-fg-primary truncate">{item.name}</div>
+            <SegmentsBadge item={item} className="mt-1" />
+          </div>
+          <div className="mt-0.5 text-xs text-fg-muted truncate">
+            {getTypeLabel(item.type)}
+          </div>
+          <div className="mt-1 flex items-center gap-2 text-xs text-fg-secondary">
+            <span className="num">Qty {fmtInt(item.available_ct)}</span>
+            <span className="text-fg-muted">·</span>
+            <span className="num">{fmtCurrency(item.unit_cost)}</span>
+          </div>
         </div>
-        <div className="mt-1 flex items-center gap-2 text-xs text-fg-secondary">
-          <span className="num">Qty {fmtInt(item.available_ct)}</span>
-          <span className="text-fg-muted">·</span>
-          <span className="num">{fmtCurrency(item.unit_cost)}</span>
+        <div className="text-fg-muted shrink-0 self-center">
+          <MdEdit aria-hidden />
         </div>
-      </div>
-      <div className="text-fg-muted shrink-0 self-center">
-        <MdEdit aria-hidden />
-      </div>
-    </button>
+      </button>
+      <InventoryVideoLink item={item} className="mr-1 h-11 w-11 rounded-sm text-fg-secondary active:bg-surface-2" />
+    </div>
   );
 }
 
