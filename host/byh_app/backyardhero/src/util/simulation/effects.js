@@ -21,6 +21,117 @@ export const isBreak = (style) => !["mine", "comet", "crossette", "fountain"].in
 export const MAX_FILE_SIZE = 512 * 1024;
 export const isColor = (s) => typeof s === "string" && /^#[\da-f]{6}$/i.test(s);
 
+// Artistic presets for the preview only. The renderer scales the burst
+// radius from the same height, independently of the launch direction.
+export const BREAK_HEIGHTS = { 0.5: 15, 1: 30, 1.25: 39, 1.75: 54, 2: 66, 3: 90 };
+export const BREAK_DIAMETERS = Object.keys(BREAK_HEIGHTS).map(Number).sort((a, b) => a - b);
+const canonicalStyle = style => style === "crosette" ? "crossette" : style;
+export const TAIL_EFFECTS = ["none", "glitter", "crackle", "strobe"];
+export const DEFAULT_LIFT = 1.4;
+export const MAX_TIMELINE_SECONDS = 3600;
+
+function numberIn(value, min, max, name) {
+  if (!Number.isFinite(value) || value < min || value > max) {
+    throw new Error(name + " must be between " + min + " and " + max + ".");
+  }
+  return value;
+}
+
+function visualColors(colors) {
+  if (!Array.isArray(colors) || !colors.length || colors.length > 4 || !colors.every(isColor)) {
+    throw new Error("Choose one to four colors in #RRGGBB format.");
+  }
+  return [...colors];
+}
+
+function sparkFinish(raw, fountain = false) {
+  const finish = raw.finish ?? "none";
+  if (!["none", "crackle", "strobe"].includes(finish) && !(fountain && finish === "fish")) {
+    throw new Error("Unsupported spark effect.");
+  }
+  return finish;
+}
+
+// Timeline entries have absolute offsets in seconds from the start of
+// the visual. Whitelist every field, including the optional nested mine.
+export function validateEntry(raw) {
+  const style = canonicalStyle(raw?.style);
+  if (!STYLES.includes(style)) throw new Error("Choose a supported effect.");
+  const entry = {
+    at: numberIn(raw.at, 0, MAX_TIMELINE_SECONDS, "Start time"),
+    style, colors: visualColors(raw.colors),
+  };
+  if (raw.id != null) {
+    if (typeof raw.id !== "string" || !/^[\w-]{1,80}$/.test(raw.id)) throw new Error("Invalid effect ID.");
+    entry.id = raw.id;
+  }
+  if (!isBreak(style)) entry.height = numberIn(raw.height, 1, 500, "Height");
+  if (style === "fountain") {
+    const fountainType = raw.fountainType ?? "cone";
+    if (!FOUNTAIN_TYPES.includes(fountainType)) throw new Error("Unsupported fountain type.");
+    return { ...entry, fountainType, finish: sparkFinish(raw, true),
+      duration: numberIn(raw.duration, 0.01, MAX_TIMELINE_SECONDS, "Fountain duration") };
+  }
+  entry.angle = numberIn(raw.angle ?? 90, 0, 180, "Firing angle");
+  entry.elevation = numberIn(raw.elevation ?? 0, 0, 500, "Elevation");
+  const multi = raw.multiFire;
+  if (multi != null) {
+    if (!Number.isInteger(multi.count)) throw new Error("Count must be a whole number.");
+    const startAngle = numberIn(multi.startAngle ?? 90, 0, 180, "Start angle");
+    const endAngle = numberIn(multi.endAngle ?? 90, 0, 180, "End angle");
+    // Older blocks fired in endpoint order. Higher angles are on the
+    // audience's left, so an ascending angle range used to sweep right to left.
+    const direction = multi.direction ?? (startAngle < endAngle ? "rtl" : "ltr");
+    if (direction !== "ltr" && direction !== "rtl") throw new Error("Choose a valid fan direction.");
+    entry.multiFire = {
+      count: numberIn(multi.count, 1, 500, "Count"),
+      startAngle, endAngle, direction,
+      firePeriod: numberIn(multi.firePeriod ?? 0, 0, MAX_TIMELINE_SECONDS, "Fire period"),
+    };
+  }
+  if (style === "mine") return { ...entry, finish: sparkFinish(raw) };
+  entry.tailEffect = raw.tailEffect ?? "none";
+  if (!TAIL_EFFECTS.includes(entry.tailEffect)) throw new Error("Unsupported tail effect.");
+  if (style === "comet") return entry;
+  entry.liftDelay = numberIn(raw.liftDelay ?? DEFAULT_LIFT, 0, 60, "Lift delay");
+  if (style === "crossette") return entry;
+  entry.diameter = raw.diameter ?? 1.75;
+  if (entry.diameter === "original") {
+    // Preserve a custom height when editing an imported version 1 effect.
+    entry.height = numberIn(raw.height, 1, 500, "Height");
+  } else {
+    if (!Number.isFinite(entry.diameter) || !Object.hasOwn(BREAK_HEIGHTS, entry.diameter)) {
+      throw new Error("Choose a supported break diameter.");
+    }
+    entry.height = BREAK_HEIGHTS[entry.diameter];
+  }
+  entry.finish = sparkFinish(raw);
+  entry.tail = raw.tail ?? "none";
+  if (!["none", "color", "gold", "silver"].includes(entry.tail)) throw new Error("Unsupported rising tail.");
+  if (entry.tail === "color") {
+    entry.tailColor = raw.tailColor ?? entry.colors[0];
+    if (!isColor(entry.tailColor)) throw new Error("Invalid tail color.");
+  }
+  if (raw.liftMine != null) {
+    entry.liftMine = {
+      height: numberIn(raw.liftMine.height, 1, 500, "Lift mine height"),
+      colors: visualColors(raw.liftMine.colors), finish: sparkFinish(raw.liftMine),
+    };
+  }
+  return entry;
+}
+
+export function firePeriod(entry) {
+  return entry.multiFire?.count > 1 ? entry.multiFire.firePeriod : 0;
+}
+
+export function fanAngles({ startAngle, endAngle, count, direction }) {
+  if (count === 1) return [startAngle, startAngle];
+  const left = Math.max(startAngle, endAngle);
+  const right = Math.min(startAngle, endAngle);
+  return direction === "rtl" ? [right, left] : [left, right];
+}
+
 const palette = {
   copper: "#ff8b45", red: "#ff354b", gold: "#ffc454", golden: "#ffc454", silver: "#e3eeff",
   orange: "#ff8236", green: "#3cffa1", blue: "#4294ff", turquoise: "#27e9fd",
@@ -94,12 +205,11 @@ function describe(text, fountainItem = false) {
 // The file and metadata contract is strictly visual. Never accept cue, device
 // or timing edits from an effect file. Copy only known, bounded properties.
 function validateStyle(raw) {
-  if (raw?.version !== 1 || !STYLES.includes(raw.style)) {
+  const style = canonicalStyle(raw?.style);
+  if (raw?.version !== 1 || !STYLES.includes(style)) {
     throw new Error("Expected a version 1 effect with a supported style.");
   }
-  if (!Array.isArray(raw.colors) || !raw.colors.length || raw.colors.length > 4 || !raw.colors.every(isColor)) {
-    throw new Error("Choose one to four colors in #RRGGBB format.");
-  }
+  const colors = visualColors(raw.colors);
   if (!Number.isFinite(raw.height) || raw.height < 1 || raw.height > 500) {
     throw new Error("Visual height must be between 1 and 500 meters.");
   }
@@ -121,15 +231,15 @@ function validateStyle(raw) {
     throw new Error("Unsupported tail or finish.");
   }
   if (raw.tailColor != null && !isColor(raw.tailColor)) throw new Error("Invalid tail color.");
-  const effect = { version: 1, style: raw.style, colors: [...raw.colors], height: raw.height, shots: raw.shots, tail, finish };
-  if (raw.fanSize > 1 && raw.style !== "fountain") {
+  const effect = { version: 1, style, colors, height: raw.height, shots: raw.shots, tail, finish };
+  if (raw.fanSize > 1 && style !== "fountain") {
     effect.fanSize = raw.fanSize;
     if (raw.fanSweep > 0) {
       effect.fanSweep = raw.fanSweep;
       effect.fanDirection = raw.fanDirection ?? "ltr";
     }
   }
-  if (raw.style === "fountain") {
+  if (style === "fountain") {
     effect.fountainType = raw.fountainType ?? "cone";
     if (!FOUNTAIN_TYPES.includes(effect.fountainType)) throw new Error("Unsupported fountain type.");
     // Older effects used batches of shots to approximate a continuous spray.
@@ -142,6 +252,18 @@ function validateStyle(raw) {
 // A v1 file still opens as its first visual on older hosts. Additional
 // stages start at percentages of the existing cue, never at device times.
 export function validateEffect(raw) {
+  if (raw?.version === 2) {
+    if (!Array.isArray(raw.timeline) || !raw.timeline.length || raw.timeline.length > 500) {
+      throw new Error("Use between 1 and 500 effects on the timeline.");
+    }
+    const timeline = raw.timeline.map(validateEntry).sort((a, b) => a.at - b.at);
+    const ids = timeline.map(e => e.id).filter(Boolean);
+    if (ids.length !== new Set(ids).size) throw new Error("Effect IDs must be unique.");
+    if (timeline.reduce((n, entry) => n + (entry.multiFire?.count ?? 1), 0) > 2000) {
+      throw new Error("Use up to 2,000 launches per item.");
+    }
+    return { version: 2, timeline };
+  }
   const effect = validateStyle(raw);
   if (raw.previewSeconds != null) {
     if (!Number.isFinite(raw.previewSeconds) || raw.previewSeconds <= 0 || raw.previewSeconds > 600) {
@@ -211,11 +333,78 @@ export function shellEntries(item) {
   return Array.isArray(shells) ? shells.filter((s) => s?.number != null) : [];
 }
 
-// A numbered shell or a section owns its override independently of its parent.
+// A section starts at a block, including when several blocks share a time.
+// Until the user picks the cuts, use the inventory durations as hints,
+// reserving at least one block per section where possible.
+export function sectionChunks(entries, segments) {
+  const indices = new Map();
+  entries.forEach((entry, i) => { if (entry.id) indices.set(entry.id, i); });
+  const chunks = segments.map((segment, index) => ({
+    segment, index, start: indices.get(segment.simulationRange?.startId),
+  }));
+  // Moving a section in inventory keeps its assigned artwork with its ID.
+  if (chunks.every(c => c.start != null)) chunks.sort((a, b) => a.start - b.start);
+  let elapsed = 0, previous = -1;
+  chunks.forEach((chunk, i) => {
+    const last = Math.max(i, entries.length - (chunks.length - i));
+    const suggested = i === 0 ? 0 : chunk.start ?? entries.findIndex(e => e.at >= elapsed);
+    chunk.start = Math.min(entries.length, last, Math.max(previous + 1, suggested < 0 ? last : suggested));
+    previous = chunk.start;
+    elapsed += Number(chunk.segment.duration) || 0;
+  });
+  chunks.forEach((chunk, i) => {
+    chunk.end = (chunks[i + 1]?.start ?? entries.length) - 1;
+    // Respect an explicit last block on previously saved ranges.
+    const end = indices.get(chunk.segment.simulationRange?.endId);
+    if (end >= chunk.start && end < chunk.end) chunk.end = end;
+  });
+  return chunks;
+}
+
+export function sectionBounds(entries, segments, segment) {
+  const chunk = sectionChunks(entries, segments).find(c => c.segment.id === segment?.id);
+  if (!chunk || chunk.end < chunk.start) return null;
+  return { start: chunk.start, end: chunk.end };
+}
+
+// Rebase the first lift to zero without truncating the last block's
+// multi-fire, tails or breaks. Never copy the slice into segment metadata.
+export function sectionTimeline(entries, { start, end }) {
+  return entries.slice(start, end + 1).map(entry => ({
+    ...entry, at: Number((entry.at - entries[start].at).toFixed(9)),
+  }));
+}
+
+const newEffectId = () => "fx_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2);
+
+// The clipboard holds a zero-based sectionTimeline. Keep the originals'
+// IDs so section boundaries still follow them after the timeline is sorted.
+export function pasteTimeline(entries, copied, at) {
+  numberIn(at, 0, MAX_TIMELINE_SECONDS, "Paste time");
+  const additions = copied.map(entry => ({
+    ...entry, id: newEffectId(), at: Number((at + entry.at).toFixed(9)),
+  }));
+  return validateEffect({ version: 2, timeline: [...entries, ...additions] });
+}
+
 export function savedEffect(item, part) {
+  if (part?.id != null) {
+    const segments = getSegments(item);
+    const entries = savedEffect(item)?.timeline;
+    if (entries && segments.some(s => s.id === part.id)) {
+      const range = sectionBounds(entries, segments, part);
+      return range ? { version: 2, timeline: sectionTimeline(entries, range) } : null;
+    }
+  }
   const raw = part ? part.simulation3d : parseMetadata(item?.metadata).simulation3d;
   if (!raw) return null;
   try { return validateEffect(raw); } catch { return null; }
+}
+
+export function hasSavedRender(item) {
+  const source = { type: item?.type, metadata: parseMetadata(item?.metadata) };
+  return !!savedEffect(source) || getSegments(source).some(part => savedEffect(source, part)) ||
+    shellEntries(source).some(part => savedEffect(source, part));
 }
 
 export function generateSectionEffect(item, segment) {
@@ -228,6 +417,7 @@ export function generateSectionEffect(item, segment) {
 // the user has edited it since import. This never changes the saved duration.
 export function exportSectionEffect(item, segment) {
   const effect = savedEffect(item, segment) || generateSectionEffect(item, segment);
+  if (effect.timeline) return effect;
   const seconds = Number(segment.duration);
   return seconds > 0 && seconds <= 600 ? { ...effect, previewSeconds: seconds } : effect;
 }
@@ -244,13 +434,52 @@ function setVisual(obj, effect) {
   return copy;
 }
 
+function unlink(segment) {
+  const copy = { ...segment };
+  delete copy.simulationRange;
+  return copy;
+}
+
+// Store only the shared cuts. Editing either side of a boundary changes
+// the same start ID and leaves the whole item's timing and colors alone.
+export function withSectionCut(item, entries, segmentId, start) {
+  const chunks = sectionChunks(entries, getSegments(item));
+  const index = chunks.findIndex(c => c.segment.id === segmentId);
+  if (index <= 0 || !Number.isInteger(start) || start <= chunks[index - 1].start ||
+      start >= (chunks[index + 1]?.start ?? entries.length)) {
+    throw new Error("Choose a boundary that leaves an effect in each adjacent section.");
+  }
+  chunks[index].start = start;
+  return withSectionStarts(item, entries, chunks);
+}
+
+export function withSectionStarts(item, entries, chunks) {
+  const timeline = entries.map(entry => entry.id ? entry : { ...entry, id: newEffectId() });
+  const cuts = new Map(chunks.map(c => [c.segment.id, timeline[c.start]?.id]));
+  const meta = parseMetadata(item.metadata);
+  return {
+    ...meta, simulation3d: validateEffect({ version: 2, timeline }),
+    segments: meta.segments.map(s => cuts.get(s?.id) ? { ...s, simulationRange: { startId: cuts.get(s.id) } } : s),
+  };
+}
+
+// Freeze suggested cuts when the item is saved, after all blocks and
+// sections have been added. Later timing edits then follow the same IDs.
+export function saveSectionCuts(item) {
+  const sections = getSegments(item);
+  if (!sections.length || sections.every(s => s.simulationRange?.startId)) return item.metadata;
+  const entries = savedEffect(item)?.timeline;
+  if (!entries || entries.length < sections.length) return item.metadata;
+  return withSectionStarts(item, entries, sectionChunks(entries, sections));
+}
+
 export function withSectionEffect(metadata, segmentId, effect) {
   const meta = parseMetadata(metadata);
   const sections = Array.isArray(meta.segments) ? meta.segments : [];
   if (!segmentId || sections.filter((s) => s?.id === segmentId).length !== 1) {
     throw new Error("Select an existing section.");
   }
-  return { ...meta, segments: sections.map((s) => s?.id === segmentId ? setVisual(s, effect) : s) };
+  return { ...meta, segments: sections.map((s) => s?.id === segmentId ? setVisual(unlink(s), effect) : s) };
 }
 
 // Validate the complete set before updating the form. A section label may be
@@ -271,11 +500,21 @@ export function readSectionSet(text, item) {
   const effects = new Map(file.sections.map((s) => [s.id, validateEffect(s.effect)]));
   const meta = parseMetadata(item.metadata);
   return { ...meta, segments: meta.segments.map((s) =>
-    effects.has(s?.id) ? { ...s, simulation3d: effects.get(s.id) } : s) };
+    effects.has(s?.id) ? { ...unlink(s), simulation3d: effects.get(s.id) } : s) };
 }
 
 export function withEffect(metadata, effect, shellNumber) {
-  if (shellNumber == null) return setVisual(parseMetadata(metadata), effect);
+  if (shellNumber == null) {
+    const meta = setVisual(parseMetadata(metadata), effect);
+    // Replacing the whole render with an unrelated import or automatic
+    // preview must not leave dangling references to its former blocks.
+    if (Array.isArray(meta.segments) && meta.segments.some(s => s?.simulationRange)) {
+      const ids = new Set(meta.simulation3d?.timeline?.map(e => e.id));
+      meta.segments = meta.segments.map(s => s?.simulationRange &&
+        !ids.has(s.simulationRange.startId) ? unlink(s) : s);
+    }
+    return meta;
+  }
   const next = { ...parseMetadata(metadata) };
   const pack = next.pack_shell_data;
   next.pack_shell_data = {

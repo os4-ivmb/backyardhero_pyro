@@ -1,6 +1,9 @@
 import { computeShots } from "../timelineShots.js";
-import { applySegmentToCue, findCueSegment } from "../segments.js";
-import { generateEffect, generateSectionEffect, savedEffect, isBreak, isColor, shellEntries } from "./effects.js";
+import { applySegmentToCue, findCueSegment, getSegments } from "../segments.js";
+import {
+  generateEffect, generateSectionEffect, savedEffect, isBreak, isColor, shellEntries, firePeriod, fanAngles,
+  BREAK_HEIGHTS, MAX_TIMELINE_SECONDS, validateEntry, withSectionStarts,
+} from "./effects.js";
 
 const metersPerDegree = 6371000 * Math.PI / 180;
 const validPoint = (p) => Number.isFinite(p?.lat) && Math.abs(p.lat) <= 90 &&
@@ -51,12 +54,14 @@ const lifetimes = {
   willow: 3.6, "nishiki willow": 4.6, brocade: 3.3, fish: 3.3,
   fountain: 1.4, comet: 1.9, crossette: 3.65, horsetail: 2.6, mine: 1.65, crackle: 1.85,
 };
+const crossetteBranchLife = 1.8;
 
 // Pause on the characteristic motion when inspecting a visual in isolation.
-export function previewOffset(event) {
-  if (event.style === "crossette") return event.life * 0.69;
-  if (event.style === "horsetail" || event.style === "fish") return event.life * 0.47;
-  return Math.min(1, event.life * 0.32);
+export function previewOffset({ style, life, duration, liftDelay }) {
+  const seconds = life ?? duration ?? lifetimes[style] ?? 2.3;
+  if (style === "crossette") return liftDelay == null ? seconds * 0.69 : liftDelay + crossetteBranchLife * 0.4;
+  if (style === "horsetail" || style === "fish") return seconds * 0.47;
+  return Math.min(1, seconds * 0.32);
 }
 
 export function effectFor(cue, inventory) {
@@ -67,6 +72,10 @@ export function effectFor(cue, inventory) {
   // A segment never replays the entire parent sequence. Preserve the palette
   // of an imported section even when its timeline label has a single color.
   const custom = cue.segmentId != null && !segment ? null : savedEffect(item, segment || shell);
+  if (custom?.timeline) return { ...custom, rise: 0 };
+  // A partial timeline may have fewer blocks than sections. Leave the
+  // unused sections empty until the user adds more blocks.
+  if (!custom && segment && savedEffect(item)?.timeline) return { version: 2, timeline: [], rise: 0 };
   const effect = custom || (segment ? generateSectionEffect(item, segment) :
     generateEffect({ ...item, duration: cue.duration ?? item.duration }, undefined, shell));
   const orphanColor = !segment && cue.segmentId != null && isColor(cue.color) ? cue.color : null;
@@ -82,13 +91,107 @@ export function effectFor(cue, inventory) {
   return { ...decorate(effect), stages: effect.stages?.map(decorate) };
 }
 
+// Display legacy stages as editable launches. Nothing is converted in
+// inventory until the user actually changes a block or adds another one.
+export function timelineEntries(item, effect, hasSections) {
+  if (effect.timeline) return effect.timeline;
+  const cue = {
+    type: item.type, duration: Number(item.duration) || effect.previewSeconds || 0,
+    lift_delay: item.lift_delay, metadata: { simulation3d: effect },
+  };
+  const scene = buildScene({ items: [{ ...cue, startTime: effectFor(cue, {}).rise }] });
+  const round = n => Math.round(n * 1000) / 1000;
+  // Keep individual shots addressable when linking a generated cake.
+  const repeated = !hasSections && !effect.stages && !effect.fanSize && scene.events.length > 1;
+  const events = repeated ? scene.events.slice(0, 1) : scene.events;
+  return events.map(event => {
+    const tailTexture = ["crackle", "glitter"].includes(event.tail);
+    const diameter = Object.keys(BREAK_HEIGHTS).find(key => BREAK_HEIGHTS[key] === event.height);
+    const entry = {
+      at: Math.min(MAX_TIMELINE_SECONDS, Math.max(0, round(event.time - event.rise))),
+      style: event.style, colors: event.colors, height: event.height, fountainType: event.fountainType,
+      duration: Math.min(MAX_TIMELINE_SECONDS, Math.max(0.01, event.life)),
+      liftDelay: event.style === "crossette" ? event.liftDelay : Math.min(60, event.rise),
+      diameter: diameter ? Number(diameter) : "original",
+      tail: tailTexture ? "gold" : event.tail, tailColor: event.tailColor,
+      tailEffect: tailTexture ? event.tail : "none", finish: event.finish,
+      angle: round(90 - Math.asin(event.spread / 1.56) * 180 / Math.PI),
+    };
+    if (repeated) {
+      entry.angle = 90;
+      entry.multiFire = { count: scene.events.length, startAngle: 90, endAngle: 90,
+        firePeriod: Math.min(MAX_TIMELINE_SECONDS, round(scene.events.at(-1).time - event.time)) };
+    }
+    return validateEntry(entry);
+  }).sort((a, b) => a.at - b.at);
+}
+
+// Older section sets contain separate visuals. Import them once as
+// consecutive blocks on the whole item, recording just the section cuts.
+export function combineSectionEffects(item, source = item) {
+  const entries = [], chunks = [];
+  let offset = 0;
+  for (const segment of getSegments(source)) {
+    const effect = savedEffect(source, segment) || generateSectionEffect(source, segment);
+    const blocks = timelineEntries({ ...source, duration: segment.duration }, effect, true);
+    chunks.push({ segment, start: entries.length });
+    for (const block of blocks) entries.push({ ...block, id: undefined, at: offset + block.at });
+    offset += Math.max(Number(segment.duration) || 0, blocks.at(-1).at);
+  }
+  return withSectionStarts(item, entries, chunks);
+}
+
 // Compile once per edit, never per frame. Event time is the visible effect
 // on the timeline. The rising spark is a short visual lead-in only.
 export function buildScene({ items, receivers, locations, inventory = [], profiles = {} }) {
   const { pins, missing, originOf } = layoutOrigins(items, receivers, locations);
   const byId = Object.fromEntries(inventory.map((item) => [item.id, item]));
   const events = [];
-  let duration = 0, height = 1, maxRise = 0;
+  let duration = 0, height = 1, maxRise = 0, reach = 0;
+
+  function addTimeline(timeline, pin, start, copies) {
+    function emit(visual, launch, angle, elevation, index) {
+      const { style, colors } = visual;
+      // The crossette event starts with its comet. Changing the split time
+      // must not move the launch or stretch the four branches' animation.
+      const crossette = style === "crossette";
+      const rise = crossette ? 0 : visual.liftDelay ?? 0;
+      const time = launch + rise;
+      const life = crossette ? visual.liftDelay + crossetteBranchLife : visual.duration ?? lifetimes[style] ?? 2.3;
+      // 90° is vertical. Resolve the direction in the audience's plane.
+      // The rising trail's initial vertical speed is 1.56 times its mean.
+      const tilt = (90 - angle) * Math.PI / 180;
+      const vertical = Math.cos(tilt);
+      const spread = Math.sin(tilt) * 1.56;
+      const burst = isBreak(style) || crossette;
+      const extent = visual.height * (vertical + (burst ? 0.48 : 0.08));
+      height = Math.max(height, elevation + extent);
+      reach = Math.max(reach, visual.height * (Math.abs(spread) + (burst ? 0.48 : style === "mine" ? 0.68 : 0)));
+      duration = Math.max(duration, time + life);
+      maxRise = Math.max(maxRise, rise);
+      events.push({
+        pin, time, rise, life, style, angle, elevation, vertical, spread, seed: events.length + 1,
+        height: visual.height, fountainType: visual.fountainType, finish: visual.finish, liftDelay: visual.liftDelay,
+        tail: visual.tail, tailColor: visual.tailColor, tailEffect: visual.tailEffect,
+        colors, color: colors[index % colors.length], accent: colors[(index + 1) % colors.length],
+      });
+    }
+
+    for (const entry of timeline) {
+      const multi = entry.multiFire;
+      const count = multi?.count ?? 1;
+      const [first, last] = multi ? fanAngles(multi) : [entry.angle ?? 90, entry.angle ?? 90];
+      for (let i = 0; i < count; i++) {
+        const fraction = count === 1 ? 0 : i / (count - 1);
+        const angle = first + fraction * (last - first);
+        const launch = start + entry.at + fraction * firePeriod(entry);
+        for (let j = 0; j < copies; j++) {
+          if (entry.liftMine) emit({ ...entry.liftMine, style: "mine" }, launch, angle, entry.elevation, i + j);
+          emit(entry, launch, angle, entry.elevation ?? 0, i + j);
+        }
+      }
+    }
+  }
   function add(cue, pin, start, copies = 1, stage = null) {
     // Only the outer visual uses the full section length. Recursive stages
     // already have their own relative durations.
@@ -102,12 +205,15 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
       cue.steps.forEach((step, i) => add(step.fusedShellLine || step, pin, start + seconds(offsets[i]), multiple));
       return;
     }
-    const { shots } = stage ? { shots: [] } : computeShots(cue, profiles, inventory);
     const rack = cue.type === "RACK_SHELLS";
     const line = ["FUSED_AERIAL_LINE", "FUSED_SHELL_LINE"].includes(cue.type);
     const parts = rack ? cue.fireableItem?.cellData?.filter((cell) => cell?.shellId) :
       line ? cue.shells?.filter(Boolean) : null;
     const effect = stage || effectFor(cue, byId);
+    // Authored offsets already define every visual launch. Applying a shot
+    // profile as well would repeat the entire sequence for each timestamp.
+    if (effect.timeline && !parts?.length) return addTimeline(effect.timeline, pin, start, multiple);
+    const { shots } = stage ? { shots: [] } : computeShots(cue, profiles, inventory);
     const visualSpan = span || seconds(byId[cue.itemId]?.duration) || effect.previewSeconds || 2;
     const stages = !stage && !parts?.length && effect.stages;
     if (stages && !shots.length) {
@@ -147,6 +253,10 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
       // artwork for the phase containing this shot.
       const phase = stages && stages.findLast((s) => s.at * visualSpan <= offset * 100);
       const visual = part ? effectFor({ ...part, itemId: part.shellId ?? part.id, type: "AERIAL_SHELL" }, byId) : phase || effect;
+      if (visual.timeline) {
+        addTimeline(visual.timeline, pin, start + offset, multiple);
+        continue;
+      }
       const { style, colors, rise, tail, finish } = visual;
       const palette = isColor(shot?.[2]) ? [shot[2]] : colors;
       const lanes = part ? 1 : visual.fanSize || 1;
@@ -186,7 +296,7 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
     if (!windows.has(width)) windows.set(width, []);
     windows.get(width).push(event);
   }
-  return { events, pins, missing, duration, height, maxRise, windows };
+  return { events, pins, missing, duration, height, reach, maxRise, windows };
 }
 
 // Binary search handles scrubbing, replay and out-of-order cues equally.

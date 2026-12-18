@@ -4,8 +4,10 @@ import { showConfigNeedsSave, parseShowConfig } from "../src/util/showConfig.js"
 import { catalogRecordToInventoryPayload } from "../src/util/showImport/catalog.js";
 import { generateEffect, readEffects, savedEffect, withEffect, validateEffect, STYLES, FOUNTAIN_TYPES, MAX_STAGES } from "../src/util/simulation/effects.js";
 import { generateSectionEffect, withSectionEffect, readSectionSet, sectionSetFor, MAX_FILE_SIZE } from "../src/util/simulation/effects.js";
-import { buildScene, effectFor, layoutOrigins, visibleEvents } from "../src/util/simulation/scene.js";
-import { makeRenderer, fishOffset, crossettePaths, horsetailPath } from "../src/components/simulation/drawScene.js";
+import { BREAK_DIAMETERS, hasSavedRender, validateEntry, withSectionCut, saveSectionCuts, sectionChunks, sectionBounds, exportSectionEffect } from "../src/util/simulation/effects.js";
+import { pasteTimeline, sectionTimeline } from "../src/util/simulation/effects.js";
+import { buildScene, combineSectionEffects, effectFor, layoutOrigins, previewOffset, timelineEntries, visibleEvents } from "../src/util/simulation/scene.js";
+import { cameraFor, makeRenderer, fishOffset, crossettePaths, horsetailPath } from "../src/components/simulation/drawScene.js";
 import { buildShowReceiverCueMap } from "../src/util/showReceivers.js";
 
 const shell = { id: "pack-uuid", name: "Shell pack", type: "AERIAL_SHELL", lift_delay: "2.25",
@@ -24,6 +26,20 @@ test("old shows inherit the browser default and both explicit choices survive a 
     assert.equal(cfg.simulation3d, simulation3d);
     assert.equal(cfg.beatSyncFlashes, 4);
     assert.ok(showConfigNeedsSave({ simulation3d }));
+  }
+});
+
+test("an audience angle alone persists with the show, without the working zoom", () => {
+  const angle = { yaw: 0, pitch: 0.17 };
+  assert.equal(showConfigNeedsSave({ audienceAngle: angle }), true);
+  const config = parseShowConfig(JSON.stringify({ audienceAngle: { ...angle, zoom: 3 }, beatSyncFlashes: 2 }));
+  assert.deepEqual(config.audienceAngle, angle);
+  assert.equal(config.beatSyncFlashes, 2);
+  assert.equal(config.simulation3d, undefined);
+  for (const audienceAngle of [null, {}, { yaw: "0", pitch: 0.2 }, { yaw: Infinity, pitch: 1 },
+    { yaw: 0, pitch: NaN }, { yaw: 0, pitch: -0.3 }, { yaw: 0, pitch: 2 }]) {
+    assert.equal(parseShowConfig({ audienceAngle }).audienceAngle, undefined);
+    assert.equal(showConfigNeedsSave({ audienceAngle }), false);
   }
 });
 
@@ -300,6 +316,38 @@ test("map pins use east and north offsets, ignore view metadata and flag unplace
   assert.equal(legacy.missing, 0);
 });
 
+test("fit centers the projected receiver bounds with 15% margins, including after resize", () => {
+  const scene = { height: 140, pins: [
+    { x: -26, z: 4 }, { x: 26, z: -4 }, { x: 1, z: 12, mapped: false },
+  ] };
+  const view = { yaw: 0.37, pitch: 0.18, zoom: 1, fit: true };
+  for (const [w, h] of [[1220, 246], [1510, 907], [360, 320]]) {
+    const project = cameraFor(scene, w, h, view);
+    const points = scene.pins.map(({ x, z }) => project(x, 0, z));
+    assert.ok(Math.abs(Math.min(...points.map(p => p.x)) - w * 0.15) < 1e-6);
+    assert.ok(Math.abs(Math.max(...points.map(p => p.x)) - w * 0.85) < 1e-6);
+    assert.ok(points.every(p => p.y > 0 && p.y + 18 < h));
+  }
+});
+
+test("fit handles deep, empty, single and coincident layouts without cropping pins", () => {
+  const view = { yaw: Math.PI / 2, pitch: 0.7, zoom: 1, fit: true };
+  const left = { x: -90, z: 0 }, right = { x: 90, z: 0 };
+  for (const pins of [[], [left], [left, left], [left, right]]) {
+    const scene = { pins, height: 85 };
+    const project = cameraFor(scene, 1200, 220, view);
+    assert.ok(Number.isFinite(project(0, 0, 0).scale));
+    for (const { x, z } of pins) {
+      const p = project(x, 0, z);
+      assert.ok(Math.abs(p.x - 600) < 1e-6);
+      assert.ok(p.y > 35 && p.y + 18 < 220);
+      if (!pins.includes(right)) {
+        assert.equal(p.scale, cameraFor(scene, 1200, 220, { ...view, fit: false })(x, 0, z).scale);
+      }
+    }
+  }
+});
+
 test("profile times and colors win, sections use their own timing, composites resolve pack shells", () => {
   const item = { id: 5, type: "CAKE_200G", name: "2 shot peony", duration: 2 };
   const cake = { ...item, itemId: 5, startTime: 1 };
@@ -434,30 +482,376 @@ test("a dense show has bounded frame work and deterministic seeking", () => {
   assert.equal(visibleEvents(scene, scene.duration).length, 0);
 });
 
-test("each style draws finite, repeatable 3D positions when seeking and orbiting", (t) => {
+const burst = { style: "peony", at: 2, colors: ["#1599fe"] };
+const fountain = { at: 0, style: "fountain", height: 10, duration: 4.5, colors: ["#ffaa00", "#42ffff"], finish: "fish" };
+const comet = { at: 5, style: "comet", height: 48, colors: ["#55dd77"], tailEffect: "glitter" };
+const fan = {
+  ...burst, diameter: 2, elevation: 6, tail: "color", tailColor: "#abcdef", tailEffect: "crackle",
+  liftMine: { height: 24, colors: ["#ff0000"], finish: "strobe" },
+  multiFire: { count: 5, startAngle: 120, endAngle: 60, firePeriod: 2 },
+};
+const timeline = (...entries) => ({ version: 2, timeline: entries });
+
+test("timeline import keeps only visual fields, applies defaults, scales diameter and validates every block", () => {
+  const raw = timeline({ ...burst, target: 12, height: 499 },
+    { ...fountain, multiFire: fan.multiFire, elevation: 3 },
+    { ...fan, liftMine: { ...fan.liftMine, zone: 9 } });
+  const [file] = readEffects(JSON.stringify(raw), "test.byh.json", split);
+  const [ground, first, second] = file.effect.timeline;
+  assert.deepEqual(ground, { ...fountain, fountainType: "cone" });
+  assert.deepEqual(first, { ...burst, diameter: 1.75, angle: 90, elevation: 0,
+    liftDelay: 1.4, height: 54, tail: "none", tailEffect: "none", finish: "none" });
+  assert.deepEqual(second.liftMine, fan.liftMine);
+  assert.deepEqual(BREAK_DIAMETERS, [0.5, 1, 1.25, 1.75, 2, 3]);
+  assert.deepEqual(BREAK_DIAMETERS.map(diameter => validateEntry({ ...burst, diameter }).height), [15, 30, 39, 54, 66, 90]);
+  assert.deepEqual(validateEffect(file.effect), file.effect);
+  for (const patch of [
+    { at: -1 }, { liftDelay: Infinity }, { angle: 181 }, { elevation: -1 }, { diameter: 4 },
+    { multiFire: { count: 2.5 } }, { multiFire: { count: 0 } }, { multiFire: { count: 2, startAngle: NaN } },
+    { multiFire: { count: 2, firePeriod: -1 } }, { multiFire: { count: 2, direction: "invalid" } }, { tailEffect: "invalid" },
+    { liftMine: { ...fan.liftMine, colors: [] } }, { liftMine: { ...fan.liftMine, finish: "fish" } },
+    { ...fountain, duration: 0 }, { ...comet, height: -1 }, { colors: ["red"] },
+  ]) assert.throws(() => validateEffect(timeline(fountain, { ...burst, ...patch })));
+  assert.throws(() => validateEffect(timeline()));
+  assert.throws(() => validateEffect(timeline(...Array(5).fill({ ...burst, multiFire: { count: 500 } }))));
+  assert.throws(() => validateEffect(timeline({ ...burst, id: "a" }, { ...comet, id: "a" })));
+});
+
+test("a timeline crossette reopens with its tail and angle and previews after the four-way split", () => {
+  const raw = { ...comet, style: "crosette", angle: 105, elevation: 4 };
+  const item = { metadata: JSON.stringify(withEffect({}, timeline(raw))) };
+  const [block] = savedEffect(item).timeline;
+  assert.deepEqual(block, { ...raw, style: "crossette", liftDelay: 1.4 });
+  assert.equal(validateEffect({ ...generateEffect(shell), style: "crosette" }).style, "crossette");
+  const [event] = buildScene({ items: [item] }).events;
+  assert.equal(event.time, raw.at);
+  assert.equal(event.tailEffect, raw.tailEffect);
+  const { branches, split } = crossettePaths(event);
+  assert.equal(branches.length, 4);
+  assert.equal(event.life * split, block.liftDelay);
+  assert.ok(previewOffset(block) > split * event.life && previewOffset(block) < event.life);
+  assert.equal(previewOffset(block), previewOffset(event));
+});
+
+test("the 3D tag requires a saved, valid visual on the item, a section or a single pack shell", () => {
+  const meta = withEffect(split.metadata, null);
+  assert.equal(hasSavedRender({ ...split, metadata: meta }), false);
+  assert.equal(hasSavedRender({ metadata: "{bad" }), false);
+  assert.equal(hasSavedRender({ metadata: { simulation3d: timeline() } }), false);
+  assert.equal(hasSavedRender(split), true);
+  const linked = withSectionEffect(meta, "a", timeline(fountain));
+  assert.equal(hasSavedRender({ ...split, metadata: JSON.stringify(linked) }), true);
+  assert.equal(hasSavedRender({ ...split, metadata: withSectionEffect(linked, "a", null) }), false);
+  const pack = { ...shell, metadata: withEffect(shell.metadata, timeline(burst), 1) };
+  assert.equal(hasSavedRender(shell), false);
+  assert.equal(hasSavedRender(pack), true);
+  const rack = { type: "RACK_SHELLS", startTime: 1,
+    fireableItem: { type: "single", cellData: [{ shellId: shell.id, shellNumber: 1 }] } };
+  const scene = buildScene({ items: [rack, cue], inventory: [pack] });
+  assert.deepEqual(scene.events.map(e => e.time), [4.4, 7.4]);
+  assert.equal(scene.events[1].rise, 1.4);
+});
+
+test("each break follows its own lift, with one matching mine and an evenly spaced fan across the fire period", () => {
+  const item = { ...split, metadata: withEffect({}, timeline(fan, fountain)) };
+  const launch = { type: item.type, itemId: item.id, startTime: 3, duration: 2 };
+  const scene = buildScene({ items: [launch], inventory: [item],
+    profiles: { [item.id]: { shot_timestamps: [[10], [20]] } } });
+  const mines = scene.events.filter(e => e.style === "mine");
+  const shells = scene.events.filter(e => e.style === "peony");
+  assert.equal(scene.events.length, 11);
+  assert.deepEqual(mines.map(e => e.time), [5, 5.5, 6, 6.5, 7]);
+  assert.deepEqual(shells.map(e => e.time), [6.4, 6.9, 7.4, 7.9, 8.4]);
+  for (const group of [mines, shells]) {
+    assert.deepEqual(group.map(e => e.angle), [120, 105, 90, 75, 60]);
+    assert.deepEqual(group.map(e => Math.sign(e.spread)), [-1, -1, 0, 1, 1]);
+    assert.ok(group.every(e => e.elevation === 6));
+  }
+  assert.ok(mines.every(e => e.finish === "strobe" && e.height === 24 && e.color === "#ff0000"));
+  assert.ok(shells.every(e => e.tailColor === "#abcdef" && e.tailEffect === "crackle"));
+  assert.equal(scene.duration, shells.at(-1).time + shells.at(-1).life);
+  assert.equal(visibleEvents(scene, 4.99).length, 1);
+  assert.equal(visibleEvents(scene, 5).length, 3);
+  assert.equal(visibleEvents(scene, 7.5).some(e => e.style === "fountain"), false);
+  assert.equal(launch.duration, 2);
+});
+
+test("fan direction follows the audience regardless of angle input order, without changing launch times", () => {
+  for (const [startAngle, endAngle] of [[60, 120], [120, 60]]) {
+    const range = { ...fan.multiFire, startAngle, endAngle };
+    const legacy = validateEntry({ ...fan, multiFire: range });
+    assert.equal(legacy.multiFire.direction, startAngle < endAngle ? "rtl" : "ltr");
+    for (const direction of ["ltr", "rtl"]) {
+      const block = { ...fan, multiFire: { ...range, direction } };
+      const item = { metadata: JSON.stringify(withEffect({}, timeline(block))) };
+      const restored = savedEffect(item).timeline;
+      assert.deepEqual(restored[0].multiFire, block.multiFire);
+      const copy = pasteTimeline([], sectionTimeline(restored, { start: 0, end: 0 }), 5);
+      assert.equal(copy.timeline[0].multiFire.direction, direction);
+      const events = buildScene({ items: [{ metadata: withEffect({}, copy) }] }).events;
+      for (const style of ["mine", "peony"]) {
+        const group = events.filter(e => e.style === style);
+        assert.deepEqual(group.map(e => e.time), style === "mine" ? [5, 5.5, 6, 6.5, 7] : [6.4, 6.9, 7.4, 7.9, 8.4]);
+        assert.deepEqual(group.map(e => e.angle), direction === "ltr" ? [120, 105, 90, 75, 60] : [60, 75, 90, 105, 120]);
+        assert.equal(Math.sign(group[0].spread), direction === "ltr" ? -1 : 1);
+      }
+    }
+  }
+});
+
+test("vertical, single and simultaneous multi-fire work for each aerial type", () => {
+  for (const entry of [burst, comet, { ...comet, style: "crossette" }, { ...fan.liftMine, at: 0, style: "mine" }]) {
+    const get = multiFire => buildScene({ items: [{ metadata: withEffect({}, timeline({
+      ...entry, at: 0, liftDelay: 0, multiFire,
+    })) }] }).events;
+    assert.deepEqual(get({ count: 4, firePeriod: 6 }).map(e => [e.time, e.spread]), [[0,0],[2,0],[4,0],[6,0]]);
+    assert.deepEqual(get({ count: 3, startAngle: 50, endAngle: 130 }).map(e => [e.time, e.angle]), [[0,50],[0,90],[0,130]]);
+    assert.deepEqual(get({ count: 1, startAngle: 80, firePeriod: 9 }).map(e => [e.time, e.angle]), [[0,80]]);
+    assert.deepEqual(get({ count: 1, startAngle: 80, endAngle: 100, direction: "ltr" }).map(e => e.angle), [80]);
+    assert.deepEqual(get({ count: 3, startAngle: 50, endAngle: 130, direction: "ltr", firePeriod: 1 })
+      .map(e => [e.time, e.angle]), [[0,130],[0.5,90],[1,50]]);
+  }
+});
+
+test("section boundaries follow effects through edits, preserve overlapping blocks and rebase the selected launches", () => {
+  const original = withSectionEffect(split.metadata, "b", sweeping);
+  const meta = withSectionCut({ ...split, metadata: original }, [fountain, fan, comet], "b", 1);
+  const [a, b] = meta.segments;
+  const whole = meta.simulation3d.timeline;
+  assert.deepEqual(sectionBounds(whole, meta.segments, a), { start: 0, end: 0 });
+  assert.deepEqual(sectionBounds(whole, meta.segments, b), { start: 1, end: 2 });
+  const show = (metadata, segmentId) => buildScene({
+    items: [{ itemId: split.id, type: split.type, startTime: 10, segmentId }],
+    inventory: [{ ...split, metadata: JSON.stringify(metadata) }],
+  });
+  assert.deepEqual(show(meta, "a").events.map(e => e.style), ["fountain"]);
+  const selected = show(meta, "b").events;
+  assert.equal(selected.length, 11);
+  assert.equal(selected[0].time, 10);
+  assert.equal(selected.at(-1).time, 13.4);
+  assert.equal(selected.find(e => e.style === "comet").time, 13);
+  assert.equal(show(meta).events.length, 12);
+  assert.equal(show(meta).events[1].time, 12);
+  // A previously saved explicit end remains readable after a move.
+  const old = { ...b, simulationRange: { startId: whole[1].id, endId: whole[1].id } };
+  const moved = withEffect({ ...meta, segments: [old, a] },
+    timeline(whole[0], { ...comet, at: 4 }, { ...whole[1], at: 4 }, whole[2]));
+  assert.deepEqual(sectionBounds(moved.simulation3d.timeline, moved.segments, moved.segments[0]), { start: 2, end: 2 });
+  assert.deepEqual(show(moved, "b").events, selected.filter(e => e.style !== "comet"));
+  assert.equal(show(moved, "a").events.length, 2);
+  const item = { ...split, metadata: moved };
+  const copy = exportSectionEffect(item, moved.segments[0]);
+  assert.equal(copy.timeline.length, 1);
+  assert.equal(copy.timeline[0].at, 0);
+  const imported = readSectionSet(JSON.stringify(sectionSetFor(item)), item);
+  assert.equal(imported.segments[0].simulationRange, undefined);
+  assert.deepEqual(imported.segments[0].simulation3d, copy);
+  assert.deepEqual(moved.segments[0].simulation3d, original.segments[1].simulation3d);
+  assert.equal(withEffect(meta, null).segments[1].simulationRange, undefined);
+  assert.throws(() => withSectionCut(item, whole, "b", 0));
+  assert.throws(() => withSectionCut(item, whole, "deleted", 1));
+  assert.equal(original.segments[1].simulationRange, undefined);
+});
+
+test("pasting a section anchors the first lift and keeps simultaneous effects, spacing and original cuts", () => {
+  const cross = { ...comet, style: "crossette", at: 2, liftDelay: 2.25 };
+  const meta = withSectionCut(split, [fountain, fan, cross, comet], "b", 1);
+  const entries = meta.simulation3d.timeline;
+  const source = sectionChunks(entries, meta.segments)[1];
+  const copied = sectionTimeline(entries, source);
+  const placed = pasteTimeline(entries, copied, 9.25);
+  const result = withEffect(meta, placed);
+  assert.deepEqual(result.segments, meta.segments);
+  assert.deepEqual(placed.timeline.slice(0, 4), entries);
+  assert.deepEqual(placed.timeline.slice(4).map(e => [e.style, e.at]),
+    [["peony", 9.25], ["crossette", 9.25], ["comet", 12.25]]);
+  assert.equal(placed.timeline[5].liftDelay, 2.25);
+  assert.deepEqual(placed.timeline[4].multiFire, entries[1].multiFire);
+  assert.deepEqual(placed.timeline[4].liftMine, entries[1].liftMine);
+  assert.notEqual(placed.timeline[4].liftMine.colors, entries[1].liftMine.colors);
+  const repeated = pasteTimeline(placed.timeline, copied, 1);
+  assert.equal(new Set(repeated.timeline.map(e => e.id)).size, 10);
+  const [a, b] = sectionChunks(repeated.timeline, result.segments);
+  assert.equal(repeated.timeline[a.start].id, entries[0].id);
+  assert.equal(repeated.timeline[b.start].id, entries[1].id);
+  assert.deepEqual(copied.map(e => e.at), [0, 0, 3]);
+});
+
+test("a single pasted block gets its own identity and invalid pastes leave the timeline intact", () => {
+  const entries = validateEffect(timeline({ ...fan, id: "original" }, comet)).timeline;
+  const copied = sectionTimeline(entries, { start: 0, end: 0 });
+  const next = pasteTimeline(entries, copied, 2);
+  assert.equal(next.timeline[0].id, "original");
+  assert.ok(next.timeline[1].id && next.timeline[1].id !== "original");
+  assert.equal(next.timeline[1].at, 2);
+  for (const at of [NaN, -1, 3601]) assert.throws(() => pasteTimeline(entries, copied, at));
+  assert.throws(() => pasteTimeline(entries, sectionTimeline(entries, { start: 0, end: 1 }), 3599), /Start time/);
+  assert.throws(() => pasteTimeline(Array(500).fill(comet), copied, 0), /500 effects/);
+  assert.throws(() => pasteTimeline(Array(400).fill(fan), copied, 0), /2,000 launches/);
+  assert.deepEqual(entries.map(e => e.at), [2, 5]);
+});
+
+test("the whole timeline supplies adjacent chunks, including unconfigured, simultaneous and empty sections", () => {
+  const entries = [fountain, { ...comet, at: 1 }, burst, { ...comet, at: 2 }];
+  const sections = split.metadata.segments;
+  const bounds = (timeline, segments) => sectionChunks(timeline, segments).map(c => [c.start, c.end]);
+  assert.deepEqual(bounds(entries, sections), [[0, 1], [2, 3]]);
+  const item = { ...split, metadata: withEffect({ segments: sections }, timeline(...entries)) };
+  const preview = (item, index) => buildScene({ items: [{ ...item, segmentId: item.metadata.segments[index].id }] }).events;
+  assert.deepEqual(preview(item, 0).map(e => e.style), ["fountain", "comet"]);
+  assert.deepEqual(preview(item, 1).map(e => e.style), ["comet", "peony"]);
+  const saved = saveSectionCuts(item);
+  assert.equal(saved.segments[1].simulationRange.startId, saved.simulation3d.timeline[2].id);
+  assert.equal(saveSectionCuts({ ...item, metadata: saved }), saved);
+  const retimed = { ...saved, segments: [{ ...saved.segments[0], duration: 9 }, saved.segments[1]] };
+  assert.deepEqual(bounds(saved.simulation3d.timeline, retimed.segments), [[0, 1], [2, 3]]);
+  const adjusted = { ...item, metadata: withSectionCut(item, entries, "b", 3) };
+  assert.ok(adjusted.metadata.segments.every(s => !s.simulation3d && s.simulationRange.startId && !s.simulationRange.endId));
+  assert.deepEqual(preview(adjusted, 0).map(e => e.style), ["fountain", "comet", "peony"]);
+  assert.deepEqual(preview(adjusted, 1).map(e => [e.style, e.time]), [["comet", 0]]);
+  const changed = adjusted.metadata.simulation3d.timeline.map((e, i) => i === 3 ? { ...e, height: 73, at: 9 } : e);
+  const updated = { ...adjusted, metadata: withEffect(adjusted.metadata, timeline(...changed)) };
+  assert.equal(preview(updated, 1)[0].height, 73);
+  assert.equal(buildScene({ items: [updated] }).events.at(-1).height, 73);
+  const partial = { ...item, metadata: withEffect(item.metadata, timeline(fountain)) };
+  assert.deepEqual(preview(partial, 1), []);
+  assert.equal(preview(partial, 0).length, 1);
+  assert.throws(() => withSectionCut(item, entries, "b", entries.length));
+});
+
+test("older per-section renders combine once into editable whole-item blocks without duplicate section copies", () => {
+  const item = { ...split, metadata: { segments: split.metadata.segments } };
+  const imported = readSectionSet(JSON.stringify({ version: 1, sections: [
+    { id: "a", effect: timeline(fountain) }, { id: "b", effect: generateEffect({}, "Red mine") },
+  ] }), item);
+  const metadata = combineSectionEffects(item, { ...item, metadata: imported });
+  assert.deepEqual(metadata.simulation3d.timeline.map(e => [e.style, e.at]), [["fountain", 0], ["mine", 2]]);
+  assert.ok(metadata.segments.every(s => s.simulationRange && !s.simulation3d));
+  assert.equal(savedEffect({ ...item, metadata }, metadata.segments[1]).timeline[0].at, 0);
+  assert.equal(timelineEntries(item, generateEffect(item, "8 shot peony"), true).length, 8);
+  assert.equal(timelineEntries(item, generateEffect(item, "8 shot peony"), false)[0].multiFire.count, 8);
+});
+
+function captureFrames(t) {
   const samples = [];
+  const strokes = [];
+  const tiles = [];
   const gradient = () => ({ addColorStop() {} });
   const ctx = new Proxy({
     createLinearGradient: gradient, createRadialGradient: gradient,
-    drawImage(_sprite, ...coords) {
+    stroke() { strokes.push(this.strokeStyle); },
+    drawImage(sprite, ...coords) {
       assert.ok(coords.every(Number.isFinite));
       samples.push(coords);
+      tiles.push(sprite);
     },
   }, { get: (target, key) => target[key] ?? (() => {}) });
   const canvas = () => ({ clientWidth: 650, clientHeight: 320, getContext: () => ctx });
   globalThis.window = { devicePixelRatio: 2 };
   globalThis.document = { createElement: canvas };
   t.after(() => { delete globalThis.window; delete globalThis.document; });
+  const draw = (render, time) => {
+    samples.length = 0;
+    strokes.length = 0;
+    tiles.length = 0;
+    render(time);
+    tiles.shift();
+    return samples.slice(1); // skip background blit
+  };
+  return { canvas, draw, strokes, tiles };
+}
+
+test("each crossette lifts as a matching comet and splits after its own delay", t => {
+  const { canvas, draw, strokes, tiles } = captureFrames(t);
+  const view = { yaw: 0, pitch: 0.2, zoom: 1 };
+  const block = {
+    ...comet, style: "crossette", at: 1, colors: ["#eb3344", "#22aaff"], tailEffect: "none",
+    multiFire: { count: 2, startAngle: 70, endAngle: 110, firePeriod: 5 },
+  };
+  for (const liftDelay of [-0.1, 61, Infinity]) assert.throws(() => validateEntry({ ...block, liftDelay }));
+  const sceneFor = entry => buildScene({ items: [{ metadata: withEffect({}, timeline(entry)) }] });
+  for (const liftDelay of [0, 2.25]) {
+    const scene = sceneFor({ ...block, liftDelay });
+    assert.deepEqual(scene.events.map(e => e.time), [1, 6]);
+    assert.equal(scene.duration, 6 + liftDelay + 1.8);
+    const frame = makeRenderer(canvas(), scene, view, false);
+    for (const event of scene.events) {
+      assert.equal(crossettePaths(event).split * event.life, liftDelay);
+      const reference = sceneFor({ ...comet, at: 0, colors: [event.color], tailEffect: "none" });
+      draw(makeRenderer(canvas(), reference, view, false), 0.5);
+      const sprite = tiles[0];
+      if (liftDelay) {
+        const lift = draw(frame, event.time + liftDelay / 2);
+        assert.ok(lift.length > 1 && tiles.every(tile => tile === sprite));
+        assert.equal(strokes.length, 0);
+      }
+      draw(frame, event.time + liftDelay + 0.3);
+      assert.deepEqual(new Set(strokes), new Set([event.color]));
+      assert.ok(tiles.length > 4 && tiles.every(tile => tile === sprite));
+    }
+  }
+});
+
+test("custom fans face the audience, and elevation, rising tails and fountain sparks survive scrubbing", t => {
+  const { canvas, draw, strokes } = captureFrames(t);
+  const view = { yaw: Math.PI / 2, pitch: 0.15, zoom: 1 };
+  const render = (entry, yaw = view.yaw) => {
+    const scene = buildScene({ items: [{ metadata: withEffect({}, timeline({ ...entry, at: 0 })) }] });
+    scene.referenceHeight = 135;
+    return makeRenderer(canvas(), scene, { ...view, yaw }, false, view.yaw);
+  };
+  const frame = render(fountain);
+  const active = draw(frame, 1.8);
+  assert.deepEqual(new Set(strokes), new Set(fountain.colors));
+  const colors = [...strokes];
+  assert.deepEqual(draw(frame, 4.5), []);
+  assert.deepEqual(draw(frame, 1.8), active);
+  assert.deepEqual(strokes, colors);
+  assert.notDeepEqual(draw(render({ ...fountain, finish: "none" }), 1.8), active);
+  assert.notDeepEqual(draw(render({ ...fan, tailEffect: "none" }), 1), draw(render(fan), 1));
+  const multiFire = { count: 3, startAngle: 55, endAngle: 125 };
+  const spread = { ...comet, multiFire };
+  const width = frame => {
+    const xs = frame.map(([x,,w]) => x + w / 2);
+    return Math.max(...xs) - Math.min(...xs);
+  };
+  assert.ok(width(draw(render(spread), 1)) > 3 * width(draw(render(spread, 0), 1)));
+  const top = entry => Math.min(...draw(render(entry), 1).map(([,y]) => y));
+  assert.ok(top({ ...comet, elevation: 12 }) < top(comet));
+  const diameterAtBreak = diameter => draw(render({ ...burst, diameter }), 1.4)[0][2];
+  const sizes = BREAK_DIAMETERS.map(diameterAtBreak);
+  assert.ok(sizes.every((size, i) => !i || size > sizes[i - 1]));
+});
+
+test("fan paths face the saved audience, independent of the current camera", (t) => {
+  const { canvas, draw } = captureFrames(t);
+  const audience = Math.PI / 2;
+  for (const style of ["comet", "crossette", "fountain"]) {
+    const type = style === "fountain" ? "CAKE_FOUNTAIN" : "CAKE_200G";
+    const effect = style === "fountain" ? generateEffect({ type }, "Gold fan fountain") :
+      { ...generateEffect({ type }, style), shots: 5, fanSize: 5 };
+    const scene = buildScene({ items: [{ type, duration: 5, metadata: withEffect({}, effect) }] });
+    const frame = (yaw, facing) => {
+      const render = makeRenderer(canvas(), scene, { yaw, pitch: 0.2, zoom: 1 }, true, facing);
+      return draw(render, 0.85).map(([x,,width]) => x + width / 2);
+    };
+    const front = frame(audience, audience);
+    const side = frame(0, audience);
+    const original = frame(0, undefined);
+    const width = xs => Math.max(...xs) - Math.min(...xs);
+    assert.ok(width(front) > 3 * width(side), style);
+    assert.equal(front.length, original.length);
+    assert.ok(front.every((x, i) => Math.abs(x - original[i]) < 1e-6), style);
+  }
+});
+
+test("each style draws finite, repeatable 3D positions when seeking and orbiting", (t) => {
+  const { canvas, draw } = captureFrames(t);
   const view = { yaw: 0, pitch: 0.3, zoom: 1 };
   const fountainFrames = new Set();
   for (const style of [...STYLES, ...FOUNTAIN_TYPES.map((type) => type + " crackling fountain")]) {
     const scene = buildScene({ items: [{ ...shell, name: style, startTime: 3 }] });
     const frame = makeRenderer(canvas(), scene, view, false);
-    const draw = (render, time) => {
-      samples.length = 0;
-      render(time);
-      return samples.slice(1); // skip background blit
-    };
     const first = draw(frame, 3.45);
     assert.ok(first.length > 0, style);
     if (style.endsWith(" crackling fountain")) fountainFrames.add(JSON.stringify(first));

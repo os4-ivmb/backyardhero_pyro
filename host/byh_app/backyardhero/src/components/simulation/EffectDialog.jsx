@@ -1,0 +1,307 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { FiCopy, FiPlus, FiTrash2, FiX } from "react-icons/fi";
+import { Button, cn, fieldLabelClass, inputClass } from "@/design";
+import {
+  BREAK_DIAMETERS, BREAK_HEIGHTS, DEFAULT_LIFT, FOUNTAIN_TYPES, MAX_TIMELINE_SECONDS,
+  FAN_DIRECTIONS, STYLES, TAIL_EFFECTS, defaultHeight, fanAngles, firePeriod, isBreak, validateEntry,
+} from "@/util/simulation/effects";
+import { buildScene, previewOffset } from "@/util/simulation/scene";
+import { Preview, usePreviewClock } from "./Simulation";
+
+const finishes = ["none", "strobe", "crackle"];
+const breaks = STYLES.filter(isBreak);
+const title = (word) => word[0].toUpperCase() + word.slice(1);
+const seconds = (value) => Number(value.toFixed(3)) + "s";
+
+function Numeric({ label, value, onChange, min = 0, max = MAX_TIMELINE_SECONDS, step = "any" }) {
+  return (
+    <label className="block min-w-0">
+      <span className={fieldLabelClass}>{label}</span>
+      <input className={inputClass} type="number" required min={min} max={max} step={step}
+        value={value} onChange={e => onChange(e.target.value === "" ? "" : e.target.valueAsNumber)} />
+    </label>
+  );
+}
+
+function Choice({ label, value, options, onChange }) {
+  return (
+    <label className="block min-w-0">
+      <span className={fieldLabelClass}>{label}</span>
+      <select className={inputClass} value={value} onChange={e => onChange(e.target.value)}>
+        {options.map(option => <option key={option} value={option}>{title(option)}</option>)}
+      </select>
+    </label>
+  );
+}
+
+function Colors({ label = "Colors", values, onChange }) {
+  return (
+    <div>
+      <span className={fieldLabelClass}>{label}</span>
+      <div className="flex flex-wrap gap-1 items-center min-h-9">
+        {values.map((color, index) =>
+          <input type="color" key={index} value={color} aria-label={label + " " + (index + 1)}
+            className="w-8 h-8 rounded-sm bg-surface-inset border border-border cursor-pointer"
+            onChange={e => onChange(values.map((v, i) => i === index ? e.target.value : v))} />
+        )}
+        {values.length < 4 && <Button type="button" size="xs" aria-label={"Add color to " + label}
+          onClick={() => onChange([...values, "#ffffff"])}>+</Button>}
+        {values.length > 1 && <Button type="button" size="xs" aria-label={"Remove last color from " + label}
+          onClick={() => onChange(values.slice(0, -1))}>−</Button>}
+      </div>
+    </div>
+  );
+}
+
+function MineFields({ mine, patch, lift = false }) {
+  const prefix = lift ? "Lift mine" : "Mine";
+  return (
+    <>
+      <Numeric label={prefix + " height (m)"} min={1} max={500} value={mine.height}
+        onChange={height => patch({ height })} />
+      <Choice label={prefix + " effect"} value={mine.finish} options={finishes}
+        onChange={finish => patch({ finish })} />
+      <div className="col-span-2">
+        <Colors label={prefix + " colors"} values={mine.colors} onChange={colors => patch({ colors })} />
+      </div>
+    </>
+  );
+}
+
+function Switch({ label, checked, onChange }) {
+  return <label className="flex items-center gap-2 text-sm font-medium cursor-pointer">
+    <input type="checkbox" className="h-4 w-4 accent-sky-400" checked={checked}
+      onChange={e => onChange(e.target.checked)} />{label}
+  </label>;
+}
+
+function LaunchFields({ entry, patch }) {
+  const multi = entry.multiFire;
+  const update = change => patch({ multiFire: { ...multi, ...change } });
+  return (
+    <div className="space-y-3 border-t border-border-subtle pt-3">
+      <Switch label="Multi-fire" checked={!!multi} onChange={enabled => patch({ multiFire: enabled ?
+        { count: 5, startAngle: 90, endAngle: 90, firePeriod: 1, direction: "ltr" } : undefined })} />
+      <div className="grid grid-cols-2 gap-3">
+        {multi ? (
+          <>
+            <Numeric label="Count" value={multi.count} min={1} max={500} step={1} onChange={count => update({ count })} />
+            <Numeric label="Fire period (s)" value={multi.firePeriod} onChange={firePeriod => update({ firePeriod })} />
+            <Numeric label="Fan angle A (°)" value={multi.startAngle} max={180} onChange={startAngle => update({ startAngle })} />
+            <Numeric label="Fan angle B (°)" value={multi.endAngle} max={180} onChange={endAngle => update({ endAngle })} />
+            <div>
+              <span className={fieldLabelClass}>Fan direction</span>
+              <div role="group" aria-label="Fan direction" className="flex gap-1 rounded border border-border bg-surface-inset p-0.5">
+                {["ltr", "rtl"].map(direction => (
+                  <button type="button" key={direction} title={FAN_DIRECTIONS[direction]} aria-label={FAN_DIRECTIONS[direction]}
+                    aria-pressed={multi.direction === direction} onClick={() => update({ direction })}
+                    className={cn("flex-1 rounded py-1.5 text-sm font-medium whitespace-nowrap",
+                      multi.direction === direction ? "bg-accent-muted text-sky-300" : "text-fg-secondary hover:bg-surface-2")}>
+                    {direction === "ltr" ? "L → R" : "R → L"}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </>
+        ) : (
+          <Numeric label="Firing angle (°)" value={entry.angle} max={180} onChange={angle => patch({ angle })} />
+        )}
+        <Numeric label="Elevation (m)" max={500} value={entry.elevation} onChange={elevation => patch({ elevation })} />
+      </div>
+      <p className="text-xs text-fg-secondary">
+        90° is straight up. Lower angles point right and higher angles point left from the audience.{" "}
+        {multi && (multi.count === 1 ? "One shot uses angle A." : "Enter the angles in either order. Direction sets which side fires first.")}
+      </p>
+    </div>
+  );
+}
+
+function EntryPreview({ entry }) {
+  // Preview this block on its own clock, even when it starts late in a cake.
+  const scene = useMemo(() => {
+    const simulation3d = { version: 2, timeline: [{ ...entry, at: 0 }] };
+    const preview = buildScene({ items: [{ zone: "Item", metadata: { simulation3d } }] });
+    if (isBreak(entry.style)) preview.referenceHeight = BREAK_HEIGHTS[3] * 1.48;
+    return preview;
+  }, [entry]);
+  const [time, setTime] = useState(null);
+  const [playing, setPlaying] = useState(false);
+  const first = scene.events.find(event => event.style === entry.style);
+  const cursor = Math.min(time ?? first.time + previewOffset(first) + Math.min(0.65, firePeriod(entry) / 2), scene.duration);
+  usePreviewClock(playing, cursor, scene.duration, setTime, setPlaying);
+  const last = entry.at + firePeriod(entry);
+  const range = (delay) => seconds(entry.at + delay) + (last > entry.at ? " – " + seconds(last + delay) : "");
+  return (
+    <div className="space-y-3">
+      <Preview single scene={scene} height={234} duration={scene.duration} time={cursor}
+        playing={playing} onSeek={setTime} onPlay={play => {
+          if (play && (time == null || time >= scene.duration)) setTime(0);
+          setPlaying(play);
+        }} />
+      <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1.5 text-xs text-fg-secondary [&_dd]:text-right [&_dd]:text-fg-primary">
+        {entry.style === "fountain" ?
+          <><dt>Active</dt><dd>{seconds(entry.at)} – {seconds(entry.at + entry.duration)}</dd></> :
+          <><dt>Launches</dt><dd>{entry.multiFire?.count ?? 1}</dd>
+            {entry.multiFire?.count > 1 && <><dt>Fan angles</dt>
+              <dd>{fanAngles(entry.multiFire).join("° → ")}°</dd></>}
+            <dt>Lift time</dt><dd>{range(0)}</dd>
+            {entry.liftDelay != null && <>
+              <dt>{entry.style === "crossette" ? "Split time" : "Break time"}</dt><dd>{range(entry.liftDelay)}</dd>
+            </>}</>}
+      </dl>
+      {entry.multiFire && <p className="text-xs text-fg-muted">The fire period runs from first lift to last lift. Set it to zero for simultaneous launches.</p>}
+    </div>
+  );
+}
+
+export default function EffectDialog({ initial, editing, onClose, onApply, onDelete }) {
+  const dialog = useRef(null);
+  const [draft, setDraft] = useState(initial);
+  const [error, setError] = useState("");
+  const patch = changes => { setDraft({ ...draft, ...changes }); setError(""); };
+  const ground = draft.style === "fountain";
+  const burst = isBreak(draft.style);
+  const kind = burst ? "break" : draft.style;
+  const comet = kind === "comet" || kind === "crossette";
+  const selectKind = choice => {
+    if (choice === kind) return;
+    if (comet && (choice === "comet" || choice === "crossette")) return patch({ style: choice });
+    const style = choice === "break" ? "peony" : choice;
+    patch({ style, height: defaultHeight(style), finish: "none", angle: draft.angle ?? 90,
+      elevation: draft.elevation ?? 0, fountainType: "cone", duration: 5,
+      liftDelay: DEFAULT_LIFT, diameter: 1.75, tail: "none", tailEffect: "none" });
+  };
+  const { entry, issue } = useMemo(() => {
+    try { return { entry: validateEntry(draft) }; }
+    catch (err) { return { issue: err.message }; }
+  }, [draft]);
+  useEffect(() => {
+    const el = dialog.current;
+    el.showModal();
+    return () => el.close();
+  }, []);
+  const apply = duplicate => {
+    try { onApply(entry, duplicate); }
+    catch (err) { setError(err.message); }
+  };
+  const option = (label, selected, change) => (
+    <button type="button" aria-pressed={selected} onClick={change}
+      className={cn("flex-1 rounded px-2 py-1.5 text-sm font-medium",
+        selected ? "bg-accent-muted text-sky-300" : "text-fg-secondary hover:bg-surface-2")}>
+      {label}
+    </button>
+  );
+  const heading = editing ? "Edit effect" : "Add effect";
+  return createPortal(
+    <dialog ref={dialog} aria-label={heading} onCancel={onClose}
+      onKeyDown={e => e.stopPropagation()} onClick={e => { if (e.target === dialog.current) onClose(); }}
+      className="m-auto max-w-[min(1080px,95vw)] w-full rounded-lg border border-border bg-surface-1 text-fg-primary shadow-e3 backdrop:bg-black/70">
+      <form className="flex max-h-[90dvh] flex-col" onSubmit={e => { e.preventDefault(); e.stopPropagation(); apply(false); }}>
+        <header className="flex items-center justify-between px-5 py-3 border-b border-border-subtle">
+          <h3 className="font-semibold">{heading}</h3>
+          <button type="button" aria-label="Close effect editor" className="p-1 text-fg-secondary hover:text-fg-primary" onClick={onClose}><FiX /></button>
+        </header>
+        <div className="grid items-start md:grid-cols-[1fr_46%] gap-5 p-4 sm:p-5 overflow-y-auto overscroll-contain">
+          <div className="space-y-4 min-w-0">
+            <div className="grid grid-cols-[1fr_32%] gap-3 items-end">
+              <div className="min-w-0">
+                <span className={fieldLabelClass}>Effect type</span>
+                <div className="flex p-0.5 bg-surface-inset border border-border rounded">
+                  {option("Aerial", !ground, () => ground && selectKind("break"))}
+                  {option("Ground", ground, () => selectKind("fountain"))}
+                </div>
+              </div>
+              <Numeric label="Start (s)" value={draft.at} onChange={at => patch({ at })} />
+            </div>
+            {!ground && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 p-0.5 bg-surface-inset border border-border rounded">
+                {["break", "mine", "comet", "crossette"].map(value => <React.Fragment key={value}>
+                  {option(title(value), kind === value, () => selectKind(value))}
+                </React.Fragment>)}
+              </div>
+            )}
+            <div className="grid grid-cols-2 gap-3">
+              {ground && (
+                <>
+                  <Choice label="Fountain type" options={FOUNTAIN_TYPES} value={draft.fountainType}
+                    onChange={fountainType => patch({ fountainType })} />
+                  <Choice label="Spark effect" options={[...finishes, "fish"]} value={draft.finish} onChange={finish => patch({ finish })} />
+                  <Numeric label="Height (m)" min={1} max={500} value={draft.height} onChange={height => patch({ height })} />
+                  <Numeric label="Duration (s)" min={0.01} value={draft.duration} onChange={duration => patch({ duration })} />
+                </>
+              )}
+              {kind === "mine" && <MineFields mine={draft} patch={patch} />}
+              {comet && <Numeric label={title(kind) + " height (m)"} min={1} max={500} value={draft.height}
+                onChange={height => patch({ height })} />}
+              {burst && (
+                <>
+                  <Choice label="Break effect" options={breaks} value={draft.style} onChange={style => patch({ style })} />
+                  <Choice label="Finish" options={finishes} value={draft.finish} onChange={finish => patch({ finish })} />
+                  <label>
+                    <span className={fieldLabelClass}>Tube diameter</span>
+                    <select className={inputClass} value={draft.diameter}
+                      onChange={e => patch({ diameter: e.target.value === "original" ? "original" : Number(e.target.value) })}>
+                      {initial.diameter === "original" && <option value="original">Original · {initial.height} m</option>}
+                      {BREAK_DIAMETERS.map(size => <option key={size} value={size}>{size}″ · {BREAK_HEIGHTS[size]} m</option>)}
+                    </select>
+                  </label>
+                </>
+              )}
+              {(burst || kind === "crossette") && <Numeric label="Lift delay (s)" max={60}
+                value={draft.liftDelay ?? DEFAULT_LIFT} onChange={liftDelay => patch({ liftDelay })} />}
+              {burst && <Choice label="Rising tail" options={["none", "color", "gold", "silver"]} value={draft.tail}
+                onChange={tail => patch({ tail })} />}
+              {(comet || (burst && draft.tail !== "none")) && (
+                <Choice label="Tail effect" value={draft.tailEffect} options={TAIL_EFFECTS}
+                  onChange={tailEffect => patch({ tailEffect })} />
+              )}
+              {kind !== "mine" && (
+                <div className="col-span-2">
+                  <Colors label={kind === "crossette" ? "Comet and split colors" : "Colors"}
+                    values={draft.colors} onChange={colors => patch({ colors })} />
+                </div>
+              )}
+              {burst && draft.tail === "color" && (
+                <label>
+                  <span className={fieldLabelClass}>Tail color</span>
+                  <input type="color" className="w-10 h-8 bg-surface-inset cursor-pointer" value={draft.tailColor || draft.colors[0]}
+                    onChange={e => patch({ tailColor: e.target.value })} />
+                </label>
+              )}
+            </div>
+            {burst && (
+              <div className="border-t border-border-subtle pt-3">
+                <Switch label="Lift mine" checked={!!draft.liftMine}
+                  onChange={enabled => patch({ liftMine: enabled ?
+                    { colors: [draft.colors[0]], height: defaultHeight("mine"), finish: "none" } : undefined })} />
+                {draft.liftMine && <div className="grid grid-cols-2 gap-3 mt-3">
+                  <MineFields lift mine={draft.liftMine} patch={values => patch({ liftMine: { ...draft.liftMine, ...values } })} />
+                </div>}
+              </div>
+            )}
+            {!ground && <LaunchFields entry={draft} patch={patch} />}
+          </div>
+          <aside className="min-w-0 md:sticky md:top-0">
+            <div className={fieldLabelClass}>Effect preview</div>
+            {entry && <EntryPreview entry={entry} />}
+          </aside>
+        </div>
+        {(issue || error) && <p role="alert" className="px-4 py-2 text-sm text-danger-fg">{issue || error}</p>}
+        <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-border-subtle px-4 py-3">
+          {editing && <div className="mr-auto flex items-center gap-1">
+            <Button type="button" size="sm" variant="ghost" aria-label="Delete effect" title="Delete effect"
+              onClick={() => { try { onDelete(); } catch (err) { setError(err.message); } }}
+              className="text-danger-fg"><FiTrash2 /></Button>
+            <Button type="button" size="sm" variant="ghost" aria-label="Duplicate effect" title="Duplicate effect" disabled={!entry}
+              onClick={() => apply(true)} leading={<FiCopy />}><span className="hidden sm:inline">Duplicate</span></Button>
+          </div>}
+          <Button type="button" size="sm" variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button type="submit" size="sm" variant="primary" disabled={!entry} leading={editing ? null : <FiPlus />}>
+            {editing ? "Apply changes" : "Add effect"}
+          </Button>
+        </footer>
+      </form>
+    </dialog>, document.body,
+  );
+}

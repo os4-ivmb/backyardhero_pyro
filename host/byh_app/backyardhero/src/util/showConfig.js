@@ -5,6 +5,7 @@
 //     showType: 'timeline' | 'manual_sequence',
 //     fireKey:  { code, key, label } | null,   // manual_sequence only
 //     simulation3d?: boolean, // absent inherits the browser preference
+//     audienceAngle?: { yaw, pitch }, // radians, independent of preview zoom
 //     steps:    [{ id, fireMode, intervalMs }], // manual_sequence only, in order
 //     beatSyncFlashes: 0..MAX_BEAT_SYNC_FLASHES, // timeline only, see below
 //   }
@@ -78,13 +79,18 @@ export function normalizeShowConfig(raw) {
   const beatSyncFlashes = clampBeatSyncFlashes(cfg.beatSyncFlashes ?? 0);
   const config = { showType, fireKey, steps, beatSyncFlashes };
   if (typeof cfg.simulation3d === "boolean") config.simulation3d = cfg.simulation3d;
+  const { yaw, pitch } = cfg.audienceAngle || {};
+  if (Number.isFinite(yaw) && Number.isFinite(pitch) && pitch >= 0.01 && pitch <= 1.4) {
+    config.audienceAngle = { yaw, pitch };
+  }
   return config;
 }
 
 // True when the show config would be lost if the column were left NULL.
 export function showConfigNeedsSave(cfg) {
   const c = normalizeShowConfig(cfg);
-  return c.showType !== SHOW_TYPE_TIMELINE || c.beatSyncFlashes > 0 || c.simulation3d !== undefined;
+  return c.showType !== SHOW_TYPE_TIMELINE || c.beatSyncFlashes > 0 ||
+    c.simulation3d !== undefined || c.audienceAngle !== undefined;
 }
 
 // The first audio track's beat grid as the daemon will use it for beat sync

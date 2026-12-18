@@ -2,7 +2,7 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import axios from 'axios';
-import { parseAudioField } from '@/utils/audioTracks';
+import { audioFieldFromShow, parseAudioField } from '@/utils/audioTracks';
 import { parseShowConfig } from '@/util/showConfig';
 import { applySegmentToCue } from "@/util/segments";
 
@@ -279,6 +279,51 @@ const useAppStore = create(persist((set, get) => ({
   setStagedShow: (show) => {
     const id = show && typeof show === 'object' && show.id != null ? show.id : null;
     set({ stagedShow: show || {}, stagedShowId: id });
+  },
+
+  // The console can save two settings independently, but PATCH replaces
+  // the entire row. Use the latest saved row for all untouched fields.
+  savingConsoleSettings: false,
+  saveConsoleSettings: async (id, { audienceAngle, audioOffsetMs }) => {
+    const { stagedShow, showById, updateShow, savingConsoleSettings } = get();
+    if (!id || id !== stagedShow.id) throw new Error('The staged show changed.');
+    if (savingConsoleSettings) throw new Error('A save is in progress. Please retry.');
+    const cached = showById[id];
+    const hasDetail = cached && !cached.summary;
+    const show = hasDetail ? cached : stagedShow;
+    const { name, duration, version, runtime_version, display_payload, runtime_payload,
+      authorization_code, protocol, receiver_locations, receiver_labels, show_receivers } = show;
+    let show_config = show.show_config ?? null;
+    if (audienceAngle !== undefined) {
+      const config = show_config ? JSON.parse(show_config) : show.showConfig;
+      show_config = JSON.stringify({ ...config, audienceAngle: audienceAngle ?? undefined });
+    }
+    // A staged editor snapshot can have newer tracks than its raw audio_file.
+    // Only reuse that column verbatim from a normalized library row.
+    const tracks = show.audioTracks?.length ? show.audioTracks : show.audioFile ? [show.audioFile] : [];
+    const audioFile = hasDetail && audioOffsetMs === undefined
+      ? JSON.parse(show.audio_file || 'null')
+      : tracks.length ? audioFieldFromShow({ tracks, audioOffsetMs: audioOffsetMs ?? show.audioOffsetMs }) : null;
+    set({ savingConsoleSettings: true });
+    try {
+      const result = await updateShow(id, {
+        name, duration, version, runtime_version, display_payload, runtime_payload,
+        authorization_code, protocol, receiver_locations, receiver_labels, show_receivers,
+        show_config, audioFile,
+      });
+      if (!result.ok) throw new Error(result.error);
+      // Keep the hydrated cues and avoid re-staging a show the user left.
+      const current = get().stagedShow;
+      if (current.id === id) {
+        const saved = get().showById[id];
+        set({ stagedShow: {
+          ...current, show_config, showConfig: saved.showConfig,
+          audio_file: saved.audio_file, audioOffsetMs: saved.audioOffsetMs,
+        } });
+      }
+    } finally {
+      set({ savingConsoleSettings: false });
+    }
   },
 
   /**

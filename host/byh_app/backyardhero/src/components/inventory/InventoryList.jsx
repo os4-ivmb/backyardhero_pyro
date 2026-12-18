@@ -3,9 +3,10 @@ import axios from "axios";
 import { MdEdit, MdMoreVert } from "react-icons/md";
 import { FaImage, FaVideo, FaChartLine, FaStopwatch, FaTriangleExclamation } from "react-icons/fa6";
 import { FaCheckCircle, FaUpload } from "react-icons/fa";
-import { FiPackage } from "react-icons/fi";
+import { FiBox, FiPackage } from "react-icons/fi";
 import { LuBlocks } from "react-icons/lu";
 import { getSegments } from "@/util/segments";
+import { hasSavedRender } from "@/util/simulation/effects";
 import { normalizeYouTubeUrl } from "@/util/youtube";
 
 import { INV_TYPES, getTypeLabel } from "@/constants";
@@ -38,7 +39,7 @@ const TAB_CONFIG = {
   fuse: {
     label: "Fuse",
     types: ["FUSE"],
-    columns: ["name", "color", "burnRate", "qty", "unitCost", "source"],
+    columns: ["name", "color", "burnRate", "qty", "unitCost", "tags", "source"],
   },
 };
 const TAB_KEYS = Object.keys(TAB_CONFIG);
@@ -353,6 +354,7 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
                 </button>
               )
             ) : null}
+            <RenderTag item={it} />
           </div>
         </TD>
       ),
@@ -616,6 +618,12 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
       />
     </div>
   );
+}
+
+export function RenderTag({ item }) {
+  const saved = useMemo(() => hasSavedRender(item), [item]);
+  if (!saved) return null;
+  return <FiBox className="text-accent shrink-0" role="img" title="Saved 3D render" aria-label="Saved 3D render" />;
 }
 
 export function InventoryVideoLink({ item, className }) {

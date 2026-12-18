@@ -7,35 +7,66 @@
 3. Open **Show Layout** to check the placement of receivers. The preview uses the relative positions of assigned map pins. Amber markers indicate estimated positions for missing coordinates. Moving the map viewport doesn't move the effects.
 4. In the editor, open **3D Preview** or right-click a cue and choose **Preview in 3D**. Play, pause, rewind or scrub the shared timeline. Drag the sky to orbit, use the zoom buttons or reset the camera. The console also shows the preview before a show is loaded. Manual sequences have no fixed timeline and don't use this view.
 
+### Audience angle and framing
+
+In the editor or console, drag the sky until you see the show from the audience's position. Choose **Set audience angle**. The show remembers the direction and tilt. Fans and sweeps now spread left to right across that sightline. Orbit to inspect them from another side, then choose **Update audience angle** to change the saved angle or **×** to clear it.
+
+**Fit to window** returns to the saved angle and centers the receiver pins with about 15% of the width free on each side. Deep layouts may need more side space to keep every pin visible. The framing adjusts when you resize the preview or enter full screen. For closely spaced receivers, tall effects may extend above the window. Choose **Reset view** to see the full height from the saved angle.
+
 ## Automatic and custom effects
 
 Automatic effects follow the item description or name. Numbered shells use their own descriptions, effect tags and colors. Try `Blue mine 30m`, `Green comet 150ft` or `Red ghost ring with silver tail`. In a shell animation the break lands on the cue. Ascent uses the inventory lift delay, including an explicit zero. A missing delay gets a 1.6 second visual default. A rise before timeline zero is clipped. Mines, comets and fountains start at the cue.
 
-Editing a value, generating a snapshot or importing an effect creates a custom effect in the form. **Use automatic** clears that override. Save the inventory item to keep changes. **Export JSON** copies only the selected visual effect. Show timing, lift delay and map positions stay with the inventory and show.
+### Build a single effect or a cake
 
-New imports from the cloud catalog include any 3D effect saved by an admin. This is a copy, so later catalog edits leave existing inventory alone. To update an existing or local item, import the exported BYH JSON file. The inventory editor adjusts its first stage and preserves later stages.
+1. In **Inventory → 3D simulation**, click anywhere on the timeline to seek the preview and linked video. Double-click an empty spot to add an effect, then choose **Aerial** or **Ground**. Double-click the ruler to add at a time already covered by another block. **Add effect** starts at zero or the time you scrubbed to. Adjust **Start (s)** for precise placement.
+2. Choose the effect and check the isolated preview. A **Break** has its own lift delay (1.4 s by default), colors, shape, finish, optional rising tail and optional lift mine. The 0.5″, 1″, 1.25″, 1.75″, 2″ and 3″ tube diameter presets scale the burst and use illustrative heights of 15, 30, 39, 54, 66 and 90 m respectively. **Mine**, **Comet** and **Crossette** have independent height and color settings. A lift mine uses the same settings as a standalone mine and appears at each lift. A rising tail shares the comet's tail effects.
+3. Choose **Add effect** in the dialog to place the block. The first block replaces the automatic preview in the form. Layer as many blocks as needed, including simultaneous starts. Double-click a block to change its time or settings, duplicate it with the displayed settings, or remove it. The main player previews the full sequence.
+4. Choose **Save changes** on the inventory item. A cube in **Tags** indicates a saved custom render on the item, a section or a numbered shell. **Use automatic** removes the selected override. **Export JSON** copies the selected visual.
 
-Cake previews can repeat one effect or play several visual stages. A saved shot profile supplies the timing and any per-shot colors. Without a profile, the preview distributes each stage’s shots across that stage. Existing timing analysis can still use links under **Timing source (optional)**.
+The timeline counts seconds from the start of the visual cue. Each break follows its own lift. The preview plays the authored sequence once, even if the item also has a shot profile. Visual changes leave the show cues, inventory duration, timing analysis and device commands alone.
+
+New imports from the cloud catalog include any 3D effect saved by an admin. This is a copy, so later catalog edits leave existing inventory alone. To update an existing or local item, import the exported BYH JSON file.
+
+Automatic and version 1 cake previews still use the shot profile when available. Without a profile, the preview distributes each stage’s shots across that stage. Editing an older effect or choosing **Use these effects for sections** converts the visual to timeline blocks. To start with the generated shots, choose **Generate from item** before editing.
 
 **Fish (swimming snake)** starts with a brocade spread. Each star then makes several independent turns, leaving a curved glitter trail. The same cue follows the same paths on replay. The generator recognizes both “fish” and “swimming snakes”, including descriptions such as “gold brocade with swimming snakes”. Saved custom effects keep their settings until you choose **Use automatic** or change the effect.
 
-**Crossette** starts as a single moving point, then splits into four smaller comets with separate curved trails. The preview counts the original comet once. Both “crosette” and “crossette” resolve to this effect.
+**Aerial → Crossette** lifts as a colored comet and splits into four smaller comets of the same color. **Lift delay (s)** controls how long each comet rises before it splits. Timeline blocks default to 1.4 seconds. Set it to zero for an immediate split. For a multi-fire, successive shots cycle through the selected colors. Each shot counts once. Both “crosette” and “crossette” resolve to this effect.
 
 **Horsetail** produces a compact bundle of parallel sparks. The tips curl down together. A fan can display several bunches at once.
 
+### Compare with a YouTube video
+
+Add a YouTube link under **Timing source**. In **3D simulation**, choose **Show video** to load it beside the model. Use either player to play, pause or scrub. A section preview automatically adds its first effect’s position on the whole timeline. **Hide video** unloads the player and restores the full-width preview at the current playhead.
+
+Move YouTube to the desired starting frame and choose **Set 3D zero here**. Both players pause and the whole item’s 3D timeline returns to 0:00 at that video frame, even during a section preview. Effect positions stay the same.
+
+**Video offset (s)** adjusts the alignment relative to the item’s YouTube start time. A positive offset moves the start later in the recording. The − and + buttons adjust it by 0.05 seconds. **Reset offset** restores the original alignment. Choose **Save changes** to keep the offset for this item and video. The comparison leaves the timing source and shot profile unchanged.
+
 ### Sections
 
-For an item with saved sections, open **3D simulation → Preview and edit**. Choose **Whole item** or a numbered section. Each section has its own preview, **Import effect**, **Export JSON** and **Use automatic** controls. Duplicate names are fine. Reordering a section moves its artwork with it. The automatic preview uses the section label, color and duration. A custom section keeps its own colors and scales its visual stages to the current section length. The whole item's profile applies only to its full preview.
+Build the piece once in **3D simulation**. Use **Break down into sections** to name the sections and set their inventory durations. Under the shared timeline, **Section ranges** shows each section's first and last included effect. The editor suggests initial boundaries from those durations and saves them against the actual effect blocks.
 
-To load all sections together, choose **Import section set**, select the matching `.sections.byh.json` file and choose **Save changes**. The editor checks every effect and matches the complete list by saved section ID. A mismatched set leaves the form unchanged. If the sections were recreated with new IDs, import the individual effects instead. **Export section set** includes the current visuals for every section, including automatic ones. The whole-item effect stays separate.
+Change **First effect** on one section or **Last effect** on the previous section to move their shared boundary. The first section begins at block #1 and the last goes through the final block. A multi-fire block stays together. Effects that start at the same time can be split by block number. If there are fewer blocks than sections, the remaining sections stay empty until you add more effects.
+
+Choose **Preview** to play a section from zero with its original spacing and complete trails. Its blocks are highlighted on the whole timeline. Double-clicking a block edits the original at its whole-item time. **Show whole item** or seeking outside the section’s playback range returns the player to the full sequence. Builder and Show Status use the same blocks when previewing a section cue.
+
+Right-click a block and choose **Copy section** to copy its entire section, or **Copy effect** for just that block. You can also use the copy icon in **Section ranges**. Click the timeline where the first lift should go, or enter **Start (s)** and choose **Paste**. The copied blocks keep their spacing and settings. They join the existing section ranges at their new positions. Other effects stay where they are.
+
+Press **Esc** to cancel placement. Right-click and choose **Paste here** to repeat the copy. **Undo paste** removes the latest placement before further edits.
+
+For legacy data, **Combine saved sections** builds a whole-item timeline from the existing section previews in order. **Import effect** also accepts a matching `.sections.byh.json` file and combines it into one timeline. **Export section set** writes standalone snapshots of the selected chunks. Save the inventory item to keep changes.
 
 ### Moving fans
 
-Choose a **Visual fan** of at least two across. **Fan motion** can keep the lights together, move across the screen in either direction, reverse direction on each pass, or open from the center or edges. **Sweep duration (s)** specifies the time from the first light to the last light of one pass. A shorter duration gives a quicker sweep. Previewing a short section can compress the movement to keep it within that stage. Existing profile timestamps take priority.
+All aerials default to 90° (vertical) and 0 m elevation. In the audience view, lower angles point right and higher angles point left. Enable **Multi-fire** and enter the two fan angles in either order. Choose **L → R** or **R → L** under **Fan direction** to pick the first side. For a 60° to 120° fan, left to right starts at 120° and ends at 60°. A single shot uses angle A. Older fans keep their original order.
+
+**Fire period (s)** spans the first through last lift. Zero gives simultaneous lifts. For example, five lifts over two seconds start half a second apart. With a 1.4 s lift delay the first break appears at 1.4 s and the last at 3.4 s.
 
 ### Fountains
 
-Select **Fountain** under **Effect**, then choose a **Fountain type**. Fountain Cake items select this effect automatically. The preview uses the full cue or section duration, and **Sparks** lets you combine any pattern with steady, strobing or crackling sparks. Colors and visual height are editable.
+Select **Ground** and choose a **Fountain type**, height and duration. Each spark picks a random color from the palette and follows the same path and color when replayed. **Spark effect** offers steady, strobe, crackle or fish. Automatic fountain previews use the whole cue or section duration.
 
 | Type | Appearance | Example description |
 | --- | --- | --- |
@@ -50,7 +81,7 @@ Select **Fountain** under **Effect**, then choose a **Fountain type**. Fountain 
 
 [Finale 3D stores effect libraries as FDB files or spreadsheets](https://finale3d.com/documentation/saving-a-backup-file/). Its [effect table](https://finale3d.com/documentation/effects-table-columns/) separates VDL, height and other simulation parameters from the display name. [FWsim uses FWE files for effects and FWS files for shows](https://www.fwsim.com/faq.html). Backyard Hero reads the formats below. Native FDB, XLSX, FWE and FWS files need conversion first.
 
-- **BYH JSON** preserves the supported visual settings. **Import effect** reads one effect. **Import section set** reads a version 1 object with a `sections` array of `{ id, effect }` entries. Each `effect` is a complete BYH visual.
+- **BYH JSON** preserves the supported visual settings. **Import effect** reads one effect. For a sectioned item it also accepts a version 1 object with a `sections` array of `{ id, effect }` entries. Each `effect` is a complete BYH visual.
 - **TXT or VDL** accepts a single descriptive phrase. The importer recognizes common English effect names, colors, tails, heights and shot counts. It approximates a subset of VDL. Complex sequences and layers will lose detail.
 - **CSV or TSV** accepts an effect table with a `VDL` or `Description` column. VDL takes priority. Optional columns include `Part Number`, `Height Meters` and `Color`. Choose one of the recognized rows if several match. A single match fills in the form directly.
 
@@ -63,6 +94,24 @@ A2,Gold Nishiki Willow with Strobe,85
 A3,Green Comet,42
 A4,Gold and Blue Crackling Fan Fountain,7
 ```
+
+### BYH JSON version 2
+
+```json
+{
+  "version": 2,
+  "timeline": [
+    { "at": 0, "style": "fountain", "colors": ["#ffc454", "#ffffff"],
+      "height": 12, "duration": 4, "finish": "fish" },
+    { "at": 1, "style": "peony", "colors": ["#4294ff"], "diameter": 2,
+      "liftDelay": 1.4, "tail": "silver", "tailEffect": "glitter",
+      "liftMine": { "height": 24, "colors": ["#ff354b"], "finish": "strobe" },
+      "multiFire": { "count": 5, "startAngle": 120, "endAngle": 60, "direction": "ltr", "firePeriod": 2 } }
+  ]
+}
+```
+
+The timeline accepts up to 500 blocks and 2,000 visual launches. Each block has an `at` offset in seconds. Aerials have optional `angle` and `elevation`. Angles range from 0 to 180 degrees. One launch uses the starting angle. Inventory sections reference the whole item's blocks by `simulationRange.startId`. The next section's start determines the end.
 
 ### BYH JSON version 1
 

@@ -9,6 +9,7 @@ import { Section, Button, IconButton, Card, cn } from "@/design";
 import InventoryList from "./InventoryList";
 import SegmentsEditor from "./SegmentsEditor";
 import { isSegmentableType } from "@/util/segments";
+import { saveSectionCuts } from "@/util/simulation/effects";
 import { INV_TYPES, INV_COLOR_CODE, DEFAULT_ITEM_COLOR } from "@/constants";
 
 // Quick-pick swatches for the inventory timeline-colour field.
@@ -173,13 +174,13 @@ export function CakeFields({ formObject, handleInputChange, handleYouTubeLinkBlu
     <div className="space-y-3">
       <Field label="Duration (seconds)">
         <input
-          value={formObject.duration} onChange={handleInputChange}
+          value={formObject.duration ?? ""} onChange={handleInputChange}
           name="duration" type="number" className={inputClass}
         />
       </Field>
       <Field label="Fuse delay (seconds)" hint="Seconds delay from when the charge is fired to the first shot of the cake.">
         <input
-          value={formObject.fuse_delay} onChange={handleInputChange}
+          value={formObject.fuse_delay ?? ""} onChange={handleInputChange}
           name="fuse_delay" type="number" className={inputClass}
         />
       </Field>
@@ -227,7 +228,7 @@ export const AddInventoryForm = (props) => {
   const [isNewItem, setIsNewItem] = useState(props.activeItem || DEFAULT_DATA);
 
   const commitObject = async () => {
-    try { await props.addItemFnc(formObject); }
+    try { await props.addItemFnc({ ...formObject, metadata: saveSectionCuts(formObject) }); }
     catch (err) {
       console.error(err);
       await asyncAlert(err.response?.data?.error || err.message || "Failed to save item.");
@@ -307,7 +308,7 @@ export const AddInventoryForm = (props) => {
       />
       <div
         id="editForm"
-        className="relative z-[101] w-full max-w-lg max-h-[min(90dvh,720px)] overflow-y-auto overscroll-contain rounded-md border border-border bg-surface-1 shadow-e3"
+        className="relative z-[101] w-full max-w-lg max-h-[min(90dvh,720px)] [&:has([data-3d-editor])]:max-w-6xl [&:has([data-3d-editor])]:max-h-[90dvh] overflow-y-auto overscroll-contain rounded-md border border-border bg-surface-1 shadow-e3"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-2 px-5 h-12 border-b border-border-subtle">

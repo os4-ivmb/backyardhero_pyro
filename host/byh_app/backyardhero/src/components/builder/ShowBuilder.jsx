@@ -6024,7 +6024,9 @@ const ShowBuilder = (props) => {
               )}
               
               {scene && (
-                <Preview scene={scene} time={audioCurrentTime} duration={previewEnd}
+                <Preview key={showMetadata.id} scene={scene} time={audioCurrentTime} duration={previewEnd}
+                  audienceAngle={showConfig.audienceAngle}
+                  onAudienceAngleChange={(audienceAngle) => updateShowConfig((cfg) => ({ ...cfg, audienceAngle }))}
                   playing={isAudioPlaying} onPlay={handleAudioPlayChange}
                   onSeek={handleShowCursorChange} height="max(100%, 190px)" />
               )}

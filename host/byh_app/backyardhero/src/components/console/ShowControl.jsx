@@ -11,7 +11,6 @@ import useAppMode from "@/design/useAppMode";
 import { Card, Button, Badge, Stat, IconButton, cn } from "@/design";
 import { protoStatusBadge, protoStatusLabel } from "@/util/protoStatus";
 import {
-  audioFieldFromShow,
   trackAtShowTime,
   trackOffsets,
   totalShowAudioDuration,
@@ -506,7 +505,7 @@ export default function ShowControl({
   audioSeekReq,
   onAudioInactive,
 }) {
-  const { stagedShow, setStagedShow, updateShow, systemConfig } = useAppStore();
+  const { stagedShow, setStagedShow, saveConsoleSettings, systemConfig } = useAppStore();
   const stateData = useStateAppStore((s) => s.stateData);
   const { mode, isShowLoaded, protoStatus, isArmed, startSwActive } = useAppMode();
   // Receiver verification for the staged show. Drives the Load Show
@@ -553,47 +552,13 @@ export default function ShowControl({
     onLiveAudioOffsetMsChange?.(workingOffsetMs + deltaMs);
   };
 
-  // Persist the show-level offset back to the show row. We rebuild the
-  // entire PATCH body (the API requires every field) by spreading the
-  // staged show and overriding the audio blob -- this matches what
-  // ShowStateHeader does when the editor saves.
   const saveSyncOffset = async () => {
     if (!stagedShow?.id) return;
-    const apiAudioBlob = audioFieldFromShow({
-      tracks: audioTracks,
-      audioOffsetMs: workingOffsetMs,
-    });
-    const apiShowData = {
-      name: stagedShow.name,
-      duration: stagedShow.duration,
-      version: stagedShow.version,
-      runtime_version: stagedShow.runtime_version,
-      display_payload: stagedShow.display_payload,
-      runtime_payload: stagedShow.runtime_payload,
-      authorization_code: stagedShow.authorization_code,
-      protocol: stagedShow.protocol,
-      audioFile: apiAudioBlob,
-      receiver_locations: stagedShow.receiver_locations || null,
-      receiver_labels: stagedShow.receiver_labels || null,
-      // The PATCH writes every column, so these must ride along or saving
-      // the offset would wipe the show's receivers and its show config
-      // (sequence steps, beat sync flashes).
-      show_receivers: stagedShow.show_receivers || null,
-      show_config: stagedShow.show_config || null,
-    };
-    const res = await updateShow(stagedShow.id, apiShowData);
-    if (res && res.ok === false) {
-      // Surface the failure instead of silently pretending the offset
-      // saved (W6: updateShow now reports save errors).
-      setCmdError?.(res.error || 'Failed to save audio sync offset.');
-      return;
+    try {
+      await saveConsoleSettings(stagedShow.id, { audioOffsetMs: workingOffsetMs });
+    } catch (err) {
+      setCmdError(err.message || 'Failed to save audio sync offset.');
     }
-    // Mirror the change into the in-memory staged show so the next
-    // playback picks up the new saved offset without a refetch.
-    setStagedShow({
-      ...stagedShow,
-      audioOffsetMs: workingOffsetMs,
-    });
   };
 
   // ---------------------------------------------------------------------

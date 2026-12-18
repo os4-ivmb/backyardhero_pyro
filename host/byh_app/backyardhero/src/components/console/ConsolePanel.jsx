@@ -40,7 +40,7 @@ import { applySegmentToCue } from "@/util/segments";
 export default function ConsolePanel() {
   const {
     stagedShow, shows, setStagedShow, setLoadedShow, inventory, inventoryById, systemConfig,
-    simulationDefault, receivers,
+    simulationDefault, receivers, saveConsoleSettings,
   } = useAppStore();
   const stateData = useStateAppStore((s) => s.stateData);
   const { isShowLoaded } = useAppMode();
@@ -204,7 +204,8 @@ export default function ConsolePanel() {
     receivers && Object.keys(receivers).length ? receivers : systemConfig?.receivers,
     stagedShow?.showReceivers,
   ), [receivers, systemConfig?.receivers, stagedShow?.showReceivers]);
-  const simulationEnabled = showConfigOf(stagedShow).simulation3d ?? simulationDefault;
+  const showConfig = showConfigOf(stagedShow);
+  const simulationEnabled = showConfig.simulation3d ?? simulationDefault;
   const scene = usePreviewScene(simulationEnabled && canScrub && !manual,
     stagedShow?.items, layoutReceivers, stagedShow?.receiverLocations, inventory, profiles);
   const previewEnd = Math.max(Number(stagedShow?.duration) || 0, scene?.duration || 0,
@@ -387,7 +388,9 @@ export default function ConsolePanel() {
       <ShowHealthStrip />
 
       {scene && (
-        <Preview scene={scene} height="clamp(260px, 40vh, 500px)"
+        <Preview key={stagedShow.id} scene={scene} height="clamp(260px, 40vh, 500px)"
+          audienceAngle={showConfig.audienceAngle}
+          onAudienceAngleChange={(audienceAngle) => saveConsoleSettings(stagedShow.id, { audienceAngle })}
           time={timeCursor} duration={previewEnd} playing={isPlaying} onPlay={playPreview}
           onSeek={(sec) => { setTimeCursor(sec); requestAudioSeek(sec); }} />
       )}

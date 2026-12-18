@@ -1,5 +1,8 @@
-import React, { useEffect, useRef, useState } from "react";
-import { FiMaximize, FiMinimize, FiMinus, FiPause, FiPlay, FiPlus, FiRefreshCcw, FiRotateCcw } from "react-icons/fi";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  FiCheck, FiMaximize, FiMaximize2, FiMinimize, FiMinus, FiPause, FiPlay,
+  FiPlus, FiRefreshCcw, FiRotateCcw, FiUsers, FiX,
+} from "react-icons/fi";
 import { makeRenderer } from "./drawScene";
 
 const home = { yaw: -0.16, pitch: 0.17, zoom: 1 };
@@ -8,20 +11,31 @@ const clock = (sec) => {
   return Math.floor(ticks / 600) + ":" + ((ticks % 600) / 10).toFixed(1).padStart(4, "0");
 };
 
-function Tool({ label, children, ...props }) {
+function Tool({ label, caption, children, ...props }) {
   return (
     <button type="button" title={label} aria-label={label}
-      className="inline-flex h-7 w-7 items-center justify-center rounded-sm text-white/90 hover:bg-white/15 disabled:opacity-40"
+      className="inline-flex h-7 min-w-7 items-center justify-center gap-1.5 rounded-sm text-white/90 enabled:hover:bg-white/15 disabled:opacity-40"
       {...props}>
       {children}
+      {caption && <span className="pr-2 text-xs [@container(max-width:680px)]:hidden">{caption}</span>}
     </button>
   );
 }
 
-export default function Preview({ scene, time, playing, duration, onPlay, onSeek, single = false, height }) {
+export default function Preview({
+  scene, time, playing, duration, onPlay, onSeek, single = false, height,
+  audienceAngle, onAudienceAngleChange,
+}) {
   const wrapper = useRef(null);
   const canvas = useRef(null);
-  const [view, setView] = useState(home);
+  const audienceYaw = audienceAngle?.yaw, audiencePitch = audienceAngle?.pitch;
+  const overview = useMemo(() => audienceYaw == null ? home :
+    { yaw: audienceYaw, pitch: audiencePitch, zoom: 1 }, [audienceYaw, audiencePitch]);
+  const [manualView, setManualView] = useState(null);
+  const view = manualView || overview;
+  const atAudience = view.yaw === audienceYaw && view.pitch === audiencePitch;
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
   const [expanded, setExpanded] = useState(false);
   const drag = useRef(null);
   const frame = useRef(null);
@@ -35,18 +49,23 @@ export default function Preview({ scene, time, playing, duration, onPlay, onSeek
   }, [time, playing]);
 
   useEffect(() => {
+    const element = canvas.current;
+    if (!element) return;
     const resize = () => {
-      frame.current = makeRenderer(canvas.current, scene, view, !single);
+      // Closing the editor can detach the canvas before passive cleanup
+      // disconnects the last queued ResizeObserver notification.
+      if (canvas.current !== element) return;
+      frame.current = makeRenderer(element, scene, view, !single, audienceYaw);
       frame.current(cursor.current.time);
     };
     const observer = new ResizeObserver(resize);
-    observer.observe(canvas.current);
+    observer.observe(element);
     resize();
     return () => {
       observer.disconnect();
       frame.current = null;
     };
-  }, [scene, view, single]);
+  }, [scene, view, single, audienceYaw]);
 
   useEffect(() => {
     if (!playing) return;
@@ -65,42 +84,84 @@ export default function Preview({ scene, time, playing, duration, onPlay, onSeek
     document.addEventListener("fullscreenchange", change);
     return () => document.removeEventListener("fullscreenchange", change);
   }, []);
-  const zoom = (factor) => setView((v) => ({ ...v, zoom: Math.min(5, Math.max(0.5, v.zoom * factor)) }));
+  const zoom = (factor) => setManualView({
+    ...view, zoom: Math.min(5, Math.max(view.fit ? 0.01 : 0.5, view.zoom * factor)),
+  });
+  const changeAudience = async (angle) => {
+    setSaving(true);
+    setError("");
+    try {
+      await onAudienceAngleChange(angle);
+      if (!angle) setManualView(null);
+    } catch (err) {
+      setError(err.message || "Could not save audience angle. Try again.");
+    } finally {
+      setSaving(false);
+    }
+  };
+  const angleLabel = audienceAngle ? "Update audience angle" : "Set audience angle";
 
   return (
     <div ref={wrapper} className="relative w-full overflow-hidden rounded-md bg-[#030614] text-white border border-border-subtle flex flex-col"
       style={{ height: expanded ? "100%" : height }}>
-      <div className="relative flex-1 min-h-0">
+      <div className="relative flex-1 min-h-0 [container-type:inline-size]">
         <canvas ref={canvas} className="block w-full h-full touch-none cursor-grab active:cursor-grabbing"
           aria-label="3D simulation. Drag to orbit."
           onPointerDown={(e) => {
             e.currentTarget.setPointerCapture(e.pointerId);
-            drag.current = { x: e.clientX, y: e.clientY, ...view };
+            drag.current = { x: e.clientX, y: e.clientY, view };
           }}
           onLostPointerCapture={() => { drag.current = null; }}
           onPointerMove={(e) => {
             const d = drag.current;
-            if (d) setView({
-              yaw: d.yaw - (e.clientX - d.x) * 0.009,
-              pitch: Math.max(0.01, Math.min(1.4, d.pitch + (e.clientY - d.y) * 0.008)),
-              zoom: d.zoom,
+            if (d) setManualView({
+              ...d.view,
+              yaw: d.view.yaw - (e.clientX - d.x) * 0.009,
+              pitch: Math.max(0.01, Math.min(1.4, d.view.pitch + (e.clientY - d.y) * 0.008)),
             });
           }}
         />
         {!single && (
-          <div className="absolute top-2 left-3 text-[11px] text-white/70 max-w-[55%]">
+          <div className="absolute top-2 left-3 text-[11px] text-white/70 max-w-[calc(100%-230px)]">
             <span className="uppercase tracking-widest">3D preview</span>
             {!!scene.missing && (
-              <span className="ml-2 text-amber-200" title="Set positions in Show Layout">
+              <span className="ml-2 text-amber-200 [@container(max-width:465px)]:block [@container(max-width:465px)]:ml-0" title="Set positions in Show Layout">
                 {scene.missing} unmapped · estimated
               </span>
             )}
           </div>
         )}
         <div className="absolute right-2 top-1 flex items-center bg-black/20 rounded">
+          {!single && (
+            <>
+              {atAudience ? (
+                <span className="inline-flex items-center gap-1.5 px-1.5 text-sky-300" title="Audience angle set">
+                  <FiCheck aria-hidden />
+                  <span className="text-xs [@container(max-width:680px)]:sr-only">Audience angle set</span>
+                </span>
+              ) : (
+                <Tool label={angleLabel} caption={saving ? "Saving…" : angleLabel}
+                  title="Use this angle for the show and face fans toward the audience"
+                  disabled={saving} onClick={() => changeAudience({ yaw: view.yaw, pitch: view.pitch })}>
+                  <FiUsers />
+                </Tool>
+              )}
+              {audienceAngle && (
+                <Tool label="Clear audience angle" disabled={saving} onClick={() => changeAudience(null)}><FiX /></Tool>
+              )}
+              <Tool label="Fit to window" caption="Fit to window"
+                title={audienceAngle ? "Fit all receivers from the audience angle" : "Set an audience angle first"}
+                disabled={!audienceAngle || !scene.pins.length || saving}
+                onClick={() => setManualView({ ...overview, fit: true })}>
+                <FiMaximize2 />
+              </Tool>
+              <span className="mx-1 h-4 w-px bg-white/20" />
+            </>
+          )}
           <Tool label="Zoom out" onClick={() => zoom(0.8)}><FiMinus /></Tool>
           <Tool label="Zoom in" onClick={() => zoom(1.25)}><FiPlus /></Tool>
-          <Tool label="Reset view" onClick={() => setView(home)}><FiRefreshCcw /></Tool>
+          <Tool label="Reset view" title={audienceAngle ? "Reset view to full height at the audience angle" : "Reset view"}
+            onClick={() => setManualView(null)}><FiRefreshCcw /></Tool>
           {typeof document !== "undefined" && document.fullscreenEnabled && (
             <Tool label={expanded ? "Exit full screen" : "Full screen"} onClick={() => {
               if (expanded) document.exitFullscreen();
@@ -108,6 +169,7 @@ export default function Preview({ scene, time, playing, duration, onPlay, onSeek
             }}>{expanded ? <FiMinimize /> : <FiMaximize />}</Tool>
           )}
         </div>
+        {error && <p role="alert" className="absolute right-2 top-9 rounded bg-black/80 px-2 py-1 text-xs text-amber-200">{error}</p>}
         {!scene.events.length && (
           <p className="absolute inset-0 flex items-center justify-center text-sm text-white/70 pointer-events-none">Add a cue to preview the show</p>
         )}

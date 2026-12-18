@@ -16,8 +16,9 @@ import {
   FuseFields,
 } from "@/components/inventory/InventoryManager";
 import SegmentsEditor from "@/components/inventory/SegmentsEditor";
-import { InventoryVideoLink, SegmentsBadge } from "@/components/inventory/InventoryList";
+import { InventoryVideoLink, RenderTag, SegmentsBadge } from "@/components/inventory/InventoryList";
 import { isSegmentableType } from "@/util/segments";
+import { saveSectionCuts } from "@/util/simulation/effects";
 
 // Card-based inventory listing for mobile. The desktop version uses a
 // dense table that doesn't fit a phone width (8 columns, sortable
@@ -289,6 +290,7 @@ function ItemCard({ item, onTap }) {
             ) : null}
             <div className="font-medium text-fg-primary truncate">{item.name}</div>
             <SegmentsBadge item={item} className="mt-1" />
+            <RenderTag item={item} />
           </div>
           <div className="mt-0.5 text-xs text-fg-muted truncate">
             {getTypeLabel(item.type)}
@@ -342,7 +344,7 @@ export default function MobileInventoryManager() {
   }, [inventory, activeTab, filter]);
 
   const handleSubmit = async (item) => {
-    let normalized = { ...item, unit_cost: parseOptionalUnitCost(item.unit_cost) };
+    let normalized = { ...item, metadata: saveSectionCuts(item), unit_cost: parseOptionalUnitCost(item.unit_cost) };
     if (item.youtube_link && item.youtube_link.trim() !== "") {
       const norm = normalizeYouTubeUrl(item.youtube_link);
       normalized.youtube_link = norm || "";
