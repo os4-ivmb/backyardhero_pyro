@@ -221,6 +221,7 @@ function MobileInventoryEditor({
           <InventoryEffect
             key={`${formObject.id}-${formObject.type}`}
             item={formObject}
+            onSave={() => onSubmit(formObject)}
             onChange={(metadata) => setFormObject((prev) => ({ ...prev, metadata }))}
           />
 
@@ -357,9 +358,10 @@ export default function MobileInventoryManager() {
         if (metadata && typeof metadata === "object") metadata = JSON.stringify(metadata);
         await updateInventoryItem(normalized.id, { ...normalized, metadata });
       } else {
-        await createInventoryItem(normalized);
+        normalized.id = (await createInventoryItem(normalized)).id;
       }
       dismissEditor();
+      return normalized.id;
     } catch (err) {
       await asyncAlert(err?.response?.data?.error || err?.message || "Failed to save item.");
     }

@@ -3,7 +3,7 @@ import { BaseShowConverter } from "../showImport/BaseShowConverter.js";
 
 export const STYLES = [
   "peony", "chrysanthemum", "willow", "nishiki willow", "brocade", "palm", "horsetail",
-  "ring", "ghost ring", "crackle", "fish", "strobe", "mine", "comet", "crossette", "fountain",
+  "ring", "ghost ring", "crackle", "fish", "strobe", "salute", "mine", "comet", "crossette", "fountain",
 ];
 export const MAX_STAGES = 16;
 export const FAN_DIRECTIONS = {
@@ -105,7 +105,7 @@ export function validateEntry(raw) {
     }
     entry.height = BREAK_HEIGHTS[entry.diameter];
   }
-  entry.finish = sparkFinish(raw);
+  entry.finish = style === "salute" ? "none" : sparkFinish(raw);
   entry.tail = raw.tail ?? "none";
   if (!["none", "color", "gold", "silver"].includes(entry.tail)) throw new Error("Unsupported rising tail.");
   if (entry.tail === "color") {
@@ -142,6 +142,7 @@ const palette = {
 // Order matters: e.g. "nishiki willow" and "ghost ring" are distinct
 // shapes. Underscores come from the shell pack editor's stored effect tags.
 const shapes = [
+  [/\bsalutes?\b/, "salute"],
   [/\bmines?\b/, "mine"],
   [/\bswimming\s*snakes?\b/, "fish"],
   [/\bcros{1,2}ettes?\b|\bsplit(?:ting)? comets?\b/, "crossette"],
@@ -316,13 +317,13 @@ export function generateEffect(item, description = item.description || item.name
   // including a named tail. Keep those two palettes separate.
   const usePackColors = packColors.length && !(parsed.tailColor && parsed.colors.length && packColors.length > parsed.colors.length);
   const colors = usePackColors ? packColors : parsed.colors.length ? parsed.colors :
-    gold ? ["#ffc454"] : isColor(item.color) ? [item.color] : ["#ffd380", "#ff5978", "#62baff"];
+    gold ? ["#ffc454"] : isColor(item.color) ? [item.color] : style === "salute" ? ["#ffffff"] : ["#ffd380", "#ff5978", "#62baff"];
   return {
     version: 1, style, colors,
     ...(style === "fountain" ? { fountainType: parsed.fountainType || "cone" } : {}),
     tail: isBreak(style) ? parsed.tail : "none",
     ...(isBreak(style) && parsed.tail === "color" && parsed.tailColor ? { tailColor: parsed.tailColor } : {}),
-    finish: (isBreak(style) || style === "fountain") && parsed.finish !== style ? parsed.finish : "none",
+    finish: style !== "salute" && (isBreak(style) || style === "fountain") && parsed.finish !== style ? parsed.finish : "none",
     height: parsed.height >= 1 && parsed.height <= 500 ? parsed.height : defaultHeight(style, item.type),
     shots: repeating && style !== "fountain" ? Math.min(500, parsed.shots || Math.ceil(duration * 1.3)) : 1,
   };

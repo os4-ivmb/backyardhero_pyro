@@ -99,3 +99,11 @@ jobs:
           DOWNLOAD_BASE_URL: ${{ vars.FIRMWARE_DOWNLOAD_BASE_URL }}
           DESKTOP_BASE_URL: ${{ vars.DESKTOP_DOWNLOAD_BASE_URL }}
         run: ./devices/utils/ci_publish_firmware.sh
+
+  # Documentation failures must not fail the release. Reads all three live
+  # feeds, so one release also catches the page up on the other products.
+  wiki:
+    needs: publish
+    permissions:
+      contents: write
+    uses: ./.github/workflows/update-firmware-wiki.yml

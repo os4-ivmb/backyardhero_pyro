@@ -58,6 +58,45 @@ async function testFirmware() {
   assert.throws(() => check(image), /digest/);
   assert.throws(() => checkImage(image, product, 0), /checksum/);
   checkPi(latest, src);
+  testFirmwareWiki(latest, meta);
+}
+
+// The wiki block lists this candidate next to the other two products' legacy
+// (unsigned, pinned) feeds, and refuses anything the host would refuse.
+function testFirmwareWiki(latest, meta) {
+  const { updatePage } = require('./update-firmware-wiki.cjs');
+  const legacy = { receiver: 'os4_receiver', dongle: 'os4_dongle', omni: 'byh_omni' };
+  const feeds = Object.fromEntries(Object.entries(legacy).map(([id, project]) => {
+    const v = String(trust.legacy[id][0]);
+    return [id, { version: v, link: base + '/' + id + '/' + project + '_v' + v + '.bin' }];
+  }));
+  feeds[product] = latest;
+  const page = 'Intro\n<!-- firmware-downloads:start -->\nold table\n<!-- firmware-downloads:end -->\nNotes';
+  const repo = 'os4-ivmb/backyardhero_pyro';
+  const dates = { [meta.tag]: '2026-12-17' };
+  const sync = (text, f = feeds, extra = {}) => updatePage(text, f, { base, publicKey: pub, repo, dates, ...extra });
+  const { page: updated, summary } = sync(page);
+  assert.ok(updated.startsWith('Intro\n') && updated.endsWith('\nNotes') && !updated.includes('old table'));
+  assert.ok(summary.includes(product + ' v' + meta.version));
+  for (const kind of ['', '.bootloader', '.partitions', '.boot_app0']) {
+    const name = meta.project + '_v' + meta.version + kind + '.bin';
+    assert.ok(updated.includes('](' + base + '/' + product + '/' + name + ')'), name);
+  }
+  assert.ok(updated.includes('| 2026-12-17 |') && updated.includes(', released 2026-12-17'));
+  assert.ok(updated.includes('/tree/' + meta.tag + ')'));
+  assert.equal(sync(updated).page, updated);
+  // Per-version notes link only when the wiki page exists.
+  const notes = { receiver: 'Firmware-Receiver-v', dongle: 'Firmware-Dongle-v' }[product];
+  if (notes) {
+    assert.ok(!updated.includes('(' + notes + meta.version + ')'));
+    assert.ok(sync(page, feeds, { pages: new Set([notes + meta.version]) }).page
+      .includes('[Release notes](' + notes + meta.version + ')'));
+  }
+  assert.throws(() => sync('unmarked'), /downloads block/);
+  assert.throws(() => sync(page + page), /downloads block/);
+  assert.throws(() => sync(page, { ...feeds, [product]: { ...latest, signature: '' } }), /signature/);
+  assert.throws(() => sync(page, feeds, { dates: { [meta.tag]: 'yesterday' } }), /release date/);
+  assert.throws(() => sync(page, feeds, { repo: 'bad repo' }), /owner/);
 }
 
 function testDesktopWorkflow() {

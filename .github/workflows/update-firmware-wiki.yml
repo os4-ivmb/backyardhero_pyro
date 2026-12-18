@@ -1,0 +1,42 @@
+name: Update firmware wiki
+on:
+  workflow_call:
+  # Refresh by hand, e.g. after editing the page or if a release's wiki job failed.
+  workflow_dispatch:
+
+jobs:
+  wiki:
+    # Shared with the installer wiki job: both push to the same wiki repo.
+    concurrency:
+      group: wiki
+      cancel-in-progress: false
+    name: Update wiki firmware downloads
+    if: >-
+      github.repository == 'os4-ivmb/backyardhero_pyro' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # release dates come from the h-* tags
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Sync the downloads block from the signed firmware feeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIRMWARE_BASE_URL: ${{ vars.FIRMWARE_DOWNLOAD_BASE_URL }}
+        run: |
+          set -euo pipefail
+          wiki="$RUNNER_TEMP/wiki"
+          page=Firmware-Downloads.md
+          git clone --depth 1 "https://github.com/$GITHUB_REPOSITORY.wiki.git" "$wiki"
+          summary="$(node .github/scripts/update-firmware-wiki.cjs "$wiki/$page")"
+          if git -C "$wiki" diff --quiet -- "$page"; then exit 0; fi
+          git -C "$wiki" -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Update firmware downloads: $summary" -- "$page"
+          git -C "$wiki" -c credential.helper='!gh auth git-credential' push origin HEAD

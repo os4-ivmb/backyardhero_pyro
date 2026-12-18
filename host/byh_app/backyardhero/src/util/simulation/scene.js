@@ -51,17 +51,21 @@ export function layoutOrigins(items, receivers, locations) {
 }
 
 const lifetimes = {
+  salute: 0.32,
   willow: 3.6, "nishiki willow": 4.6, brocade: 3.3, fish: 3.3,
   fountain: 1.4, comet: 1.9, crossette: 3.65, horsetail: 2.6, mine: 1.65, crackle: 1.85,
 };
 const crossetteBranchLife = 1.8;
 
 // Pause on the characteristic motion when inspecting a visual in isolation.
-export function previewOffset({ style, life, duration, liftDelay }) {
+export function previewOffset({ style, life, duration, liftDelay }, period = 0) {
   const seconds = life ?? duration ?? lifetimes[style] ?? 2.3;
-  if (style === "crossette") return liftDelay == null ? seconds * 0.69 : liftDelay + crossetteBranchLife * 0.4;
-  if (style === "horsetail" || style === "fish") return seconds * 0.47;
-  return Math.min(1, seconds * 0.32);
+  // A pause between salutes in a slow sweep would show an empty sky.
+  if (style === "salute") return 0.035;
+  const sweep = Math.min(0.65, period / 2);
+  if (style === "crossette") return sweep + (liftDelay == null ? seconds * 0.69 : liftDelay + crossetteBranchLife * 0.4);
+  if (style === "horsetail" || style === "fish") return sweep + seconds * 0.47;
+  return sweep + Math.min(1, seconds * 0.32);
 }
 
 export function effectFor(cue, inventory) {

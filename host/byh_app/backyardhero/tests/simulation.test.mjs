@@ -7,6 +7,8 @@ import { generateSectionEffect, withSectionEffect, readSectionSet, sectionSetFor
 import { BREAK_DIAMETERS, hasSavedRender, validateEntry, withSectionCut, saveSectionCuts, sectionChunks, sectionBounds, exportSectionEffect } from "../src/util/simulation/effects.js";
 import { pasteTimeline, sectionTimeline } from "../src/util/simulation/effects.js";
 import { buildScene, combineSectionEffects, effectFor, layoutOrigins, previewOffset, timelineEntries, visibleEvents } from "../src/util/simulation/scene.js";
+import { itemScene, renderShotProfile } from "../src/util/simulation/itemScene.js";
+import { computeShots } from "../src/util/timelineShots.js";
 import { cameraFor, makeRenderer, fishOffset, crossettePaths, horsetailPath } from "../src/components/simulation/drawScene.js";
 import { buildShowReceiverCueMap } from "../src/util/showReceivers.js";
 
@@ -492,6 +494,51 @@ const fan = {
 };
 const timeline = (...entries) => ({ version: 2, timeline: entries });
 
+test("shot profiles capture the whole render including concurrent colors, delays and exact durations", () => {
+  const effect = timeline(
+    { ...fountain, duration: 8.125 },
+    { ...fan, colors: ["#0099ff", "#ffffff"], multiFire: { count: 2, firePeriod: 0.375 } },
+    { ...comet, at: 2, style: "crossette", liftDelay: 2.25 },
+    { ...burst, style: "salute", at: 6, liftDelay: 0, multiFire: { count: 2 } },
+  );
+  const metadata = withEffect({ ...split.metadata, simulationVideo: { offset: 123 } }, effect);
+  const item = { ...split, metadata: JSON.stringify(metadata), youtube_link_start_sec: 10 };
+  const shots = renderShotProfile(item);
+  assert.deepEqual(shots, [
+    [0, 8125, "#ffaa00"],
+    [2000, 3650, "#ff0000"],
+    [2000, 6050, "#55dd77"],
+    [2375, 4025, "#ff0000"],
+    [3400, 5700, "#0099ff"],
+    [3775, 6075, "#ffffff"],
+    [6000, 6320, "#1599fe"],
+    [6000, 6320, "#1599fe"],
+  ]);
+  const profiles = { [item.id]: { shot_timestamps: shots } };
+  const cue = { type: item.type, itemId: item.id, startTime: 0 };
+  assert.deepEqual(computeShots(cue, profiles, [item]).shots, shots);
+  const section = { ...cue, segmentId: "a" };
+  assert.deepEqual(computeShots(section, profiles, [item]).shots, []);
+  assert.deepEqual(computeShots({ type: "FUSED_LINE", steps: [{ ...section, duration: 2 }] }, profiles, [item]).shots,
+    [[0, 2000]]);
+  const scene = buildScene({ items: [cue], inventory: [item], profiles });
+  assert.deepEqual(scene.events.map(e => e.time), itemScene(item).events.map(e => e.time));
+  assert.equal(item.duration, 40);
+});
+
+test("profiles require a saved multishot render and handle older effects, fountains and generic items", () => {
+  assert.equal(renderShotProfile({ type: "CAKE_200G", name: "10 shot" }), null);
+  assert.equal(renderShotProfile({ ...split, metadata: { simulation3d: timeline() } }), null);
+  assert.equal(renderShotProfile({ ...split, type: "AERIAL_SHELL" }), null);
+  assert.equal(renderShotProfile(split).length, 40);
+  for (const type of ["CAKE_FOUNTAIN", "GENERIC"]) {
+    const item = { type, metadata: { simulation3d: timeline(fountain, comet) } };
+    const shots = renderShotProfile(item);
+    assert.deepEqual(shots, [[0, 4500, "#ffaa00"], [5000, 6900, "#55dd77"]]);
+    assert.deepEqual(computeShots({ type, itemId: 1 }, { 1: { shot_timestamps: shots } }, []).shots, shots);
+  }
+});
+
 test("timeline import keeps only visual fields, applies defaults, scales diameter and validates every block", () => {
   const raw = timeline({ ...burst, target: 12, height: 499 },
     { ...fountain, multiFire: fan.multiFire, elevation: 3 },
@@ -761,6 +808,25 @@ function captureFrames(t) {
   return { canvas, draw, strokes, tiles };
 }
 
+test("salutes flash at the break, scale with shell diameter and fade without spreading stars", t => {
+  const { canvas, draw, strokes } = captureFrames(t);
+  const view = { yaw: 0, pitch: 0, zoom: 1 };
+  assert.equal(generateEffect(shell, "Silver tail to salutes").style, "salute");
+  const widths = BREAK_DIAMETERS.map(diameter => {
+    const entry = { ...burst, style: "salute", diameter, liftDelay: 1, multiFire: { count: 3, firePeriod: 4 } };
+    const scene = itemScene({ type: "GENERIC", metadata: { simulation3d: timeline(entry) } });
+    assert.deepEqual(scene.events.map(e => e.time), [3, 5, 7]);
+    const frame = makeRenderer(canvas(), scene, view, false);
+    const flash = draw(frame, 3 + previewOffset(entry, 4));
+    assert.equal(flash.length, 3);
+    assert.deepEqual(strokes, []);
+    assert.deepEqual(draw(frame, 3.4), []);
+    assert.deepEqual(draw(frame, 5 + previewOffset(entry, 4)), flash);
+    return flash[0][2];
+  });
+  assert.ok(widths.every((width, i) => !i || widths[i - 1] < width));
+});
+
 test("each crossette lifts as a matching comet and splits after its own delay", t => {
   const { canvas, draw, strokes, tiles } = captureFrames(t);
   const view = { yaw: 0, pitch: 0.2, zoom: 1 };
@@ -852,19 +918,20 @@ test("each style draws finite, repeatable 3D positions when seeking and orbiting
   for (const style of [...STYLES, ...FOUNTAIN_TYPES.map((type) => type + " crackling fountain")]) {
     const scene = buildScene({ items: [{ ...shell, name: style, startTime: 3 }] });
     const frame = makeRenderer(canvas(), scene, view, false);
-    const first = draw(frame, 3.45);
+    const time = style === "salute" ? 3.04 : 3.45;
+    const first = draw(frame, time);
     assert.ok(first.length > 0, style);
     if (style.endsWith(" crackling fountain")) fountainFrames.add(JSON.stringify(first));
     assert.deepEqual(draw(frame, scene.duration), []);
-    assert.deepEqual(draw(frame, 3.45), first);
+    assert.deepEqual(draw(frame, time), first);
     if (style === "crossette" || style === "horsetail") {
       const later = draw(frame, style === "crossette" ? 5.55 : 4.5);
       assert.ok(later.length > 0);
       assert.notDeepEqual(later, first);
-      assert.deepEqual(draw(frame, 3.45), first);
+      assert.deepEqual(draw(frame, time), first);
     }
     const rotated = makeRenderer(canvas(), scene, { ...view, yaw: 1.25 }, true);
-    assert.notDeepEqual(draw(rotated, 3.45), first);
+    assert.notDeepEqual(draw(rotated, time), first);
   }
   assert.equal(fountainFrames.size, FOUNTAIN_TYPES.length);
 });

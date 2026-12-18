@@ -9,7 +9,7 @@ on:
 jobs:
   wiki:
     concurrency:
-      group: desktop-installer-wiki
+      group: wiki
       cancel-in-progress: false
     name: Update wiki installer links
     if: github.event_name == 'push' && github.repository == 'os4-ivmb/backyardhero_pyro'

@@ -1,4 +1,5 @@
 import { getRepo } from "@/data";
+import { renderShotProfile } from "@/util/simulation/itemScene";
 
 export default async function handler(req, res) {
   const { id } = req.query;
@@ -45,6 +46,38 @@ export default async function handler(req, res) {
       console.error(error);
       return res.status(500).json({ error: 'Failed to retrieve firing profile.' });
     }
+  } else if (req.method === 'POST') {
+    if (req.body?.source !== 'simulation3d') {
+      return res.status(400).json({ error: 'Choose the 3D render as the profile source.' });
+    }
+    try {
+      const item = await repo.inventory.getById(id);
+      if (!item) return res.status(404).json({ error: 'Inventory item not found.' });
+      const shots = renderShotProfile(item);
+      if (!shots?.length) {
+        return res.status(400).json({ error: 'Save a custom 3D render for the whole item first.' });
+      }
+      const existing = await repo.firingProfiles.getByInventoryId(id);
+      if ((existing?.id ?? null) !== (req.body.replaceId ?? null)) {
+        return res.status(409).json({ error: 'The shot profile changed. Reopen the item and try again.' });
+      }
+      const timestamps = JSON.stringify(shots);
+      if (existing) {
+        const result = await repo.firingProfiles.update(item.id, timestamps);
+        if (!result.changes) return res.status(409).json({ error: 'The shot profile no longer exists.' });
+      } else {
+        await repo.firingProfiles.create({
+          inventory_id: item.id,
+          youtube_link: item.youtube_link || '',
+          youtube_link_start_sec: Math.trunc(Number(item.youtube_link_start_sec) || 0),
+          shot_timestamps: timestamps,
+        });
+      }
+      return res.status(existing ? 200 : 201).json({ shot_timestamps: shots });
+    } catch (error) {
+      console.error(error);
+      return res.status(500).json({ error: 'Failed to save the 3D shot profile.' });
+    }
   } else if (req.method === 'PATCH') {
     try {
       const { shot_timestamps } = req.body;
@@ -70,6 +103,6 @@ export default async function handler(req, res) {
     }
   }
 
-  res.setHeader('Allow', ['GET', 'PATCH']);
+  res.setHeader('Allow', ['GET', 'POST', 'PATCH']);
   return res.status(405).end(`Method ${req.method} Not Allowed`);
 }

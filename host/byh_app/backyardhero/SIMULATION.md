@@ -24,7 +24,17 @@ Automatic effects follow the item description or name. Numbered shells use their
 3. Choose **Add effect** in the dialog to place the block. The first block replaces the automatic preview in the form. Layer as many blocks as needed, including simultaneous starts. Double-click a block to change its time or settings, duplicate it with the displayed settings, or remove it. The main player previews the full sequence.
 4. Choose **Save changes** on the inventory item. A cube in **Tags** indicates a saved custom render on the item, a section or a numbered shell. **Use automatic** removes the selected override. **Export JSON** copies the selected visual.
 
-The timeline counts seconds from the start of the visual cue. Each break follows its own lift. The preview plays the authored sequence once, even if the item also has a shot profile. Visual changes leave the show cues, inventory duration, timing analysis and device commands alone.
+The timeline counts seconds from the start of the visual cue. Each break follows its own lift. The preview plays the authored sequence once, even if the item also has a shot profile. Editing the render leaves show cues, inventory duration and device commands unchanged.
+
+**Aerial → Break → Salute** produces a brief white flash with a halo in the selected color. A larger tube diameter makes a larger flash. The flash starts after the lift delay and fades in 0.32 seconds.
+
+### Save a shot timing profile
+
+On a multishot item, choose **Save as shot timing profile** below a custom 3D timeline. Review the count and end time, then confirm to save the item and the profile together. This uses the entire item even when you’re previewing one section. You can open the profile from the chart icon in **Inventory → Tags** with or without a video.
+
+Each entry stores the visible start and end in milliseconds and the effect’s main color. Breaks start after the lift delay. Lift mines get separate entries. A crossette includes its colored ascent and split in one entry. Simultaneous effects keep separate entries, and a fountain keeps its full duration.
+
+The profile is a snapshot. Later edits to either timeline stay independent. Choose **Save as shot timing profile** again to replace the profile after confirmation. The video offset and the item duration stay as entered.
 
 New imports from the cloud catalog include any 3D effect saved by an admin. This is a copy, so later catalog edits leave existing inventory alone. To update an existing or local item, import the exported BYH JSON file.
 
@@ -128,7 +138,7 @@ The timeline accepts up to 500 blocks and 2,000 visual launches. Each block has 
 }
 ```
 
-- `style` accepts peony, chrysanthemum, willow, nishiki willow, brocade, palm, horsetail, ring, ghost ring, crackle, fish, strobe, mine, comet, crossette or fountain.
+- `style` accepts peony, chrysanthemum, willow, nishiki willow, brocade, palm, horsetail, ring, ghost ring, crackle, fish, strobe, salute, mine, comet, crossette or fountain.
 - For fountains, `fountainType` accepts `cone`, `gerb`, `fan`, `spinner`, `pulsing` or `waterfall`. Older fountain files default to `cone`. A fountain runs as one continuous effect, with `shots` normalized to 1. Its `finish` sets the spark texture.
 - `colors` contains one to four six-digit hex colors. Visual `height` ranges from 1 to 500 meters. `shots` is an integer from 1 to 500. Individual aerial shells use one shot.
 - Optional `tail` accepts none, gold, silver, color, glitter or crackle. A color tail uses `tailColor` or the primary color. Optional `finish` accepts none, crackle or strobe.

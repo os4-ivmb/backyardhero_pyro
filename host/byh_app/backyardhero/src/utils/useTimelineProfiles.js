@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import axios from "axios";
+import useAppStore from "@/store/useAppStore";
 import { cakeTypesWithFiringProfiles } from "@/util/timelineShots";
 
 // Share a single snapshot between timeline overlays and the 3D view. Moving
 // cues or scrubbing should never re-fetch all the profiles in a show.
 export function useTimelineProfiles(items) {
   const [profiles, setProfiles] = useState({});
+  const revision = useAppStore(s => s.shotProfileRevision);
   const key = useMemo(() => {
     const ids = new Set();
     for (const item of items || []) {
@@ -34,6 +36,6 @@ export function useTimelineProfiles(items) {
       if (!controller.signal.aborted) setProfiles(next);
     });
     return () => controller.abort();
-  }, [key]);
+  }, [key, revision]);
   return profiles;
 }

@@ -173,6 +173,9 @@ export function AsyncPromptHost() {
         onKeyDown={(e) => {
           if (e.key === "Escape") {
             e.preventDefault();
+            // The prompt may be confirming a save inside another editor.
+            // Keep its window-level Escape handler from discarding the draft.
+            e.stopPropagation();
             finish(cancelResult);
           }
         }}

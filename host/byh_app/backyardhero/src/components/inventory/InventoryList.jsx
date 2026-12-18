@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect } from "react";
 import axios from "axios";
+import useAppStore from "@/store/useAppStore";
 import { MdEdit, MdMoreVert } from "react-icons/md";
 import { FaImage, FaVideo, FaChartLine, FaStopwatch, FaTriangleExclamation } from "react-icons/fa6";
 import { FaCheckCircle, FaUpload } from "react-icons/fa";
@@ -76,6 +77,7 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
   const [sortDirection, setSortDirection] = useState("asc");
   const [activeTab, setActiveTab] = useState("multishot");
   const [firingProfiles, setFiringProfiles] = useState({});
+  const profileRevision = useAppStore(s => s.shotProfileRevision);
   const [profileItem, setProfileItem] = useState(null);
   const [liftDelayItem, setLiftDelayItem] = useState(null);
   const [shellPackItem, setShellPackItem] = useState(null);
@@ -155,37 +157,22 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
     else { setSortKey(key); setSortDirection("asc"); }
   };
 
-  // Fetch firing profiles -- preserved from previous implementation.
+  // An item save and a profile save can finish in quick succession. Fetch
+  // the catalog in one request and discard stale responses.
+  const refreshProfiles = async (signal) => {
+    try {
+      const { data } = await axios.get("/api/inventory/firing-profiles", { signal });
+      if (!signal?.aborted) setFiringProfiles(Object.fromEntries(data.map(row => [row.inventory_id, row])));
+    } catch (error) {
+      if (!signal?.aborted) console.error("Could not load shot profiles", error);
+    }
+  };
   useEffect(() => {
     if (inventory.length === 0) return;
-    let cancelled = false;
-    (async () => {
-      const profiles = {};
-      await Promise.all(inventory.map(async (item) => {
-        try {
-          const { data } = await axios.get(`/api/inventory/${item.id}/firing-profile`);
-          if (data) profiles[item.id] = data;
-        } catch (e) {
-          if (e.response?.status !== 404) console.error("firing-profile fetch", e);
-        }
-      }));
-      if (!cancelled) setFiringProfiles(profiles);
-    })();
-    return () => { cancelled = true; };
-  }, [inventory]);
-
-  const refreshProfiles = async () => {
-    const profiles = {};
-    await Promise.all(inventory.map(async (item) => {
-      try {
-        const { data } = await axios.get(`/api/inventory/${item.id}/firing-profile`);
-        if (data) profiles[item.id] = data;
-      } catch (e) {
-        if (e.response?.status !== 404) console.error("firing-profile fetch", e);
-      }
-    }));
-    setFiringProfiles(profiles);
-  };
+    const controller = new AbortController();
+    refreshProfiles(controller.signal);
+    return () => controller.abort();
+  }, [inventory, profileRevision]);
 
   const handleGenerateProfile = async (item) => {
     if (!item.id || !item.youtube_link) return;
@@ -337,22 +324,20 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
               >
                 <FaStopwatch aria-hidden />
               </button>
-            ) : it.youtube_link && it.youtube_link.trim() !== "" ? (
-              firingProfiles[it.id] ? (
-                <button
-                  onClick={(e) => { e.stopPropagation(); setProfileItem(it); }}
-                  className="text-accent hover:brightness-125" title="View shot profile"
-                >
-                  <FaChartLine aria-hidden />
-                </button>
-              ) : (
-                <button
-                  onClick={(e) => { e.stopPropagation(); handleGenerateProfile(it); }}
-                  className="text-warn hover:brightness-125" title="Generate shot profile"
-                >
-                  <FaChartLine aria-hidden />
-                </button>
-              )
+            ) : firingProfiles[it.id] ? (
+              <button
+                onClick={(e) => { e.stopPropagation(); setProfileItem(it); }}
+                className="text-accent hover:brightness-125" title="View shot profile" aria-label="View shot profile"
+              >
+                <FaChartLine aria-hidden />
+              </button>
+            ) : it.youtube_link?.trim() ? (
+              <button
+                onClick={(e) => { e.stopPropagation(); handleGenerateProfile(it); }}
+                className="text-warn hover:brightness-125" title="Generate shot profile"
+              >
+                <FaChartLine aria-hidden />
+              </button>
             ) : null}
             <RenderTag item={it} />
           </div>
@@ -596,7 +581,7 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
 
       <ShotProfileModal
         isVisible={!!profileItem}
-        item={profileItem}
+        item={profileItem && (inventory.find(it => it.id === profileItem.id) || profileItem)}
         firingProfile={profileItem ? firingProfiles[profileItem.id] : null}
         onClose={() => setProfileItem(null)}
         onReprocessComplete={refreshProfiles}

@@ -50,6 +50,41 @@ test('archive rolls back on the second inventory write and retry deducts once', 
   assert.equal(summary.runtime_payload, undefined);
 });
 
+test('3D shot profiles are editable without a video and replacement requires an explicit profile id', async t => {
+  const { db, repo, load, modules } = library(t);
+  modules['@/data'] = { getRepo: async () => repo };
+  modules['@/util/simulation/itemScene'] = await import('../src/util/simulation/itemScene.js');
+  const handler = load('@/pages/api/inventory/[id]/firing-profile').default;
+  const request = (method, body, id = '1') => handler({ method, body, query: { id } }, {
+    status(status) { return { json: data => ({ status, data }) }; },
+  });
+  const render = { source: 'simulation3d' };
+  assert.equal((await request('POST', render, '999')).status, 404);
+  assert.equal((await request('POST', render)).status, 400);
+  const metadata = JSON.stringify({ simulation3d: { version: 2, timeline: [
+    { style: 'salute', colors: ['#abcdef'], at: 0, liftDelay: 1.234 },
+  ] } });
+  db.prepare("UPDATE inventory SET type='CAKE_350G', metadata=?, duration=12 WHERE id=1").run(metadata);
+  const expected = [[1234, 1554, '#abcdef']];
+  assert.equal((await request('POST', render)).status, 201);
+  const { data } = await request('GET');
+  assert.deepEqual(data.shot_timestamps, expected);
+  assert.equal(data.youtube_link, '');
+  const manual = [[500, 1800, '#aabbcc']];
+  assert.equal((await request('PATCH', { shot_timestamps: manual })).status, 200);
+  assert.equal((await request('POST', render)).status, 409);
+  assert.equal((await request('POST', { ...render, replaceId: 'wrong' })).status, 409);
+  assert.deepEqual((await request('GET')).data.shot_timestamps, manual);
+  db.prepare("UPDATE inventoryFiringProfile SET youtube_link='test-video', youtube_link_start_sec=4").run();
+  assert.equal((await request('POST', { ...render, replaceId: data.id })).status, 200);
+  const stored = (await request('GET')).data;
+  assert.deepEqual(stored.shot_timestamps, expected);
+  assert.equal(stored.youtube_link, 'test-video');
+  assert.equal(stored.youtube_link_start_sec, 4);
+  assert.equal((await repo.firingProfiles.list()).length, 1);
+  assert.equal((await repo.inventory.getById(1)).duration, 12);
+});
+
 test('import checks schema and restores atomically with an open second connection', async t => {
   const { dir, db, sql } = library(t);
   const file = path.join(dir, 'incoming');

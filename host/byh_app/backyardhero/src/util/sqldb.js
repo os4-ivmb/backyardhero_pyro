@@ -476,6 +476,8 @@ function prepareQueries(db) {
 
   /** FIRING PROFILE TABLE OPERATIONS */
   const firingProfileQueries = {
+    insert: db.prepare(`INSERT INTO inventoryFiringProfile
+      (inventory_id, youtube_link, youtube_link_start_sec, shot_timestamps) VALUES (?, ?, ?, ?)`),
     getByInventoryId: db.prepare(`SELECT * FROM inventoryFiringProfile WHERE inventory_id = ?`),
     getAll: db.prepare(`SELECT * FROM inventoryFiringProfile`),
     update: db.prepare(`UPDATE inventoryFiringProfile SET shot_timestamps = ? WHERE inventory_id = ?`),

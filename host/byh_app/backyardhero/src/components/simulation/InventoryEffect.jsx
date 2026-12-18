@@ -1,5 +1,7 @@
 import React, { useMemo, useRef, useState } from "react";
-import { FiBox } from "react-icons/fi";
+import axios from "axios";
+import { FiActivity, FiBox } from "react-icons/fi";
+import { asyncAlert, asyncConfirm } from "@/components/common/AsyncPrompt";
 import { Button, selectClass } from "@/design";
 import useAppStore from "@/store/useAppStore";
 import { showConfigOf } from "@/util/showConfig";
@@ -9,6 +11,8 @@ import {
   readEffects, sectionSetFor, readSectionSet, withSectionCut,
 } from "@/util/simulation/effects";
 import { combineSectionEffects, timelineEntries } from "@/util/simulation/scene";
+import { renderShotProfile } from "@/util/simulation/itemScene";
+import { cakeTypesWithFiringProfiles } from "@/util/timelineShots";
 import EffectTimeline from "./EffectTimeline";
 
 function downloadJSON(data, name) {
@@ -20,7 +24,49 @@ function downloadJSON(data, name) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function EffectFields({ item, shell, onChange }) {
+function SaveShotProfile({ item, onSave }) {
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    setBusy(true);
+    let savedId;
+    try {
+      const shots = renderShotProfile(item);
+      const end = Math.max(...shots.map(shot => shot[1])) / 1000;
+      const existing = item.id ? await axios.get(`/api/inventory/${item.id}/firing-profile`, {
+        validateStatus: status => status === 200 || status === 404,
+      }) : null;
+      const replaceId = existing?.status === 200 ? existing.data.id : null;
+      const confirmed = await asyncConfirm({
+        title: replaceId ? "Replace shot timing profile?" : "Save shot timing profile?",
+        message: `This saves the item and creates a profile from the whole 3D timeline. It includes ${shots.length} timed effect${shots.length === 1 ? "" : "s"}, each with its main color. The last effect ends at ${end}s.\n\n` +
+          (replaceId ? "This replaces all existing shot timings and colors, including manual edits." :
+            "You can edit the saved profile from the chart icon in Inventory."),
+        okLabel: replaceId ? "Save item and replace profile" : "Save item and profile",
+        destructive: !!replaceId,
+      });
+      if (!confirmed) return;
+      // Use the normal inventory save so this also works for new items,
+      // unsaved edits and section cuts. The server reads the saved render.
+      savedId = await onSave();
+      if (!savedId) return;
+      await axios.post(`/api/inventory/${savedId}/firing-profile`, { source: "simulation3d", replaceId });
+      useAppStore.getState().shotProfileChanged();
+    } catch (error) {
+      const message = error.response?.data?.error || error.message;
+      await asyncAlert((savedId ? "Item saved, but the shot profile could not be saved. " :
+        "Could not prepare the shot profile. ") + message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Button type="button" size="sm" variant="outline" leading={<FiActivity />} disabled={busy} onClick={save}>
+      Save as shot timing profile
+    </Button>
+  );
+}
+
+function EffectFields({ item, shell, onChange, onSave }) {
   const file = useRef(null);
   const [choices, setChoices] = useState([]);
   const [error, setError] = useState("");
@@ -75,6 +121,8 @@ function EffectFields({ item, shell, onChange }) {
         onCut={(id, start) => onChange(withSectionCut(item, effect.timeline, id, start))}
         onConvert={() => replace(effect)} />
       <div className="flex flex-wrap items-center gap-2">
+        {custom && !shell && onSave && cakeTypesWithFiringProfiles(item.type) &&
+          <SaveShotProfile item={item} onSave={onSave} />}
         <Button type="button" size="sm" variant="outline" onClick={() => replace(generated)}>
           {shell ? "Generate from shell" : "Generate from item"}
         </Button>
@@ -102,7 +150,7 @@ function EffectFields({ item, shell, onChange }) {
   );
 }
 
-export default function InventoryEffect({ item, onChange, enabled }) {
+export default function InventoryEffect({ item, onChange, onSave, enabled }) {
   const [open, setOpen] = useState(false);
   const [number, setNumber] = useState("");
   const header = useRef(null);
@@ -133,7 +181,7 @@ export default function InventoryEffect({ item, onChange, enabled }) {
           </select>
         </label>
       )}
-      {open && <EffectFields key={number} item={item} shell={shell} onChange={onChange} />}
+      {open && <EffectFields key={number} item={item} shell={shell} onChange={onChange} onSave={onSave} />}
     </div>
   );
 }

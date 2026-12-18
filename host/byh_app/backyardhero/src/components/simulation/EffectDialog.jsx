@@ -128,7 +128,7 @@ function EntryPreview({ entry }) {
   const [time, setTime] = useState(null);
   const [playing, setPlaying] = useState(false);
   const first = scene.events.find(event => event.style === entry.style);
-  const cursor = Math.min(time ?? first.time + previewOffset(first) + Math.min(0.65, firePeriod(entry) / 2), scene.duration);
+  const cursor = Math.min(time ?? first.time + previewOffset(first, firePeriod(entry)), scene.duration);
   usePreviewClock(playing, cursor, scene.duration, setTime, setPlaying);
   const last = entry.at + firePeriod(entry);
   const range = (delay) => seconds(entry.at + delay) + (last > entry.at ? " – " + seconds(last + delay) : "");
@@ -237,7 +237,8 @@ export default function EffectDialog({ initial, editing, onClose, onApply, onDel
               {burst && (
                 <>
                   <Choice label="Break effect" options={breaks} value={draft.style} onChange={style => patch({ style })} />
-                  <Choice label="Finish" options={finishes} value={draft.finish} onChange={finish => patch({ finish })} />
+                  {draft.style !== "salute" &&
+                    <Choice label="Finish" options={finishes} value={draft.finish} onChange={finish => patch({ finish })} />}
                   <label>
                     <span className={fieldLabelClass}>Tube diameter</span>
                     <select className={inputClass} value={draft.diameter}
@@ -258,7 +259,7 @@ export default function EffectDialog({ initial, editing, onClose, onApply, onDel
               )}
               {kind !== "mine" && (
                 <div className="col-span-2">
-                  <Colors label={kind === "crossette" ? "Comet and split colors" : "Colors"}
+                  <Colors label={kind === "crossette" ? "Comet and split colors" : draft.style === "salute" ? "Flash colors" : "Colors"}
                     values={draft.colors} onChange={colors => patch({ colors })} />
                 </div>
               )}

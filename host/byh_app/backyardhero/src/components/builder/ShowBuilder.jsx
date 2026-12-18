@@ -2616,6 +2616,7 @@ const AudioWaveform = ({
   const [profileMatchError, setProfileMatchError] = useState(null);
   const [isMatchModalOpen, setIsMatchModalOpen] = useState(false);
   const [profileCatalog, setProfileCatalog] = useState(null);
+  const profileRevision = useAppStore(s => s.shotProfileRevision);
   const [processedProfileMatchKey, setProcessedProfileMatchKey] = useState(null);
 
   const trackUrl = track?.url || null;
@@ -2679,7 +2680,9 @@ const AudioWaveform = ({
     setIsMatchingProfiles(false);
     setIsMatchModalOpen(false);
     setProcessedProfileMatchKey(null);
-  }, [profileMatchKey]);
+  }, [profileMatchKey, profileRevision]);
+
+  useEffect(() => { setProfileCatalog(null); }, [profileRevision]);
 
   const handleFindProfileMatches = async () => {
     if (!hasAudio || !info.bpm || info.bpm <= 0 || !profileMatchKey) return;
@@ -3742,9 +3745,10 @@ const ShowBuilder = (props) => {
     if (item.youtube_link && item.youtube_link.trim() !== "") {
       normalized.youtube_link = normalizeYouTubeUrl(item.youtube_link) || "";
     }
-    await createInventoryItem(normalized);
+    const created = await createInventoryItem(normalized);
     await fetchInventory?.();
     setInventoryAddOpen(false);
+    return created.id;
   };
 
   // Gate the add-from-inventory entry points: returns false (and pops the

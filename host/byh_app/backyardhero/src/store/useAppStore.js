@@ -393,6 +393,8 @@ const useAppStore = create(persist((set, get) => ({
 
   // Inventory state
   inventory: [],
+  shotProfileRevision: 0,
+  shotProfileChanged: () => set(state => ({ shotProfileRevision: state.shotProfileRevision + 1 })),
   inventoryById: {}, // Lookup dictionary for inventory
   fetchInventory: async () => {
     try {

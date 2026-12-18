@@ -60,20 +60,11 @@ export default function ShotProfileModal({ isVisible, item, firingProfile, onClo
       // A freshly hydrated profile invalidates any pending draft edits.
       setShotDrafts({});
 
-      // Initialize duration input
-      const totalDuration = normalized.length > 0 
-        ? Math.max(...normalized.map(shot => shot[1])) 
-        : 0;
-      setDurationInput((totalDuration / 1000).toFixed(2));
+      // A render's last fade can differ from the inventory duration.
+      // Reloading its profile must not turn that difference into an edit.
+      setDurationInput(String(item?.duration ?? ""));
     }
-  }, [firingProfile]);
-
-  // Initialize duration from item
-  useEffect(() => {
-    if (item?.duration) {
-      setDurationInput(item.duration.toString());
-    }
-  }, [item]);
+  }, [firingProfile, item?.duration]);
 
   if (!isVisible || !item) return null;
 
@@ -204,7 +195,7 @@ export default function ShotProfileModal({ isVisible, item, firingProfile, onClo
       // column from the body), so we have to send the entire existing
       // item with the new duration overlaid, not just `{ duration }`.
       const durationValue = parseFloat(durationInput);
-      if (!isNaN(durationValue) && durationValue !== item.duration) {
+      if (!isNaN(durationValue) && durationValue !== Number(item.duration)) {
         await updateInventoryItem(item.id, {
           ...item,
           duration: durationValue,
@@ -212,11 +203,7 @@ export default function ShotProfileModal({ isVisible, item, firingProfile, onClo
       }
 
       setHasChanges(false);
-      
-      // Refresh profile
-      if (onReprocessComplete) {
-        await onReprocessComplete();
-      }
+      useAppStore.getState().shotProfileChanged();
     } catch (error) {
       console.error('Error saving profile:', error);
       await asyncAlert('Failed to save profile. Please try again.');
@@ -454,11 +441,12 @@ export default function ShotProfileModal({ isVisible, item, firingProfile, onClo
                 min="0"
                 step="0.01"
                 value={durationInput}
-                onChange={(e) => setDurationInput(e.target.value)}
+                placeholder={String(totalDuration / 1000)}
+                onChange={(e) => { setDurationInput(e.target.value); setHasChanges(true); }}
                 onBlur={(e) => {
                   const val = parseFloat(e.target.value);
                   if (isNaN(val) || val < 0) {
-                    setDurationInput(item.duration?.toString() || '0');
+                    setDurationInput(String(item.duration ?? ""));
                   }
                 }}
                 className="shadow appearance-none border rounded w-full py-2 px-3 text-white bg-gray-800 border-gray-600 leading-tight focus:outline-none focus:shadow-outline"

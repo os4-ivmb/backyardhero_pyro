@@ -269,6 +269,14 @@ export function createSupabaseRepo(ctx, req, res) {
         if (error) raise(error, 'Failed to read firing profile.');
         return data ? rowToText(data, PROFILE_JSON) : undefined;
       },
+      async create(row) {
+        const { data, error } = await sb.from(T_PROFILES)
+          .insert(rowToJsonb(row, PROFILE_JSON))
+          .select('id')
+          .single();
+        if (error) raise(error, 'Failed to create firing profile.');
+        return { id: data.id };
+      },
       async update(inventoryId, shotTimestampsJson) {
         const { data, error } = await sb
           .from(T_PROFILES)

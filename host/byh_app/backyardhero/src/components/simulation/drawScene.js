@@ -468,6 +468,16 @@ function drawEvent(ctx, project, event, time, budget) {
   }
 
   const flash = 1 - elapsed;
+  if (style === "salute") {
+    // A single white-hot pulse with a tinted halo. Project the shell's
+    // radius at the break so both the diameter and camera affect its size.
+    const size = radius * apex.scale * (1.45 + 0.65 * elapsed);
+    const intensity = flash ** 2;
+    glow(apex, color, size * 1.55, intensity);
+    glow(apex, "#ffffff", size, intensity);
+    glow(apex, "#ffffff", size * 0.52, Math.min(1, intensity * 2));
+    return;
+  }
   glow(mine ? project(0, 0, 0) : apex, color,
     Math.max(5, radius * apex.scale * 1.55), (mine ? 0.42 : 0.24) * flash * flash);
   if (!mine) glow(apex, "#fff3d8", 30, Math.max(0, 1 - age * 5));

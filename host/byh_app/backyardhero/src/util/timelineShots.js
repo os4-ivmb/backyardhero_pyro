@@ -1,4 +1,6 @@
 export const cakeTypesWithFiringProfiles = (type) =>
+  type === "CAKE_FOUNTAIN" ||
+  type === "GENERIC" ||
   type === "CAKE_200G" ||
   type === "CAKE_350G" ||
   type === "CAKE_500G" ||
@@ -65,7 +67,7 @@ export function computeShots(item, firingProfiles, inventory) {
           const endSec = startSec + 1.0;
           stepShots.push([startSec * 1000, endSec * 1000]);
         });
-      } else if (cakeTypesWithFiringProfiles(step.type) && step.itemId && firingProfiles[step.itemId]) {
+      } else if (cakeTypesWithFiringProfiles(step.type) && step.itemId && step.segmentId == null && firingProfiles[step.itemId]) {
         const ts = firingProfiles[step.itemId].shot_timestamps || [];
         ts.forEach((shot) => {
           const shotStartMs = shot[0];

@@ -4,10 +4,11 @@ import { FiClipboard, FiCopy, FiEye, FiPlus } from "react-icons/fi";
 import { Button, cn, inputClass } from "@/design";
 import { segmentLabel } from "@/util/segments";
 import {
-  BREAK_HEIGHTS, MAX_TIMELINE_SECONDS, defaultHeight, firePeriod, isBreak, pasteTimeline,
+  MAX_TIMELINE_SECONDS, defaultHeight, firePeriod, isBreak, pasteTimeline,
   sectionChunks, sectionTimeline, validateEntry, validateEffect,
 } from "@/util/simulation/effects";
-import { buildScene, effectFor, previewOffset, timelineEntries } from "@/util/simulation/scene";
+import { previewOffset, timelineEntries } from "@/util/simulation/scene";
+import { itemScene } from "@/util/simulation/itemScene";
 import { Preview } from "./Simulation";
 import VideoComparison from "./VideoComparison";
 import EffectDialog from "./EffectDialog";
@@ -247,16 +248,6 @@ function Track({ entries, duration, onSeek, onAdd, onEdit, cursor, selected, onM
   );
 }
 
-function itemScene(item, shell, segment) {
-  const cue = { ...item, shellNumber: shell?.number, segmentId: segment?.id, zone: "Item" };
-  const { style, rise, previewSeconds } = effectFor(cue, {});
-  cue.duration = Number(segment?.duration ?? item.duration) || previewSeconds || 0;
-  const preview = buildScene({ items: [{ ...cue, startTime: rise }] });
-  if (style) preview.referenceHeight = defaultHeight(style, item.type) * (isBreak(style) ? 1.48 : 1.15);
-  else if (preview.events.some(e => isBreak(e.style))) preview.referenceHeight = BREAK_HEIGHTS[3] * 1.48;
-  return preview;
-}
-
 export default function EffectTimeline({ item, shell, effect, custom, onChange, onMetadataChange, segments, onCut, onConvert }) {
   const [time, setTime] = useState(null);
   const [focusTime, setFocusTime] = useState(null);
@@ -278,7 +269,7 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
   const firstBlock = entries[selected?.start ?? 0];
   const first = scene.events.find(e => e.style === firstBlock?.style) || scene.events[0];
   const duration = scene.duration;
-  const still = first.time + previewOffset(first) + (firstBlock ? Math.min(0.65, firePeriod(firstBlock) / 2) : 0);
+  const still = first.time + previewOffset(first, firstBlock && firePeriod(firstBlock));
   const cursor = Math.min(time ?? focusTime ?? still, duration);
   // The player uses section-local time. The editable track always uses
   // absolute offsets from the start of the whole piece.
@@ -384,8 +375,8 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
     setLastPaste(null);
     setPreviewId(null);
     setTime(null);
-    setFocusTime(focus ? focus.at + (isBreak(focus.style) ? focus.liftDelay : 0) + previewOffset(focus) +
-      Math.min(0.65, firePeriod(focus) / 2) : null);
+    setFocusTime(focus ? focus.at + (isBreak(focus.style) ? focus.liftDelay : 0) +
+      previewOffset(focus, firePeriod(focus)) : null);
     setDialog(null);
   };
   const apply = (entry, duplicate) => {
