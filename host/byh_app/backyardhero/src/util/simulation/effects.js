@@ -37,11 +37,24 @@ function numberIn(value, min, max, name) {
   return value;
 }
 
-function visualColors(colors) {
+function visualPalette({ colors, fadeTo }) {
   if (!Array.isArray(colors) || !colors.length || colors.length > 4 || !colors.every(isColor)) {
     throw new Error("Choose one to four colors in #RRGGBB format.");
   }
-  return [...colors];
+  const result = { colors: [...colors] };
+  if (fadeTo != null) {
+    if (!isColor(fadeTo)) throw new Error("Choose a fade color in #RRGGBB format.");
+    result.fadeTo = fadeTo;
+  }
+  return result;
+}
+
+function coloredTail(raw, fallback) {
+  const tailColor = raw.tailColor ?? fallback;
+  if (!isColor(tailColor)) throw new Error("Invalid tail color.");
+  if (raw.tailFadeTo == null) return { tailColor };
+  if (!isColor(raw.tailFadeTo)) throw new Error("Invalid tail fade color.");
+  return { tailColor, tailFadeTo: raw.tailFadeTo };
 }
 
 function sparkFinish(raw, fountain = false) {
@@ -52,14 +65,25 @@ function sparkFinish(raw, fountain = false) {
   return finish;
 }
 
+// A comet's end break has a size and palette, but no launch of its own.
+function breakAppearance(raw, allowOriginal = false) {
+  const { style } = raw;
+  const diameter = raw.diameter ?? 1.75;
+  if (!STYLES.includes(style) || !isBreak(style)) throw new Error("Choose a supported break effect.");
+  if (!(allowOriginal && diameter === "original") && !BREAK_DIAMETERS.includes(diameter)) {
+    throw new Error("Choose a supported break diameter.");
+  }
+  return { style, diameter, finish: style === "salute" ? "none" : sparkFinish(raw) };
+}
+
 // Timeline entries have absolute offsets in seconds from the start of
-// the visual. Whitelist every field, including the optional nested mine.
+// the visual. Whitelist every field, including nested effects.
 export function validateEntry(raw) {
   const style = canonicalStyle(raw?.style);
   if (!STYLES.includes(style)) throw new Error("Choose a supported effect.");
   const entry = {
     at: numberIn(raw.at, 0, MAX_TIMELINE_SECONDS, "Start time"),
-    style, colors: visualColors(raw.colors),
+    style, ...visualPalette(raw),
   };
   if (raw.id != null) {
     if (typeof raw.id !== "string" || !/^[\w-]{1,80}$/.test(raw.id)) throw new Error("Invalid effect ID.");
@@ -92,30 +116,31 @@ export function validateEntry(raw) {
   if (style === "mine") return { ...entry, finish: sparkFinish(raw) };
   entry.tailEffect = raw.tailEffect ?? "none";
   if (!TAIL_EFFECTS.includes(entry.tailEffect)) throw new Error("Unsupported tail effect.");
-  if (style === "comet") return entry;
+  if (style === "comet") {
+    entry.liftDuration = numberIn(raw.liftDuration ?? DEFAULT_LIFT, 0.01, 60, "Lift duration");
+    if (raw.scrambler != null && typeof raw.scrambler !== "boolean") throw new Error("Invalid scrambler option.");
+    if (raw.scrambler) entry.scrambler = true;
+    if (raw.endBreak != null) {
+      entry.endBreak = { ...breakAppearance(raw.endBreak), ...visualPalette(raw.endBreak) };
+    }
+    return entry;
+  }
   entry.liftDelay = numberIn(raw.liftDelay ?? DEFAULT_LIFT, 0, 60, "Lift delay");
   if (style === "crossette") return entry;
-  entry.diameter = raw.diameter ?? 1.75;
+  Object.assign(entry, breakAppearance(raw, true));
   if (entry.diameter === "original") {
     // Preserve a custom height when editing an imported version 1 effect.
     entry.height = numberIn(raw.height, 1, 500, "Height");
   } else {
-    if (!Number.isFinite(entry.diameter) || !Object.hasOwn(BREAK_HEIGHTS, entry.diameter)) {
-      throw new Error("Choose a supported break diameter.");
-    }
     entry.height = BREAK_HEIGHTS[entry.diameter];
   }
-  entry.finish = style === "salute" ? "none" : sparkFinish(raw);
   entry.tail = raw.tail ?? "none";
   if (!["none", "color", "gold", "silver"].includes(entry.tail)) throw new Error("Unsupported rising tail.");
-  if (entry.tail === "color") {
-    entry.tailColor = raw.tailColor ?? entry.colors[0];
-    if (!isColor(entry.tailColor)) throw new Error("Invalid tail color.");
-  }
+  if (entry.tail === "color") Object.assign(entry, coloredTail(raw, entry.colors[0]));
   if (raw.liftMine != null) {
     entry.liftMine = {
       height: numberIn(raw.liftMine.height, 1, 500, "Lift mine height"),
-      colors: visualColors(raw.liftMine.colors), finish: sparkFinish(raw.liftMine),
+      ...visualPalette(raw.liftMine), finish: sparkFinish(raw.liftMine),
     };
   }
   return entry;
@@ -210,7 +235,7 @@ function validateStyle(raw) {
   if (raw?.version !== 1 || !STYLES.includes(style)) {
     throw new Error("Expected a version 1 effect with a supported style.");
   }
-  const colors = visualColors(raw.colors);
+  const palette = visualPalette(raw);
   if (!Number.isFinite(raw.height) || raw.height < 1 || raw.height > 500) {
     throw new Error("Visual height must be between 1 and 500 meters.");
   }
@@ -232,7 +257,7 @@ function validateStyle(raw) {
     throw new Error("Unsupported tail or finish.");
   }
   if (raw.tailColor != null && !isColor(raw.tailColor)) throw new Error("Invalid tail color.");
-  const effect = { version: 1, style, colors, height: raw.height, shots: raw.shots, tail, finish };
+  const effect = { version: 1, style, ...palette, height: raw.height, shots: raw.shots, tail, finish };
   if (raw.fanSize > 1 && style !== "fountain") {
     effect.fanSize = raw.fanSize;
     if (raw.fanSweep > 0) {
@@ -246,7 +271,9 @@ function validateStyle(raw) {
     // Older effects used batches of shots to approximate a continuous spray.
     effect.shots = 1;
     effect.tail = "none";
-  } else if (tail === "color" && raw.tailColor) effect.tailColor = raw.tailColor;
+  } else if (tail === "color" && (raw.tailColor || raw.tailFadeTo != null)) {
+    Object.assign(effect, coloredTail(raw, effect.colors[0]));
+  }
   return effect;
 }
 

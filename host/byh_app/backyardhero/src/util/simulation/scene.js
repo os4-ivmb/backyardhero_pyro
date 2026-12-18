@@ -56,13 +56,18 @@ const lifetimes = {
   fountain: 1.4, comet: 1.9, crossette: 3.65, horsetail: 2.6, mine: 1.65, crackle: 1.85,
 };
 const crossetteBranchLife = 1.8;
+const cometAfterglow = 0.5;
 
 // Pause on the characteristic motion when inspecting a visual in isolation.
-export function previewOffset({ style, life, duration, liftDelay }, period = 0) {
+export function previewOffset({ style, life, duration, liftDelay, liftDuration, endBreak }, period = 0) {
   const seconds = life ?? duration ?? lifetimes[style] ?? 2.3;
   // A pause between salutes in a slow sweep would show an empty sky.
   if (style === "salute") return 0.035;
   const sweep = Math.min(0.65, period / 2);
+  if (style === "comet" && liftDuration != null) {
+    if (endBreak) return liftDuration + previewOffset(endBreak, period);
+    return Math.min(sweep, liftDuration * 0.25) + liftDuration * 0.65;
+  }
   if (style === "crossette") return sweep + (liftDelay == null ? seconds * 0.69 : liftDelay + crossetteBranchLife * 0.4);
   if (style === "horsetail" || style === "fish") return sweep + seconds * 0.47;
   return sweep + Math.min(1, seconds * 0.32);
@@ -113,11 +118,12 @@ export function timelineEntries(item, effect, hasSections) {
     const diameter = Object.keys(BREAK_HEIGHTS).find(key => BREAK_HEIGHTS[key] === event.height);
     const entry = {
       at: Math.min(MAX_TIMELINE_SECONDS, Math.max(0, round(event.time - event.rise))),
-      style: event.style, colors: event.colors, height: event.height, fountainType: event.fountainType,
+      style: event.style, colors: event.colors, fadeTo: event.fadeTo,
+      height: event.height, fountainType: event.fountainType,
       duration: Math.min(MAX_TIMELINE_SECONDS, Math.max(0.01, event.life)),
       liftDelay: event.style === "crossette" ? event.liftDelay : Math.min(60, event.rise),
       diameter: diameter ? Number(diameter) : "original",
-      tail: tailTexture ? "gold" : event.tail, tailColor: event.tailColor,
+      tail: tailTexture ? "gold" : event.tail, tailColor: event.tailColor, tailFadeTo: event.tailFadeTo,
       tailEffect: tailTexture ? event.tail : "none", finish: event.finish,
       angle: round(90 - Math.asin(event.spread / 1.56) * 180 / Math.PI),
     };
@@ -145,6 +151,10 @@ export function combineSectionEffects(item, source = item) {
   return withSectionStarts(item, entries, chunks);
 }
 
+function eventPalette({ colors, fadeTo }, index) {
+  return { colors, fadeTo, color: colors[index % colors.length], accent: colors[(index + 1) % colors.length] };
+}
+
 // Compile once per edit, never per frame. Event time is the visible effect
 // on the timeline. The rising spark is a short visual lead-in only.
 export function buildScene({ items, receivers, locations, inventory = [], profiles = {} }) {
@@ -154,34 +164,51 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
   let duration = 0, height = 1, maxRise = 0, reach = 0;
 
   function addTimeline(timeline, pin, start, copies) {
-    function emit(visual, launch, angle, elevation, index) {
-      const { style, colors } = visual;
+    function emit(visual, launch, angle, elevation, index, seed) {
+      const { style, liftDuration, endBreak } = visual;
       // The crossette event starts with its comet. Changing the split time
       // must not move the launch or stretch the four branches' animation.
       const crossette = style === "crossette";
       const rise = crossette ? 0 : visual.liftDelay ?? 0;
       const time = launch + rise;
-      const life = crossette ? visual.liftDelay + crossetteBranchLife : visual.duration ?? lifetimes[style] ?? 2.3;
+      const cometLife = style === "comet" ? liftDuration + cometAfterglow : undefined;
+      // The break is a second phase of the same shot, drawn around the tip
+      // of the comet. Diameter sets only the size of this local burst.
+      const burst = endBreak && {
+        ...endBreak, ...eventPalette(endBreak, index), seed, angle, spread: 0, vertical: 0,
+        height: BREAK_HEIGHTS[endBreak.diameter], time: time + liftDuration, life: lifetimes[endBreak.style] ?? 2.3,
+      };
+      let life = cometLife ?? visual.duration ?? lifetimes[style] ?? 2.3;
+      if (crossette) life = visual.liftDelay + crossetteBranchLife;
+      if (burst) life = Math.max(life, liftDuration + burst.life);
       // 90° is vertical. Resolve the direction in the audience's plane.
       // The rising trail's initial vertical speed is 1.56 times its mean.
       const tilt = (90 - angle) * Math.PI / 180;
       const vertical = Math.cos(tilt);
       const spread = Math.sin(tilt) * 1.56;
-      const burst = isBreak(style) || crossette;
-      const extent = visual.height * (vertical + (burst ? 0.48 : 0.08));
-      height = Math.max(height, elevation + extent);
-      reach = Math.max(reach, visual.height * (Math.abs(spread) + (burst ? 0.48 : style === "mine" ? 0.68 : 0)));
+      const margin = isBreak(style) || crossette ? visual.height * 0.48 : (burst?.height ?? 0) * 0.48;
+      height = Math.max(height, elevation + visual.height * vertical + Math.max(margin, visual.height * 0.08));
+      const scatter = style === "mine" ? 0.68 : visual.scrambler ? 0.08 : 0;
+      reach = Math.max(reach, visual.height * Math.abs(spread) + Math.max(margin, visual.height * scatter));
       duration = Math.max(duration, time + life);
       maxRise = Math.max(maxRise, rise);
       events.push({
-        pin, time, rise, life, style, angle, elevation, vertical, spread, seed: events.length + 1,
+        pin, time, rise, life, style, angle, elevation, vertical, spread, seed,
         height: visual.height, fountainType: visual.fountainType, finish: visual.finish, liftDelay: visual.liftDelay,
-        tail: visual.tail, tailColor: visual.tailColor, tailEffect: visual.tailEffect,
-        colors, color: colors[index % colors.length], accent: colors[(index + 1) % colors.length],
+        tail: visual.tail, tailColor: visual.tailColor, tailFadeTo: visual.tailFadeTo, tailEffect: visual.tailEffect,
+        ...eventPalette(visual, index),
+        ...(style === "comet" && { liftDuration, cometLife, scrambler: visual.scrambler, endBreak: burst }),
       });
     }
 
     for (const entry of timeline) {
+      // Section previews omit earlier launches. Anchor a scrambler's
+      // random path to its block so those cuts don't change its motion.
+      let seed = events.length + 1;
+      if (entry.scrambler && entry.id) {
+        seed = 0;
+        for (const ch of entry.id) seed = (seed * 31 + ch.charCodeAt(0)) % 1000003;
+      }
       const multi = entry.multiFire;
       const count = multi?.count ?? 1;
       const [first, last] = multi ? fanAngles(multi) : [entry.angle ?? 90, entry.angle ?? 90];
@@ -190,8 +217,8 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
         const angle = first + fraction * (last - first);
         const launch = start + entry.at + fraction * firePeriod(entry);
         for (let j = 0; j < copies; j++) {
-          if (entry.liftMine) emit({ ...entry.liftMine, style: "mine" }, launch, angle, entry.elevation, i + j);
-          emit(entry, launch, angle, entry.elevation ?? 0, i + j);
+          if (entry.liftMine) emit({ ...entry.liftMine, style: "mine" }, launch, angle, entry.elevation, i + j, seed++);
+          emit(entry, launch, angle, entry.elevation ?? 0, i + j, seed++);
         }
       }
     }
@@ -282,8 +309,8 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
           lanes === 1 && count > 1 ? Math.sin(seed * 32.17) * 0.14 : 0);
         events.push({
           pin, time, life, style, seed, spread, sweeping, rise, tail, finish, height: visual.height,
-          fountainType: visual.fountainType, tailColor: visual.tailColor,
-          colors: palette,
+          fountainType: visual.fountainType, tailColor: visual.tailColor, tailFadeTo: visual.tailFadeTo,
+          colors: palette, fadeTo: visual.fadeTo,
           color: palette[(i + j) % palette.length],
           accent: palette[(i + j + 1) % palette.length],
         });

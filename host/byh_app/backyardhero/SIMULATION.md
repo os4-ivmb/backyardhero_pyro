@@ -24,6 +24,8 @@ Automatic effects follow the item description or name. Numbered shells use their
 3. Choose **Add effect** in the dialog to place the block. The first block replaces the automatic preview in the form. Layer as many blocks as needed, including simultaneous starts. Double-click a block to change its time or settings, duplicate it with the displayed settings, or remove it. The main player previews the full sequence.
 4. Choose **Save changes** on the inventory item. A cube in **Tags** indicates a saved custom render on the item, a section or a numbered shell. **Export JSON** copies the selected visual.
 
+Check **Fade to** beside the color swatches and choose an ending color. Each starting color blends into that color between 20% and 70% of the effect's duration. Each launch fades independently. A fountain changes color over its full run, and a crossette keeps its starting color until it splits. Colored rising tails and lift mines have their own **Fade to** controls. Uncheck the box to remove a fade.
+
 Right-click a block and choose **Delete effect** to remove it, including all launches in a multi-fire block. **Delete section effects** removes the blocks in that section and keeps the section itself. The remaining effects keep their times. **Clear all effects** removes every block on the current item or selected shell and returns to the automatic preview. Section and whole-timeline deletions ask for confirmation. You can undo the deletion before making another timeline edit. Choose **Save changes** to keep the result. The saved shot profile stays independent.
 
 The timeline counts seconds from the start of the visual cue. Each break follows its own lift. The preview plays the authored sequence once, even if the item also has a shot profile. Editing the render leaves show cues, inventory duration and device commands unchanged.
@@ -34,7 +36,7 @@ The timeline counts seconds from the start of the visual cue. Each break follows
 
 On a multishot item, choose **Save as shot timing profile** below a custom 3D timeline. Review the count and end time, then confirm to save the item and the profile together. This uses the entire item even when you’re previewing one section. You can open the profile from the chart icon in **Inventory → Tags** with or without a video.
 
-Each entry stores the visible start and end in milliseconds and the effect’s main color. Breaks start after the lift delay. Lift mines get separate entries. A crossette includes its colored ascent and split in one entry. Simultaneous effects keep separate entries, and a fountain keeps its full duration.
+Each entry stores the visible start and end in milliseconds and the effect’s starting color. Color fades stay in the 3D render. Breaks start after the lift delay. Lift mines get separate entries. A comet and its end break share one entry, as do a crossette and its split. Simultaneous effects keep separate entries, and a fountain keeps its full duration.
 
 The profile is a snapshot. Later edits to either timeline stay independent. Choose **Save as shot timing profile** again to replace the profile after confirmation. The video offset and the item duration stay as entered.
 
@@ -43,6 +45,10 @@ New imports from the cloud catalog include any 3D effect saved by an admin. This
 Automatic and version 1 cake previews still use the shot profile when available. Without a profile, the preview distributes each stage’s shots across that stage. Editing an older effect or choosing **Use these effects for sections** converts the visual to timeline blocks. To start with the generated shots, choose **Generate from item** before editing.
 
 **Fish (swimming snake)** starts with a brocade spread. Each star then makes several independent turns, leaving a curved glitter trail. The same cue follows the same paths on replay. The generator recognizes both “fish” and “swimming snakes”, including descriptions such as “gold brocade with swimming snakes”. Saved custom effects keep their settings until you clear the timeline or change the effect.
+
+**Aerial → Comet** uses **Lift duration (s)** for the time from launch to the tip of the path. It defaults to 1.4 seconds. The trail dims over the following half second. Check **Scrambler comet** for a gently wandering path. Each comet in a fan takes a different path that repeats when you scrub or replay it.
+
+Check **End break** to open a burst at the comet’s tip when the lift ends. Choose the break effect, size, colors, fade and finish separately. The comet sets the height and angle. **Break size** changes only the spread. For multi-fire, each comet breaks after its own lift. The fire period still measures the time between the first and last launches.
 
 **Aerial → Crossette** lifts as a colored comet and splits into four smaller comets of the same color. **Lift delay (s)** controls how long each comet rises before it splits. Timeline blocks default to 1.4 seconds. Set it to zero for an immediate split. For a multi-fire, successive shots cycle through the selected colors. Each shot counts once. Both “crosette” and “crossette” resolve to this effect.
 
@@ -119,15 +125,22 @@ A4,Gold and Blue Crackling Fan Fountain,7
   "timeline": [
     { "at": 0, "style": "fountain", "colors": ["#ffc454", "#ffffff"],
       "height": 12, "duration": 4, "finish": "fish" },
-    { "at": 1, "style": "peony", "colors": ["#4294ff"], "diameter": 2,
+    { "at": 1, "style": "peony", "colors": ["#4294ff"], "fadeTo": "#ff354b", "diameter": 2,
       "liftDelay": 1.4, "tail": "silver", "tailEffect": "glitter",
       "liftMine": { "height": 24, "colors": ["#ff354b"], "finish": "strobe" },
-      "multiFire": { "count": 5, "startAngle": 120, "endAngle": 60, "direction": "ltr", "firePeriod": 2 } }
+      "multiFire": { "count": 5, "startAngle": 120, "endAngle": 60, "direction": "ltr", "firePeriod": 2 } },
+    { "at": 5, "style": "comet", "colors": ["#ffc454"], "height": 48,
+      "scrambler": true, "liftDuration": 2.25,
+      "endBreak": { "style": "ring", "diameter": 1.25, "colors": ["#ff2266"] } }
   ]
 }
 ```
 
 The timeline accepts up to 500 blocks and 2,000 visual launches. Each block has an `at` offset in seconds. Aerials have optional `angle` and `elevation`. Angles range from 0 to 180 degrees. One launch uses the starting angle. Inventory sections reference the whole item's blocks by `simulationRange.startId`. The next section's start determines the end.
+
+Both file versions accept an optional `fadeTo` color in `#RRGGBB` format alongside `colors`. A nested `liftMine` can have its own `fadeTo`. A rising tail with `"tail": "color"` accepts `tailFadeTo` alongside `tailColor`.
+
+Version 2 comets accept `liftDuration` from 0.01 to 60 seconds, a boolean `scrambler` and an optional `endBreak`. The break requires a break `style` and `colors`, with optional `diameter`, `finish` and `fadeTo`.
 
 ### BYH JSON version 1
 

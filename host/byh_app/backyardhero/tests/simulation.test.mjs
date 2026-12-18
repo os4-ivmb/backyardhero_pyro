@@ -9,7 +9,7 @@ import { deleteTimelineEffects, pasteTimeline, sectionTimeline } from "../src/ut
 import { buildScene, combineSectionEffects, effectFor, layoutOrigins, previewOffset, timelineEntries, visibleEvents } from "../src/util/simulation/scene.js";
 import { itemScene, renderShotProfile } from "../src/util/simulation/itemScene.js";
 import { computeShots } from "../src/util/timelineShots.js";
-import { cameraFor, makeRenderer, fishOffset, crossettePaths, horsetailPath } from "../src/components/simulation/drawScene.js";
+import { cameraFor, makeRenderer, fishOffset, crossettePaths, scramblerPath, horsetailPath } from "../src/components/simulation/drawScene.js";
 import { buildShowReceiverCueMap } from "../src/util/showReceivers.js";
 
 const shell = { id: "pack-uuid", name: "Shell pack", type: "AERIAL_SHELL", lift_delay: "2.25",
@@ -564,6 +564,75 @@ test("timeline import keeps only visual fields, applies defaults, scales diamete
   assert.throws(() => validateEffect(timeline({ ...burst, id: "a" }, { ...comet, id: "a" })));
 });
 
+test("independent fades survive section copy, inventory save, JSON import and conversion", () => {
+  const block = { ...fan, fadeTo: "#123abc", tailFadeTo: "#fedcba", liftMine: { ...fan.liftMine, fadeTo: "#ffffff" } };
+  const meta = withSectionCut(split, [fountain, block], "b", 1);
+  const entries = meta.simulation3d.timeline;
+  const copy = sectionTimeline(entries, sectionChunks(entries, meta.segments)[1]);
+  const saved = savedEffect({ ...split, metadata: JSON.stringify(withEffect(meta, pasteTimeline(entries, copy, 10))) });
+  const [file] = readEffects(JSON.stringify(saved), "fade.byh.json", split);
+  const [plain, original, pasted] = file.effect.timeline;
+  assert.ok(!("fadeTo" in plain));
+  for (const effect of [original, pasted]) {
+    assert.equal(effect.fadeTo, block.fadeTo);
+    assert.equal(effect.tailFadeTo, block.tailFadeTo);
+    assert.equal(effect.liftMine.fadeTo, block.liftMine.fadeTo);
+  }
+  const legacy = { ...generateEffect(shell, "Blue peony"), fadeTo: "#FFFFFF" };
+  assert.equal(timelineEntries(shell, legacy, false)[0].fadeTo, legacy.fadeTo);
+  for (const fadeTo of ["red", "#fff", "#12345678", 123, ["#123abc"]]) {
+    assert.throws(() => validateEntry({ ...burst, fadeTo }), /fade color/);
+    assert.throws(() => validateEntry({ ...fan, tailFadeTo: fadeTo }), /fade color/);
+    assert.throws(() => validateEntry({ ...fan, liftMine: { ...fan.liftMine, fadeTo } }), /fade color/);
+  }
+});
+
+const scrambler = {
+  ...comet, scrambler: true, liftDuration: 2.25, angle: 67, elevation: 9,
+  endBreak: { style: "ring", diameter: 1.25, colors: ["#dd3344"], fadeTo: "#ffc454", finish: "strobe" },
+};
+
+test("a comet keeps its lift, scrambler and independent end break through save, import and paste", () => {
+  const plain = validateEntry(comet);
+  assert.equal(plain.liftDuration, 1.4);
+  assert.ok(!plain.scrambler && !plain.endBreak);
+  const raw = { ...scrambler, endBreak: { ...scrambler.endBreak, at: 99, height: 300, liftDelay: 21, multiFire: fan.multiFire } };
+  const [file] = readEffects(JSON.stringify(timeline(raw)), "scrambler.byh.json", split);
+  const copy = pasteTimeline(file.effect.timeline, sectionTimeline(file.effect.timeline, { start: 0, end: 0 }), 12);
+  const { timeline: [original, pasted] } = savedEffect({ metadata: JSON.stringify(withEffect({}, copy)) });
+  assert.deepEqual(original, scrambler);
+  assert.deepEqual(pasted, { ...scrambler, at: 12, id: pasted.id });
+  assert.notEqual(original.endBreak.colors, pasted.endBreak.colors);
+  const cross = validateEntry({ ...scrambler, style: "crossette" });
+  assert.ok(!cross.scrambler && !cross.endBreak && !cross.liftDuration);
+  for (const liftDuration of [0, -1, 61, Infinity, "2"]) assert.throws(() => validateEntry({ ...comet, liftDuration }));
+  assert.throws(() => validateEntry({ ...comet, scrambler: "yes" }));
+  for (const patch of [{ style: "comet" }, { style: "unknown" }, { diameter: "original" }, { diameter: 7 },
+    { finish: "fish" }, { colors: [] }, { fadeTo: "red" }]) {
+    assert.throws(() => validateEntry({ ...comet, endBreak: { ...scrambler.endBreak, ...patch } }));
+  }
+});
+
+test("each fan launch includes its own end break in the same profile entry and section", () => {
+  const block = { ...scrambler, multiFire: { ...fan.multiFire, count: 3 } };
+  const item = { ...split, metadata: withSectionCut(split, [fountain, block], "b", 1) };
+  const [a, b] = item.metadata.segments;
+  const scene = itemScene(item, null, b);
+  assert.deepEqual(itemScene(item, null, a).events.map(e => e.style), ["fountain"]);
+  const paths = events => events.map(event => scramblerPath(event)(0.54));
+  assert.deepEqual(paths(scene.events), paths(itemScene(item).events.slice(1)));
+  assert.deepEqual(scene.events.map(e => [e.angle, e.time, e.endBreak.time]),
+    [[120, 0, 2.25], [90, 1, 3.25], [60, 2, 4.25]]);
+  assert.deepEqual(renderShotProfile(item).slice(1), [
+    [5000, 9550, "#55dd77"], [6000, 10550, "#55dd77"], [7000, 11550, "#55dd77"],
+  ]);
+  const [first] = scene.events;
+  assert.equal(previewOffset(first), previewOffset(block));
+  assert.ok(previewOffset(first) > first.endBreak.time && previewOffset(first) < first.life);
+  assert.deepEqual(visibleEvents(scene, 6.5), [scene.events[2]]);
+  assert.deepEqual(visibleEvents(scene, 6.6), []);
+});
+
 test("a timeline crossette reopens with its tail and angle and previews after the four-way split", () => {
   const raw = { ...comet, style: "crosette", angle: 105, elevation: 4 };
   const item = { metadata: JSON.stringify(withEffect({}, timeline(raw))) };
@@ -859,6 +928,91 @@ function captureFrames(t) {
   };
   return { canvas, draw, strokes, tiles };
 }
+
+test("multicolor sparks blend to one color on the effect clock and seek back exactly", t => {
+  const { canvas, draw, strokes } = captureFrames(t);
+  const colors = ["#ff0000", "#00ff00"], fadeTo = "#0000ff";
+  for (const style of ["peony", "mine", "horsetail", "fish", "fountain", "ghost ring", "crossette"]) {
+    const entry = { ...fountain, at: 3, style, colors, fadeTo, liftDelay: 2, finish: "none" };
+    const scene = itemScene({ metadata: withEffect({}, timeline(entry)) });
+    const event = scene.events[0];
+    const frame = makeRenderer(canvas(), scene, { yaw: 0, pitch: 0, zoom: 1 }, false);
+    const delay = style === "crossette" ? entry.liftDelay : 0;
+    const shades = fraction => {
+      draw(frame, event.time + delay + (event.life - delay) * fraction);
+      return new Set(strokes);
+    };
+    const single = style === "crossette" || style === "ghost ring";
+    const start = new Set(single ? colors.slice(0, 1) : colors);
+    assert.deepEqual(shades(0.1), start, style);
+    if (style !== "ghost ring") {
+      assert.deepEqual(shades(0.45), new Set(single ? ["#800080"] : ["#800080", "#008080"]), style);
+    }
+    assert.deepEqual(shades(0.75), new Set([fadeTo]), style);
+    assert.deepEqual(shades(0.1), start, style);
+    assert.deepEqual(event.colors, colors);
+  }
+});
+
+test("colored tails and staggered comets fade on independent clocks", t => {
+  const { canvas, draw, tiles } = captureFrames(t);
+  const render = entry => makeRenderer(canvas(), itemScene({ metadata: withEffect({}, timeline(entry)) }),
+    { yaw: 0, pitch: 0, zoom: 1 }, false);
+  const start = "#44aa00", end = "#2200ee";
+  const flight = { ...comet, at: 0, colors: [start], tailEffect: "none", fadeTo: end };
+  const frame = render({ ...flight, multiFire: { count: 2, firePeriod: 1.25 } });
+  draw(frame, 0.2);
+  const initial = tiles[0];
+  draw(frame, 2.7);
+  const final = tiles[0];
+  assert.notEqual(initial, final);
+  draw(frame, 1.45);
+  assert.deepEqual(new Set(tiles), new Set([initial, final]));
+  const shell = render({ ...burst, at: 0, liftDelay: 2, tail: "color", tailColor: start, tailFadeTo: end });
+  draw(shell, 0.25);
+  assert.ok(tiles.length && tiles.every(tile => tile === initial));
+  draw(shell, 1.5);
+  assert.ok(tiles.length && tiles.every(tile => tile === final));
+});
+
+test("scramblers meander smoothly in 3D and meet their end break precisely on a seek", t => {
+  const { canvas, draw, strokes } = captureFrames(t);
+  const view = { yaw: 0.57, pitch: 0.24, zoom: 1 };
+  const scene = itemScene({ metadata: withEffect({}, timeline(scrambler)) });
+  const [event] = scene.events;
+  const path = scramblerPath(event);
+  const other = scramblerPath({ ...event, seed: event.seed + 1 });
+  assert.notDeepEqual(path(0.42), other(0.42));
+  assert.deepEqual(path(0.42), scramblerPath({ ...event })(0.42));
+  for (const t of [0, 1]) {
+    const p = path(t);
+    assert.ok(Math.hypot(p.x - t * event.spread, p.y - t * event.vertical, p.z) < 1e-9);
+  }
+  const points = Array.from({ length: 101 }, (_, i) => path(i / 100));
+  assert.ok(points.some(({ z }) => Math.abs(z) > 0.02));
+  assert.ok(points.some(({ x }, i) => Math.abs(x - event.spread * i / 100) > 0.02));
+  points.slice(1).forEach(({ x, y, z }, i) => {
+    const p = points[i];
+    assert.ok(Math.hypot(x - p.x, y - p.y, z - p.z) < 0.05);
+  });
+  const frame = makeRenderer(canvas(), scene, view, false);
+  const ascent = draw(frame, event.time + 1);
+  const straight = itemScene({ metadata: withEffect({}, timeline({ ...scrambler, scrambler: false })) });
+  assert.notDeepEqual(ascent, draw(makeRenderer(canvas(), straight, view, false), event.time + 1));
+  const at = event.endBreak.time;
+  draw(frame, at - 0.001);
+  assert.deepEqual(strokes, []);
+  const split = draw(frame, at);
+  const head = split.find(([, , w]) => w === 20);
+  const flash = split.find(([, , w]) => w === 60);
+  const center = ([x, y, w]) => [x + w / 2, y + w / 2];
+  assert.deepEqual(center(head), center(flash));
+  assert.deepEqual(new Set(strokes), new Set(scrambler.endBreak.colors));
+  draw(frame, at + 1.8);
+  assert.deepEqual(new Set(strokes), new Set([scrambler.endBreak.fadeTo]));
+  assert.deepEqual(draw(frame, event.time + 1), ascent);
+  assert.deepEqual(draw(frame, scene.duration), []);
+});
 
 test("salutes flash at the break, scale with shell diameter and fade without spreading stars", t => {
   const { canvas, draw, strokes } = captureFrames(t);

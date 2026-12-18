@@ -62,6 +62,38 @@ export function cameraFor(scene, w, h, view, audienceYaw = 0) {
   return project;
 }
 
+// Hold the initial color, then ease into the target while the stars are
+// still bright. Reuse shades across frames and overlapping launches.
+function fadeMix(progress) {
+  const t = clamp((progress - 0.2) / 0.5, 0, 1);
+  return Math.round(t * t * (3 - 2 * t) * 64) / 64;
+}
+
+function fadeColor(from, to, mix) {
+  if (!to || !mix || from === to) return from;
+  if (mix === 1) return to;
+  const start = parseInt(from.slice(1), 16), end = parseInt(to.slice(1), 16);
+  let rgb = 0;
+  for (let shift = 0; shift <= 16; shift += 8) {
+    const a = (start >> shift) & 255, b = (end >> shift) & 255;
+    rgb |= Math.round(a + (b - a) * mix) << shift;
+  }
+  return "#" + rgb.toString(16).padStart(6, "0");
+}
+
+// Keep the event itself stable for cached paths and out-of-order seeks.
+function paletteAt(event, progress) {
+  if (!event.fadeTo) return event;
+  const mix = fadeMix(progress);
+  if (!mix) return event;
+  const colors = event.colors.map(color => fadeColor(color, event.fadeTo, mix));
+  return {
+    colors,
+    color: colors[event.colors.indexOf(event.color)],
+    accent: colors[event.colors.indexOf(event.accent)],
+  };
+}
+
 // Cache the gradient sprites. Color is always a validated #RRGGBB triplet.
 const sprites = new Map();
 function sprite(color) {
@@ -159,8 +191,9 @@ function crackle(glow, p, pulse, angle, scale, opacity = 1) {
 
 // Each slot emits a stream of sparks. Derive a spark's birth time and
 // trajectory directly from the cursor so a seek needs no warm-up.
-function drawFountain(ctx, project, glow, event, age, budget) {
-  const { fountainType: type, height, life, seed, spread, colors, finish } = event;
+function drawFountain(ctx, project, glow, event, palette, age, budget) {
+  const { fountainType: type, height, life, seed, spread, finish } = event;
+  const { color, colors } = palette;
   const waterfall = type === "waterfall";
   const jet = type === "gerb";
   const count = Math.min(budget, waterfall ? 215 : 165);
@@ -170,7 +203,7 @@ function drawFountain(ctx, project, glow, event, age, budget) {
   const scale = clamp(height * source.scale / 135, 0.55, 1.6);
   if (!waterfall) {
     const flicker = 0.9 + 0.1 * Math.sin(age * 44 + seed);
-    glow(source, event.color, 42 * scale, 0.8 * fade * flicker);
+    glow(source, color, 42 * scale, 0.8 * fade * flicker);
     glow(source, "#fff3ce", 13 * scale, fade);
   }
   for (let i = 0; i < count; i++) {
@@ -279,6 +312,33 @@ export function fishOffset(event, star, t) {
   return { x, y, z };
 }
 
+// Each comet follows a smooth seeded curve in the plane perpendicular to
+// its heading. Sample the same curve for every point on the trailing sparks.
+const scramblers = new WeakMap();
+export function scramblerPath(event) {
+  if (scramblers.has(event)) return scramblers.get(event);
+  const wave = key => {
+    const turns = tau * (1.5 + 1.2 * sample(key));
+    const phase = tau * sample(key + 1);
+    const ripple = tau * (3.3 + 1.8 * sample(key + 2));
+    const offset = tau * sample(key + 3);
+    return t => 0.05 * Math.sin(turns * t + phase) + 0.022 * Math.sin(ripple * t + offset);
+  };
+  const across = wave(event.seed * 101), depth = wave(event.seed * 101 + 4);
+  const path = t => {
+    // Both endpoints stay fixed, including for tilted multi-fire shots.
+    const envelope = 4 * t * (1 - t);
+    const side = across(t) * envelope;
+    return {
+      x: event.spread * t + event.vertical * side,
+      y: event.vertical * t * (1.56 - 0.56 * t) - event.spread / 1.56 * side,
+      z: depth(t) * envelope,
+    };
+  };
+  scramblers.set(event, path);
+  return path;
+}
+
 // Normalized 3D paths. The branches share the exact end of the stem, and
 // keep some of its forward motion. Different comets split at different times.
 const crossettes = new WeakMap();
@@ -331,8 +391,9 @@ export function horsetailPath(event, strand) {
 }
 
 // Trace the split branches or horsetail strands along their own paths.
-function drawTrails(ctx, project, glow, event, height, u, budget) {
-  const { color, seed, finish } = event;
+function drawTrails(ctx, project, glow, event, palette, height, u, budget) {
+  const { seed, finish } = event;
+  const { color, colors } = palette;
   const point = (p) => project(p.x * height, p.y * height, p.z * height);
   const scale = clamp(point({ x: 0, y: 1, z: 0 }).scale * height / 180, 0.6, 1.65);
   function trace(path, t, history, shade, width, opacity, samples, key) {
@@ -382,7 +443,7 @@ function drawTrails(ctx, project, glow, event, height, u, budget) {
     const key = seed * 139 + i;
     const t = u / (0.74 + sample(key) * 0.26);
     if (t >= 1) continue;
-    const shade = event.colors[i % event.colors.length];
+    const shade = colors[i % colors.length];
     const flicker = finish === "strobe" ? 0.1 + 0.9 * Math.cos(49 * t + key) ** 6 :
       0.58 + 0.42 * Math.sin(27 * t + key) ** 2;
     const alpha = Math.min(0.54, t * 2.8, (1 - t) * 1.35) * flicker;
@@ -392,7 +453,8 @@ function drawTrails(ctx, project, glow, event, height, u, budget) {
 }
 
 function drawEvent(ctx, project, event, time, budget) {
-  const { seed, color, accent, style, spread, life } = event;
+  const { seed, style, spread } = event;
+  const life = event.cometLife ?? event.life;
   if (event.elevation) {
     const origin = project;
     project = (x, y, z) => origin(x, event.elevation + y, z);
@@ -403,8 +465,14 @@ function drawEvent(ctx, project, event, time, budget) {
     ? event.height * (1 - Math.min(1, Math.abs(spread) * 6) * sample(seed * 283 + 6) * 0.24)
     : event.height;
   const age = time - event.time;
+  const elapsed = age / life;
   const mine = style === "mine";
   const crossette = style === "crossette" ? crossettePaths(event) : null;
+  // Keep the crossette's comet in the starting color until it splits.
+  const colorProgress = crossette ? (elapsed - crossette.split) / (1 - crossette.split) :
+    event.liftDuration ? age / event.liftDuration : elapsed;
+  const palette = paletteAt(event, colorProgress);
+  const { colors, color, accent } = palette;
   const comet = style === "comet" || !!crossette;
   const nishiki = style === "nishiki willow";
   const willow = style === "willow" || nishiki;
@@ -417,16 +485,15 @@ function drawEvent(ctx, project, event, time, budget) {
     ctx.globalAlpha = clamp(alpha, 0, 1);
     ctx.drawImage(sprite(shade), p.x - size, p.y - size, size * 2, size * 2);
   };
-  if (style === "fountain") return drawFountain(ctx, project, glow, event, age, budget);
+  if (style === "fountain") return drawFountain(ctx, project, glow, event, palette, age, budget);
   if (crossette?.split === 0 || (style === "horsetail" && age >= 0)) {
-    return drawTrails(ctx, project, glow, event, height, age / life, budget);
+    return drawTrails(ctx, project, glow, event, palette, height, elapsed, budget);
   }
   const centerX = height * spread;
   const centerY = height * (event.vertical ?? 1);
   const centerZ = event.angle == null ? (sample(seed) - 0.5) * height * 0.15 : 0;
   const apex = project(centerX, centerY, centerZ);
   const radius = height * 0.39;
-  const elapsed = age / life;
 
   // A comet starts at the pin on the cue. A shell reaches its break on the
   // cue, so seek into its rising tail using the inventory lift duration.
@@ -435,11 +502,19 @@ function drawEvent(ctx, project, event, time, budget) {
     // A crossette is one colored comet until its head splits in four.
     // Let its trail burn away behind the split without extending the head.
     const progress = crossette ? elapsed / crossette.split :
-      Math.min(1, comet ? elapsed / 0.72 : 1 + age / event.rise);
+      Math.min(1, comet ? age / (event.liftDuration ?? life * 0.72) : 1 + age / event.rise);
+    const path = event.scrambler ? scramblerPath(event) : crossette?.stem;
     const history = crossette ? Math.min(0.64, 1 / (life * crossette.split)) : comet ? 0.64 : 0.35;
-    const shade = crossette ? color : tail === "color" ? (event.tailColor || color) :
-      tail === "silver" ? "#e4f1ff" : "#ffc670";
-    const fade = crossette ? 1 : Math.min(1, (1 - elapsed) * 3.5);
+    let shade = tail === "silver" ? "#e4f1ff" : "#ffc670";
+    if (tail === "color") {
+      shade = color;
+      if (!crossette && event.tailColor) {
+        shade = comet ? fadeColor(event.tailColor, event.fadeTo, fadeMix(elapsed)) :
+          fadeColor(event.tailColor, event.tailFadeTo, fadeMix(progress));
+      }
+    }
+    const fade = event.liftDuration ? Math.min(1, (life - age) / (life - event.liftDuration)) :
+      crossette ? 1 : Math.min(1, (1 - elapsed) * 3.5);
     const texture = event.tailEffect ?? tail;
     const sparks = texture === "glitter" || texture === "crackle";
     const count = tail === "none" ? 0 : Math.min(comet || sparks ? 62 : 32, budget);
@@ -450,7 +525,7 @@ function drawEvent(ctx, project, event, time, budget) {
       if (t < 0 || (t === 0 && !crossette)) continue;
       const r = sample(i + seed);
       const jitter = (r - 0.5) * height * (sparks ? 0.11 : 0.018) * fraction;
-      const stem = crossette?.stem(t);
+      const stem = path?.(t);
       const p = stem ? project(stem.x * height + jitter, stem.y * height, stem.z * height) :
         project(centerX * t + jitter, centerY * t * (1.56 - 0.56 * t), centerZ * t);
       const sparkle = texture === "strobe" ? 0.12 + 0.88 * Math.cos(t * 32 + age * 15) ** 6 :
@@ -463,7 +538,7 @@ function drawEvent(ctx, project, event, time, budget) {
         glow({ x: p.x - d * Math.cos(i), y: p.y - d * Math.sin(i) }, "#ff993a", 4, alpha);
       }
     }
-    if (crossette && elapsed >= crossette.split) drawTrails(ctx, project, glow, event, height, elapsed, budget);
+    if (crossette && elapsed >= crossette.split) drawTrails(ctx, project, glow, event, palette, height, elapsed, budget);
     return;
   }
 
@@ -513,12 +588,12 @@ function drawEvent(ctx, project, event, time, budget) {
       return project(x + offset.x * radius, y + offset.y * radius, z + offset.z * radius);
     };
     const p = position(u);
-    let shade = event.colors[i % event.colors.length];
+    let shade = colors[i % colors.length];
     let twinkle = 0.84 + 0.16 * Math.sin(i * 11 + u * 38);
     if (ghost) {
       // A dark interval separates the two colored rings.
       twinkle = clamp(Math.abs(u - 0.43) * 16 - 1.5, 0, 1);
-      shade = u < 0.43 ? color : color === accent ? "#ebf5ff" : accent;
+      shade = u < 0.43 ? color : !event.fadeTo && color === accent ? "#ebf5ff" : accent;
     }
     if (style === "strobe" || (event.finish === "strobe" && u > 0.38)) {
       twinkle = 0.05 + 0.95 * Math.max(0, Math.cos(42 * u + 11 * i)) ** 4;
@@ -592,6 +667,14 @@ export function makeRenderer(canvas, scene, view, labels, audienceYaw = 0) {
     ctx.globalCompositeOperation = "lighter";
     const events = visibleEvents(scene, time);
     const budget = Math.floor(1650 / Math.max(1, events.length));
-    for (const event of events) drawEvent(ctx, projectAt.get(event.pin), event, time, budget);
+    for (const event of events) {
+      const local = projectAt.get(event.pin);
+      if (!event.cometLife || time < event.time + event.cometLife) drawEvent(ctx, local, event, time, budget);
+      const burst = event.endBreak;
+      if (burst && time >= burst.time && time < burst.time + burst.life) {
+        const x = event.height * event.spread, y = event.elevation + event.height * event.vertical;
+        drawEvent(ctx, (dx, dy, dz) => local(x + dx, y + dy, dz), burst, time, budget);
+      }
+    }
   };
 }

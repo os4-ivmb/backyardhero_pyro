@@ -17,7 +17,8 @@ export function itemScene(item, shell, segment) {
 export function renderShotProfile(item) {
   if (!cakeTypesWithFiringProfiles(item?.type) || !savedEffect(item)) return null;
   // Profiles mark visible effects. A break starts after its lift, a lift
-  // mine starts at launch, and a crossette includes its colored ascent.
+  // mine starts at launch, and a comet or crossette includes its full
+  // ascent and any end break or split in the same profile entry.
   // Keep coincident events and round only the final endpoints to ms.
   return itemScene(item).events.map(({ time, life, color }) => [
     Math.round(time * 1000), Math.round((time + life) * 1000), color,

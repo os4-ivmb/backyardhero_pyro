@@ -35,20 +35,42 @@ function Choice({ label, value, options, onChange }) {
   );
 }
 
-function Colors({ label = "Colors", values, onChange }) {
+function Swatch({ label, value, onChange }) {
+  return <input type="color" value={value} aria-label={label}
+    className="w-8 h-8 rounded-sm bg-surface-inset border border-border cursor-pointer"
+    onChange={e => onChange(e.target.value)} />;
+}
+
+function Colors({ label = "Colors", effect, patch, tail = false }) {
+  const values = effect.colors;
+  const first = tail ? effect.tailColor || values[0] : values[0];
+  const fadeKey = tail ? "tailFadeTo" : "fadeTo";
+  const fade = effect[fadeKey];
+  const previous = useRef();
+  const toggleFade = enabled => {
+    if (!enabled) previous.current = fade;
+    const defaultColor = first.toLowerCase() === "#ffffff" ? "#ffc454" : "#ffffff";
+    patch({ [fadeKey]: enabled ? previous.current ?? defaultColor : undefined });
+  };
   return (
-    <div>
+    <div className="col-span-2" role="group" aria-label={label}>
       <span className={fieldLabelClass}>{label}</span>
-      <div className="flex flex-wrap gap-1 items-center min-h-9">
-        {values.map((color, index) =>
-          <input type="color" key={index} value={color} aria-label={label + " " + (index + 1)}
-            className="w-8 h-8 rounded-sm bg-surface-inset border border-border cursor-pointer"
-            onChange={e => onChange(values.map((v, i) => i === index ? e.target.value : v))} />
-        )}
-        {values.length < 4 && <Button type="button" size="xs" aria-label={"Add color to " + label}
-          onClick={() => onChange([...values, "#ffffff"])}>+</Button>}
-        {values.length > 1 && <Button type="button" size="xs" aria-label={"Remove last color from " + label}
-          onClick={() => onChange(values.slice(0, -1))}>−</Button>}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 min-h-9">
+        {tail ? <Swatch label={label} value={first} onChange={tailColor => patch({ tailColor })} /> :
+          <div className="flex gap-1 items-center">
+            {values.map((color, index) =>
+              <Swatch key={index} value={color} label={label + " " + (index + 1)}
+                onChange={next => patch({ colors: values.map((v, i) => i === index ? next : v) })} />
+            )}
+            {values.length < 4 && <Button type="button" size="xs" aria-label={"Add color to " + label}
+              onClick={() => patch({ colors: [...values, "#ffffff"] })}>+</Button>}
+            {values.length > 1 && <Button type="button" size="xs" aria-label={"Remove last color from " + label}
+              onClick={() => patch({ colors: values.slice(0, -1) })}>−</Button>}
+          </div>}
+        <div className="flex items-center gap-2">
+          <Switch label="Fade to" checked={!!fade} onChange={toggleFade} />
+          {fade && <Swatch label="Fade to color" value={fade} onChange={next => patch({ [fadeKey]: next })} />}
+        </div>
       </div>
     </div>
   );
@@ -62,9 +84,7 @@ function MineFields({ mine, patch, lift = false }) {
         onChange={height => patch({ height })} />
       <Choice label={prefix + " effect"} value={mine.finish} options={finishes}
         onChange={finish => patch({ finish })} />
-      <div className="col-span-2">
-        <Colors label={prefix + " colors"} values={mine.colors} onChange={colors => patch({ colors })} />
-      </div>
+      <Colors label={prefix + " colors"} effect={mine} patch={patch} />
     </>
   );
 }
@@ -74,6 +94,50 @@ function Switch({ label, checked, onChange }) {
     <input type="checkbox" className="h-4 w-4 accent-sky-400" checked={checked}
       onChange={e => onChange(e.target.checked)} />{label}
   </label>;
+}
+
+function BreakFields({ effect, patch, originalHeight, atTip = false }) {
+  return (
+    <>
+      <Choice label="Break effect" options={breaks} value={effect.style} onChange={style => patch({ style })} />
+      {effect.style !== "salute" && <Choice label="Finish" options={finishes} value={effect.finish}
+        onChange={finish => patch({ finish })} />}
+      <label>
+        <span className={fieldLabelClass}>{atTip ? "Break size" : "Tube diameter"}</span>
+        <select className={inputClass} value={effect.diameter}
+          onChange={e => patch({ diameter: e.target.value === "original" ? "original" : Number(e.target.value) })}>
+          {originalHeight != null && <option value="original">Original · {originalHeight} m</option>}
+          {BREAK_DIAMETERS.map(size => <option key={size} value={size}>
+            {size}″{!atTip && " · " + BREAK_HEIGHTS[size] + " m"}
+          </option>)}
+        </select>
+      </label>
+    </>
+  );
+}
+
+function CometBreak({ entry, patch }) {
+  const burst = entry.endBreak;
+  const previous = useRef();
+  const toggle = enabled => {
+    if (!enabled) previous.current = burst;
+    patch({ endBreak: enabled ? previous.current ?? {
+      style: "peony", diameter: 1.75, finish: "none", colors: entry.fadeTo ? [entry.fadeTo] : [...entry.colors],
+    } : undefined });
+  };
+  const update = change => patch({ endBreak: { ...burst, ...change } });
+  return (
+    <div className="border-t border-border-subtle pt-3">
+      <Switch label="End break" checked={!!burst} onChange={toggle} />
+      {burst && <div className="grid grid-cols-2 gap-3 mt-3">
+        <BreakFields effect={burst} patch={update} atTip />
+        <Colors label={burst.style === "salute" ? "Flash colors" : "Break colors"} effect={burst} patch={update} />
+        <p className="col-span-2 text-xs text-fg-secondary">
+          The break opens at the comet’s tip when the lift ends. Break size controls the spread.
+        </p>
+      </div>}
+    </div>
+  );
 }
 
 function LaunchFields({ entry, patch }) {
@@ -146,6 +210,9 @@ function EntryPreview({ entry }) {
             {entry.multiFire?.count > 1 && <><dt>Fan angles</dt>
               <dd>{fanAngles(entry.multiFire).join("° → ")}°</dd></>}
             <dt>Lift time</dt><dd>{range(0)}</dd>
+            {entry.style === "comet" && <>
+              <dt>{entry.endBreak ? "Break time" : "Lift ends"}</dt><dd>{range(entry.liftDuration)}</dd>
+            </>}
             {entry.liftDelay != null && <>
               <dt>{entry.style === "crossette" ? "Split time" : "Break time"}</dt><dd>{range(entry.liftDelay)}</dd>
             </>}</>}
@@ -234,21 +301,10 @@ export default function EffectDialog({ initial, editing, onClose, onApply, onDel
               {kind === "mine" && <MineFields mine={draft} patch={patch} />}
               {comet && <Numeric label={title(kind) + " height (m)"} min={1} max={500} value={draft.height}
                 onChange={height => patch({ height })} />}
-              {burst && (
-                <>
-                  <Choice label="Break effect" options={breaks} value={draft.style} onChange={style => patch({ style })} />
-                  {draft.style !== "salute" &&
-                    <Choice label="Finish" options={finishes} value={draft.finish} onChange={finish => patch({ finish })} />}
-                  <label>
-                    <span className={fieldLabelClass}>Tube diameter</span>
-                    <select className={inputClass} value={draft.diameter}
-                      onChange={e => patch({ diameter: e.target.value === "original" ? "original" : Number(e.target.value) })}>
-                      {initial.diameter === "original" && <option value="original">Original · {initial.height} m</option>}
-                      {BREAK_DIAMETERS.map(size => <option key={size} value={size}>{size}″ · {BREAK_HEIGHTS[size]} m</option>)}
-                    </select>
-                  </label>
-                </>
-              )}
+              {kind === "comet" && <Numeric label="Lift duration (s)" min={0.01} max={60}
+                value={draft.liftDuration ?? DEFAULT_LIFT} onChange={liftDuration => patch({ liftDuration })} />}
+              {burst && <BreakFields effect={draft} patch={patch}
+                originalHeight={initial.diameter === "original" ? initial.height : undefined} />}
               {(burst || kind === "crossette") && <Numeric label="Lift delay (s)" max={60}
                 value={draft.liftDelay ?? DEFAULT_LIFT} onChange={liftDelay => patch({ liftDelay })} />}
               {burst && <Choice label="Rising tail" options={["none", "color", "gold", "silver"]} value={draft.tail}
@@ -257,20 +313,18 @@ export default function EffectDialog({ initial, editing, onClose, onApply, onDel
                 <Choice label="Tail effect" value={draft.tailEffect} options={TAIL_EFFECTS}
                   onChange={tailEffect => patch({ tailEffect })} />
               )}
+              {kind === "comet" && <div className="flex items-end pb-2">
+                <Switch label="Scrambler comet" checked={!!draft.scrambler} onChange={scrambler => patch({ scrambler })} />
+              </div>}
               {kind !== "mine" && (
-                <div className="col-span-2">
-                  <Colors label={kind === "crossette" ? "Comet and split colors" : draft.style === "salute" ? "Flash colors" : "Colors"}
-                    values={draft.colors} onChange={colors => patch({ colors })} />
-                </div>
+                <Colors label={kind === "crossette" ? "Comet and split colors" : draft.style === "salute" ? "Flash colors" : "Colors"}
+                  effect={draft} patch={patch} />
               )}
               {burst && draft.tail === "color" && (
-                <label>
-                  <span className={fieldLabelClass}>Tail color</span>
-                  <input type="color" className="w-10 h-8 bg-surface-inset cursor-pointer" value={draft.tailColor || draft.colors[0]}
-                    onChange={e => patch({ tailColor: e.target.value })} />
-                </label>
+                <Colors label="Tail color" tail effect={draft} patch={patch} />
               )}
             </div>
+            {kind === "comet" && <CometBreak entry={draft} patch={patch} />}
             {burst && (
               <div className="border-t border-border-subtle pt-3">
                 <Switch label="Lift mine" checked={!!draft.liftMine}

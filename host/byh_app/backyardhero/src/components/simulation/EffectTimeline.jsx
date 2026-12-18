@@ -20,7 +20,8 @@ const round = n => Math.round(n * 1000) / 1000;
 const pct = n => n + "%";
 const nameFor = entry => {
   const multi = entry.multiFire;
-  const name = entry.style[0].toUpperCase() + entry.style.slice(1);
+  let name = entry.scrambler ? "Scrambler comet" : entry.style[0].toUpperCase() + entry.style.slice(1);
+  if (entry.endBreak) name += " + " + entry.endBreak.style;
   if (!multi) return name;
   const sweep = firePeriod(entry) > 0 && multi.startAngle !== multi.endAngle;
   return name + " ×" + multi.count + (sweep ? (multi.direction === "rtl" ? " ←" : " →") : "");
@@ -165,7 +166,7 @@ function Track({ entries, duration, onSeek, onAdd, onEdit, cursor, selected, onM
   const { blocks, rows } = useMemo(() => {
     const ends = [], blocks = [];
     entries.forEach((entry, index) => {
-      const span = entry.duration ?? (firePeriod(entry) + (entry.liftDelay || 0));
+      const span = entry.duration ?? (firePeriod(entry) + (entry.liftDuration ?? entry.liftDelay ?? 0));
       const position = 100 * entry.at / duration;
       const width = Math.min(100, Math.max(11400 / Math.max(1, widthPx), 100 * span / duration));
       const left = Math.min(position, 100 - width);
