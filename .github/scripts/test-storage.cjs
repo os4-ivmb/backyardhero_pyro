@@ -182,6 +182,13 @@ test('only the promotion steps receive bucket credentials and both run the stora
       assert.equal(last.env[name], '${{ ' + scope + '.' + name + ' }}');
     }
     for (const job of Object.values(wf.jobs)) {
+      // A job that calls a reusable workflow has no steps; it must not be handed the keys either.
+      if (!job.steps) {
+        assert.ok(job.uses);
+        assert.notEqual(job.secrets, 'inherit');
+        assert.doesNotMatch(JSON.stringify(job), /secrets\.R2_/);
+        continue;
+      }
       for (const step of job.steps) {
         if (step !== last) assert.doesNotMatch(JSON.stringify(step), /secrets\.R2_/);
       }
