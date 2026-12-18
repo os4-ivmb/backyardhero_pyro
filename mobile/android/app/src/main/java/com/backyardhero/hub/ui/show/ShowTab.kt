@@ -1,53 +1,47 @@
 package com.backyardhero.hub.ui.show
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.backyardhero.hub.AppViewModel
+import com.backyardhero.hub.net.LinkState
 import com.backyardhero.hub.session.ShowPhase
 import com.backyardhero.hub.session.ShowState
 import com.backyardhero.hub.show.Show
@@ -55,508 +49,495 @@ import com.backyardhero.hub.show.ShowCue
 import com.backyardhero.hub.show.StepFireMode
 import com.backyardhero.hub.ui.clock
 import com.backyardhero.hub.ui.theme.ByhColors
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 
 @Composable
-fun ShowTab(vm: AppViewModel) {
-    val shows by vm.shows.collectAsStateWithLifecycle()
+fun ShowTab(vm: AppViewModel, onOpenCues: (Show) -> Unit) {
     val state by vm.session.show.collectAsStateWithLifecycle()
-    val receivers by vm.session.receivers.collectAsStateWithLifecycle()
+    val show = state.show ?: return
     val switches by vm.session.switches.collectAsStateWithLifecycle()
-    val stepInput by vm.session.stepInput.collectAsStateWithLifecycle()
-    val stepListen by vm.session.stepListen.collectAsStateWithLifecycle()
-    val now by vm.now.collectAsStateWithLifecycle()
-    val cloudAccount by vm.cloud.account.collectAsStateWithLifecycle()
-    val cloudShows by vm.cloudShows.collectAsStateWithLifecycle()
-    val cloudLoading by vm.cloudLoading.collectAsStateWithLifecycle()
-    val cloudDownloading by vm.cloudDownloading.collectAsStateWithLifecycle()
-    val cloudError by vm.cloudError.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
-
-    var signingIn by remember { mutableStateOf(false) }
-    var importError by remember { mutableStateOf<String?>(null) }
-    var confirmStart by remember { mutableStateOf<List<String>?>(null) }
-    var confirmDelete by remember { mutableStateOf<Show?>(null) }
-    var swapFrom by remember { mutableStateOf<String?>(null) }
-    var swapTo by remember { mutableStateOf("") }
-
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch { importError = vm.importShow(uri) }
+    val link by vm.client.state.collectAsStateWithLifecycle()
+    val blocked = remember(state, switches, link) {
+        if (show.isSequence) vm.session.sequenceBlockedReason() else vm.session.startBlockedReason()
     }
 
-    LazyColumn(
-        Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            ActiveShowCard(
-                state = state,
-                now = now,
-                pending = state.show?.let { vm.session.pendingLoad(it) }.orEmpty(),
-                readyCount = state.show?.receivers?.count { receivers[it]?.startReady == true } ?: 0,
-                armed = switches.armed,
-                startBlocked = vm.session.startBlockedReason(),
-                onStart = { confirmStart = vm.session.precheck() },
-                onPause = { vm.session.pauseShow() },
-                onResume = { vm.session.resumeShow() },
-                onStop = { vm.session.stopShow() },
-                onUnload = { vm.session.unloadShow() },
-                onReload = { state.show?.let { vm.session.loadShow(it) } },
-                sequenceBlocked = vm.session.sequenceBlockedReason(),
-                onFireStep = { vm.session.fireSequenceStep() },
-                onCancelStep = { vm.session.cancelSequenceFire() },
-                onJog = { vm.session.jogSequence(it) },
-                onSwap = { swapFrom = it; swapTo = "" },
-                stepInput = stepInput,
-                stepListening = stepListen,
-                onBindStep = { vm.session.beginStepButtonBind() },
-                onCancelBind = { vm.session.cancelStepButtonBind() },
-                onClearStep = { vm.session.clearStepButton() },
-            )
-        }
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "Shows on this phone", color = ByhColors.Text, fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
-                )
-                Button(onClick = { picker.launch(arrayOf("application/json", "text/plain", "*/*")) }) {
-                    Icon(Icons.Filled.FileOpen, null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Import")
-                }
-            }
-            importError?.let {
-                Text("Import failed: $it", color = ByhColors.Danger, fontSize = 13.sp)
-            }
-        }
-        if (shows.isEmpty()) {
+    // A switch or hardware button can change the show while a dialog is open.
+    var confirming by remember(show, state.phase, link) { mutableStateOf(false) }
+    var replacing by remember(show, state.phase, state.sequenceIndex, state.sequenceFiring, link) {
+        mutableStateOf<String?>(null)
+    }
+    val live = state.isLive || state.sequenceFiring
+    val connected = link is LinkState.Connected
+    val canSwap = connected && !live && state.phase != ShowPhase.LOADING
+    val checks = remember(vm, show) {
+        val plan = ShowChecks(show)
+        // Sample the latest reports on the UI clock, not once per incoming radio packet.
+        combine(vm.now, vm.client.state) { now, connection ->
+            plan.read(vm.session.receivers.value, now, connection is LinkState.Connected)
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    }.collectAsStateWithLifecycle(initialValue = emptyMap()).value
+
+    Column(Modifier.fillMaxSize()) {
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth(),
+            state = key(show.storeKey, state.isLive, state.displayedStep()) { rememberLazyListState() },
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             item {
-                Text(
-                    "Import a show from Backyard Hero. On the host's show status page, use Export to app. " +
-                        "Or download one from your cloud builder account below.",
-                    color = ByhColors.TextDim, fontSize = 14.sp,
-                )
-            }
-        }
-        items(shows, key = { it.storeKey }) { show ->
-            ShowRow(
-                show = show,
-                isActive = state.show?.storeKey == show.storeKey && state.phase != ShowPhase.IDLE,
-                canLoad = !state.isLive,
-                onLoad = { vm.session.loadShow(show) },
-                onDelete = { confirmDelete = show },
-            )
-        }
-        cloudShowsSection(
-            configured = vm.cloud.configured,
-            account = cloudAccount,
-            cloudShows = cloudShows,
-            localShows = shows,
-            loading = cloudLoading,
-            downloading = cloudDownloading,
-            error = cloudError,
-            onSignIn = { signingIn = true },
-            onSignOut = { vm.cloudSignOut() },
-            onRefresh = { vm.refreshCloudShows() },
-            onDownload = { vm.downloadCloudShow(it) },
-        )
-    }
-
-    if (signingIn) {
-        CloudSignInDialog(
-            onDismiss = { signingIn = false },
-            signIn = { email, password -> vm.cloudSignIn(email, password) },
-        )
-    }
-
-    confirmStart?.let { issues ->
-        AlertDialog(
-            onDismissRequest = { confirmStart = null },
-            title = { Text("Start show?") },
-            text = {
-                Column {
-                    Text(
-                        "Receivers start in 25 seconds. The physical arm switch must stay on; " +
-                            "turning it off stops the show.",
-                        fontSize = 14.sp,
-                    )
-                    if (issues.isNotEmpty()) {
-                        Spacer(Modifier.height(8.dp))
-                        Text("Pre-start check:", color = ByhColors.Warn, fontWeight = FontWeight.SemiBold)
-                        issues.forEach { Text("• $it", color = ByhColors.Warn, fontSize = 13.sp) }
+                Column(
+                    Modifier.fillMaxWidth()
+                        .background(ByhColors.Surface, RoundedCornerShape(14.dp))
+                        .border(1.dp, if (live) ByhColors.Accent else ByhColors.Outline, RoundedCornerShape(14.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                show.name, color = ByhColors.Text, fontWeight = FontWeight.SemiBold,
+                                fontSize = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            )
+                            Detail(show.overview())
+                        }
+                        if (!live) TextButton(onClick = { onOpenCues(show) }) { Text("Cue sheet") }
+                    }
+                    if (!connected && live) {
+                        Detail("Hub disconnected. Receiver status is unknown and controls may not reach the receivers.", ByhColors.Danger)
+                    }
+                    if (show.isSequence) {
+                        StepHeading(show, state)
+                    } else {
+                        Timeline(vm, show, state, checks.values)
+                    }
+                    state.message?.let {
+                        Detail(it, if (state.phase == ShowPhase.LOAD_ERROR) ByhColors.Danger else ByhColors.Text)
+                    }
+                    if (!live && !show.isSequence) {
+                        TimelineActions(vm, show, state.phase, blocked, connected) { confirming = true }
                     }
                 }
-            },
-            confirmButton = {
-                Button(
-                    onClick = { confirmStart = null; vm.session.startShow() },
-                    colors = ButtonDefaults.buttonColors(containerColor = ByhColors.Danger, contentColor = Color.White),
-                ) { Text(if (issues.isEmpty()) "Start" else "Start anyway") }
-            },
-            dismissButton = { TextButton(onClick = { confirmStart = null }) { Text("Cancel") } },
-        )
-    }
-
-    swapFrom?.let { from ->
-        val sequence = state.show?.isSequence == true
-        val label = if (from.toIntOrNull() != null) "zone $from" else from
-        AlertDialog(
-            onDismissRequest = { swapFrom = null },
-            title = { Text("Replace $label") },
-            text = {
-                Column {
-                    Text(
-                        if (sequence) {
-                            "Cues aimed at $label move to the new receiver. A sequence isn't loaded onto receivers."
-                        } else {
-                            "The show reloads onto the new receiver. $label is reset and drops this show."
-                        },
-                        fontSize = 14.sp,
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    OutlinedTextField(
-                        value = swapTo,
-                        onValueChange = { swapTo = it },
-                        label = { Text("New receiver") },
-                        placeholder = { Text("RX12 or a zone number") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        vm.swapLoadedReceiver(from, swapTo)
-                        swapFrom = null
-                    },
-                    enabled = swapTo.isNotBlank(),
-                ) { Text("Swap") }
-            },
-            dismissButton = { TextButton(onClick = { swapFrom = null }) { Text("Cancel") } },
-        )
-    }
-
-    confirmDelete?.let { show ->
-        AlertDialog(
-            onDismissRequest = { confirmDelete = null },
-            title = { Text("Delete ${show.name}?") },
-            text = { Text("Removes it from this phone. Receivers aren't affected.") },
-            confirmButton = { TextButton(onClick = { vm.deleteShow(show); confirmDelete = null }) { Text("Delete") } },
-            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel") } },
-        )
-    }
-}
-
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-@Composable
-private fun ActiveShowCard(
-    state: ShowState,
-    now: Long,
-    pending: List<String>,
-    readyCount: Int,
-    armed: Boolean,
-    startBlocked: String?,
-    onStart: () -> Unit,
-    onPause: () -> Unit,
-    onResume: () -> Unit,
-    onStop: () -> Unit,
-    onUnload: () -> Unit,
-    onReload: () -> Unit,
-    sequenceBlocked: String?,
-    onFireStep: () -> Unit,
-    onCancelStep: () -> Unit,
-    onJog: (Int) -> Unit,
-    onSwap: (String) -> Unit,
-    stepInput: Int,
-    stepListening: Boolean,
-    onBindStep: () -> Unit,
-    onCancelBind: () -> Unit,
-    onClearStep: () -> Unit,
-) {
-    val show = state.show
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(ByhColors.Surface, RoundedCornerShape(12.dp))
-            .border(1.dp, if (state.isLive) ByhColors.Accent else ByhColors.Outline, RoundedCornerShape(12.dp))
-            .padding(16.dp)
-    ) {
-        if (show == null) {
-            Text("No show loaded", color = ByhColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-            Text("Pick a show below to load it into the receivers.", color = ByhColors.TextDim, fontSize = 13.sp)
-            return@Column
-        }
-        Text(show.name, color = ByhColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
-        Text(showSummary(show), color = ByhColors.TextDim, fontSize = 13.sp)
-        Spacer(Modifier.height(10.dp))
-
-        if (show.isSequence) {
-            SequenceBody(
-                show = show,
-                state = state,
-                blocked = sequenceBlocked,
-                canSwap = !state.sequenceFiring,
-                onFireStep = onFireStep,
-                onCancelStep = onCancelStep,
-                onJog = onJog,
-                onUnload = onUnload,
-                onSwap = onSwap,
-                armed = armed,
-                stepInput = stepInput,
-                stepListening = stepListening,
-                onBindStep = onBindStep,
-                onCancelBind = onCancelBind,
-                onClearStep = onClearStep,
-            )
-            return@Column
-        }
-
-        val (phaseText, phaseColor) = when (state.phase) {
-            ShowPhase.IDLE -> "Idle" to ByhColors.TextDim
-            ShowPhase.LOADING -> "Loading… ${show.receivers.size - pending.size}/${show.receivers.size} receivers" to ByhColors.Warn
-            ShowPhase.LOADED -> (if (armed) "Loaded · armed" else "Loaded · arm to start") to ByhColors.Ok
-            ShowPhase.LOAD_ERROR -> "Load failed" to ByhColors.Danger
-            ShowPhase.STARTING -> "Starting · $readyCount/${show.receivers.size} ready · T-${remaining(state.startAtMs, now)}" to ByhColors.Accent
-            ShowPhase.COUNTDOWN -> "Countdown T-${remaining(state.startAtMs, now)}" to ByhColors.Accent
-            ShowPhase.RUNNING -> {
-                val elapsed = now - (state.startAtMs ?: now)
-                "Running ${clock(elapsed)} / ${clock(show.lastCueMs)}" to ByhColors.Accent
             }
-            ShowPhase.PAUSED -> "Paused" to ByhColors.Warn
-            ShowPhase.COMPLETE -> "Complete" to ByhColors.Ok
-        }
-        Text(phaseText, color = phaseColor, fontWeight = FontWeight.Bold, fontSize = 20.sp)
-        state.message?.let { Text(it, color = ByhColors.TextDim, fontSize = 13.sp) }
-
-        Spacer(Modifier.height(10.dp))
-        ReceiverChips(
-            show = show,
-            pending = pending,
-            canSwap = !state.isLive && state.phase != ShowPhase.LOADING && state.phase != ShowPhase.STARTING,
-            onSwap = onSwap,
-        )
-
-        Spacer(Modifier.height(12.dp))
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            when (state.phase) {
-                ShowPhase.LOADED -> {
-                    Button(
-                        onClick = onStart,
-                        enabled = startBlocked == null,
-                        colors = ButtonDefaults.buttonColors(containerColor = ByhColors.Danger, contentColor = Color.White),
-                    ) { Text("Start show") }
-                    OutlinedButton(onClick = onUnload) { Text("Unload") }
+            if (show.isSequence) {
+                val steps = show.groupedSteps()
+                val index = state.displayedStep()
+                val current = steps.getOrNull(index)
+                if (current != null) {
+                    val (step, cues) = current
+                    itemsIndexed(cues) { n, cue ->
+                        val offset = if (step.fireMode == StepFireMode.STAGGERED) n * step.intervalMs.toLong() else null
+                        StepCue(cue, offset, checks[cue.zone])
+                    }
                 }
-                ShowPhase.STARTING, ShowPhase.COUNTDOWN -> {
-                    Button(onClick = onStop) { Text("Abort") }
+                if (!state.sequenceFiring) {
+                    item { StepActions(vm, index, index >= steps.size, blocked) }
                 }
-                ShowPhase.RUNNING -> {
-                    Button(onClick = onStop) { Text("Stop") }
-                    OutlinedButton(onClick = onPause) { Text("Pause") }
+                steps.getOrNull(index + 1)?.second?.let { next ->
+                    item {
+                        val label = next.firstOrNull()?.let { cueLabel(it) } ?: "No cues"
+                        val more = if (next.size > 1) " +${next.size - 1} more" else ""
+                        Detail("Next step · $label$more")
+                    }
                 }
-                ShowPhase.PAUSED -> {
-                    Button(onClick = onResume, enabled = armed) { Text("Resume") }
-                    OutlinedButton(onClick = onStop) { Text("Stop") }
-                }
-                ShowPhase.LOADING -> OutlinedButton(onClick = onUnload) { Text("Cancel") }
-                ShowPhase.LOAD_ERROR, ShowPhase.COMPLETE -> {
-                    Button(onClick = onReload) { Text("Load again") }
-                    OutlinedButton(onClick = onUnload) { Text("Unload") }
-                }
-                ShowPhase.IDLE -> {}
+                if (connected && switches.known) item { HardwareButton(vm, switches.armed) }
+            }
+            if (show.receivers.isNotEmpty()) {
+                item { HealthSummary(show, state, checks.values) }
+            }
+            items(show.receivers, key = { "rx-$it" }) { ident ->
+                val check = checks[ident]
+                ReceiverRow(
+                    label = show.labelFor(ident), count = show.cuesFor(ident).size,
+                    check = check, sequence = show.isSequence, phase = state.phase, canSwap = canSwap,
+                    onSwap = { replacing = ident },
+                )
+            }
+            items(show.bilusocnZones, key = { "zone-$it" }) { zone ->
+                ReceiverRow(
+                    label = show.labelFor(zone.toString()), count = show.bilusocnCuesFor(zone).size,
+                    check = null, sequence = show.isSequence, phase = state.phase, canSwap = canSwap, transmitOnly = true,
+                    onSwap = { replacing = zone.toString() },
+                )
             }
         }
-        if (state.phase == ShowPhase.LOADED && startBlocked != null) {
-            Text(startBlocked, color = ByhColors.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+        // Always reachable even during long steps or when scrolled into the receiver list.
+        if (live) LiveActions(vm, state, switches.armed)
+    }
+
+    if (confirming) StartDialog(vm, show, blocked, onDismiss = { confirming = false })
+    if (canSwap) replacing?.let { from ->
+        SwapDialog(show, from, onDismiss = { replacing = null }) { to ->
+            vm.swapLoadedReceiver(from, to)
+            replacing = null
         }
     }
 }
 
-private fun remaining(startAt: Long?, now: Long): Long = ((startAt ?: now) - now).coerceAtLeast(0) / 1000
-
-private fun showSummary(show: Show): String = buildString {
-    if (show.isSequence) {
-        append("Manual sequence · ${show.steps.size} steps · ${show.cues.size} cues")
-    } else {
-        append("${show.nativeCues.size} cues · ${show.receivers.size} receivers")
-        if (show.bilusocnCues.isNotEmpty()) append(" · ${show.bilusocnCues.size} 433 MHz")
-        append(" · ${clock((show.durationSec * 1000).toLong())}")
+@Composable
+private fun Timeline(vm: AppViewModel, show: Show, state: ShowState, checks: Collection<ReceiverCheck>) {
+    val phase = state.phase
+    val tone = when (phase) {
+        ShowPhase.LOAD_ERROR -> ByhColors.Danger
+        ShowPhase.LOADING, ShowPhase.PAUSED -> ByhColors.Warn
+        ShowPhase.LOADED, ShowPhase.COMPLETE -> ByhColors.Ok
+        else -> ByhColors.Accent
     }
+    val title = when (phase) {
+        ShowPhase.IDLE -> "Idle"
+        ShowPhase.LOADING -> "Loading · ${checks.count { it.loaded }}/${show.receivers.size}"
+        ShowPhase.LOADED -> "Loaded"
+        ShowPhase.LOAD_ERROR -> "Load failed"
+        ShowPhase.STARTING -> if (show.receivers.isEmpty()) "Starting"
+            else "Starting · ${checks.count { it.ready }}/${show.receivers.size} ready"
+        ShowPhase.COUNTDOWN -> "Countdown"
+        ShowPhase.RUNNING -> "Running"
+        ShowPhase.PAUSED -> "Paused"
+        ShowPhase.COMPLETE -> "Complete"
+    }
+    if (!state.isLive) {
+        Text(title, color = tone, fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
+        Detail("Last cue at ${clock(show.lastCueMs)}")
+        return
+    }
+
+    val now = if (phase == ShowPhase.PAUSED) 0L else vm.now.collectAsStateWithLifecycle().value
+    val countdown = phase == ShowPhase.STARTING || phase == ShowPhase.COUNTDOWN
+    val elapsed = state.elapsedMs(now)
+    val time = if (countdown) {
+        state.startAtMs?.let { "T−${((it - now).coerceAtLeast(0) + 999) / 1000}s" } ?: "—"
+    } else clock(elapsed)
+    Text(title, color = tone, fontWeight = FontWeight.SemiBold)
+    Text(time, color = ByhColors.Text, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 36.sp)
+    if (!countdown) {
+        LinearProgressIndicator(
+            progress = { (elapsed.toFloat() / show.lastCueMs.coerceAtLeast(1)).coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth(), color = tone, trackColor = ByhColors.SurfaceHigh,
+        )
+    }
+    // App exports carry scheduled instants, with no duration or confirmation of individual cues.
+    val next = show.nextCueIndex(elapsed)
+    Detail("Schedule · $next / ${show.cues.size} cues · Last at ${clock(show.lastCueMs)}")
+    show.cues.getOrNull(next)?.let { cue ->
+        val others = show.nextCueIndex(cue.fireTimeMs) - next - 1
+        val more = if (others > 0) " +$others more" else ""
+        Detail("Next at ${clock(cue.fireTimeMs)} · ${cueLabel(cue)}$more", ByhColors.Text)
+    }
+    if (show.bilusocnCues.isNotEmpty()) Detail("433 MHz cues use this phone. Keep the app open.", ByhColors.Warn)
 }
 
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun SequenceBody(
+private fun TimelineActions(
+    vm: AppViewModel,
     show: Show,
-    state: ShowState,
+    phase: ShowPhase,
     blocked: String?,
-    canSwap: Boolean,
-    onFireStep: () -> Unit,
-    onCancelStep: () -> Unit,
-    onJog: (Int) -> Unit,
-    onUnload: () -> Unit,
-    onSwap: (String) -> Unit,
-    armed: Boolean,
-    stepInput: Int,
-    stepListening: Boolean,
-    onBindStep: () -> Unit,
-    onCancelBind: () -> Unit,
-    onClearStep: () -> Unit,
+    connected: Boolean,
+    onStart: () -> Unit,
 ) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        when (phase) {
+            ShowPhase.LOADED -> Button(
+                onClick = onStart, enabled = blocked == null,
+                colors = dangerColors(), modifier = Modifier.weight(1f),
+            ) { Text("Start show") }
+            ShowPhase.LOAD_ERROR, ShowPhase.COMPLETE ->
+                Button(onClick = { vm.session.loadShow(show) }, enabled = connected, modifier = Modifier.weight(1f)) { Text("Load again") }
+            else -> Unit
+        }
+        OutlinedButton(onClick = { vm.session.unloadShow() }) {
+            Text(if (phase == ShowPhase.LOADING) "Cancel load" else "Unload")
+        }
+    }
+    if (phase == ShowPhase.LOADED && blocked != null) Detail(blocked, ByhColors.Warn)
+}
+
+@Composable
+private fun LiveActions(vm: AppViewModel, state: ShowState, armed: Boolean) {
+    Row(
+        Modifier.fillMaxWidth().background(ByhColors.Surface).padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        val button = Modifier.weight(1f).heightIn(min = 52.dp)
+        if (state.sequenceFiring) {
+            Button(onClick = { vm.session.cancelSequenceFire() }, modifier = button, colors = dangerColors()) {
+                Text("Cancel remaining")
+            }
+            OutlinedButton(onClick = { vm.session.unloadShow() }, modifier = button) { Text("Unload") }
+        } else {
+            Button(onClick = { vm.session.stopShow() }, modifier = button, colors = dangerColors()) {
+                Text(if (state.phase == ShowPhase.STARTING || state.phase == ShowPhase.COUNTDOWN) "Abort" else "Stop")
+            }
+            when (state.phase) {
+                ShowPhase.RUNNING ->
+                    OutlinedButton(onClick = { vm.session.pauseShow() }, modifier = button) { Text("Pause") }
+                ShowPhase.PAUSED ->
+                    OutlinedButton(onClick = { vm.session.resumeShow() }, enabled = armed, modifier = button) { Text("Resume") }
+                else -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun StepHeading(show: Show, state: ShowState) {
     val groups = show.groupedSteps()
-    val index = state.sequenceIndex.coerceIn(0, groups.size)
-    val done = index >= groups.size
+    val index = state.displayedStep()
     val current = groups.getOrNull(index)
-    Text(
-        if (done) "All steps fired" else "Step ${index + 1} of ${groups.size}",
-        color = if (done) ByhColors.Ok else ByhColors.Accent,
-        fontWeight = FontWeight.Bold,
-        fontSize = 20.sp,
-    )
+    val label = when {
+        current == null -> "End of sequence"
+        state.sequenceFiring -> "Sending step ${index + 1} of ${groups.size}"
+        else -> "Step ${index + 1} of ${groups.size}"
+    }
+    Text(label, color = ByhColors.Accent, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
     if (current != null) {
         val (step, cues) = current
-        Text(
-            if (step.fireMode == StepFireMode.STAGGERED) "Interval · ${step.intervalMs} ms apart"
-            else "Fire all · together",
-            color = ByhColors.TextDim, fontSize = 13.sp,
-        )
-        Spacer(Modifier.height(8.dp))
-        if (cues.isEmpty()) {
-            Text("This step has no cues.", color = ByhColors.TextDim, fontSize = 13.sp)
-        } else {
-            cues.forEach { cue ->
-                Text(cueLabel(cue), color = ByhColors.Text, fontSize = 14.sp)
-            }
+        val mode = when {
+            cues.isEmpty() -> "No cues in this step"
+            cues.size == 1 -> "1 cue"
+            step.fireMode == StepFireMode.STAGGERED -> "${cues.size} cues · ${step.intervalMs} ms apart"
+            else -> "${cues.size} cues · Together"
         }
-    }
-    state.message?.let {
-        Text(it, color = ByhColors.TextDim, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
-    }
-    Spacer(Modifier.height(10.dp))
-    ReceiverChips(show = show, pending = emptyList(), canSwap = canSwap, onSwap = onSwap, showLoadState = false)
-    Spacer(Modifier.height(12.dp))
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (state.sequenceFiring) {
-            Button(onClick = onCancelStep) { Text("Cancel remaining") }
-        } else if (!done) {
-            Button(
-                onClick = onFireStep,
-                enabled = blocked == null,
-                colors = ButtonDefaults.buttonColors(containerColor = ByhColors.Danger, contentColor = Color.White),
-            ) { Text("Fire step") }
-        }
-        OutlinedButton(onClick = { onJog(-1) }, enabled = index > 0 && !state.sequenceFiring) { Text("Previous") }
-        OutlinedButton(onClick = { onJog(1) }, enabled = !done && !state.sequenceFiring) { Text("Next") }
-        OutlinedButton(onClick = onUnload) { Text("Unload") }
-    }
-    Spacer(Modifier.height(8.dp))
-    when {
-        stepListening -> {
-            Text("Press a button on inputs 5–8", color = ByhColors.Accent, fontSize = 14.sp)
-            TextButton(onClick = onCancelBind) { Text("Cancel") }
-        }
-        stepInput in 5..8 -> {
-            Text("Input $stepInput fires this step", color = ByhColors.Text, fontSize = 14.sp)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = onBindStep, enabled = !armed) { Text("Rebind") }
-                TextButton(onClick = onClearStep) { Text("Clear") }
-            }
-        }
-        else -> {
-            OutlinedButton(onClick = onBindStep, enabled = !armed) { Text("Bind hardware button") }
-        }
-    }
-    if (armed && !stepListening) {
-        Text(
-            "Turn the arm switch off to bind a button",
-            color = ByhColors.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp),
-        )
-    }
-    if (!state.sequenceFiring && !done && blocked != null) {
-        Text(blocked, color = ByhColors.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
-    }
-}
-
-private fun cueLabel(cue: ShowCue): String {
-    val who = if (cue.native) cue.zone else "Zone ${cue.zone}"
-    val name = if (cue.name.isBlank()) "" else " · ${cue.name}"
-    return "$who · cue ${cue.target}$name"
-}
-
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-@Composable
-private fun ReceiverChips(
-    show: Show,
-    pending: List<String>,
-    canSwap: Boolean,
-    onSwap: (String) -> Unit,
-    showLoadState: Boolean = true,
-) {
-    val chips = buildList {
-        for (ident in show.receivers) add(Triple(ident, ident, show.cuesFor(ident).size))
-        for (zone in show.bilusocnZones) add(Triple(zone.toString(), "Zone $zone", show.bilusocnCuesFor(zone).size))
-    }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        for ((id, label, count) in chips) {
-            val loaded = id !in pending
-            Row(
-                Modifier
-                    .background(ByhColors.SurfaceHigh, RoundedCornerShape(6.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (showLoadState && id.toIntOrNull() == null) {
-                    Box(Modifier.size(8.dp).background(if (loaded) ByhColors.Ok else ByhColors.Warn, CircleShape))
-                    Spacer(Modifier.width(6.dp))
-                }
-                Text("$label · $count", color = ByhColors.Text, fontSize = 12.sp)
-                if (canSwap) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "Swap",
-                        color = ByhColors.Accent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clickable { onSwap(id) },
-                    )
-                }
-            }
-        }
+        Detail(mode)
     }
 }
 
 @Composable
-private fun ShowRow(show: Show, isActive: Boolean, canLoad: Boolean, onLoad: () -> Unit, onDelete: () -> Unit) {
+private fun StepCue(cue: ShowCue, offsetMs: Long?, check: ReceiverCheck?) {
+    val (status, color) = when {
+        !cue.native -> "433 MHz" to ByhColors.TextDim
+        check == null -> "Checking" to ByhColors.TextDim
+        !check.online -> "Offline" to ByhColors.Danger
+        cue.target in check.unavailable -> "Unavailable" to ByhColors.Danger
+        cue.target in check.open -> "Open" to ByhColors.Warn
+        cue.target in check.unknown -> "Unknown" to ByhColors.TextDim
+        else -> "Connected" to ByhColors.Ok
+    }
     Row(
-        Modifier
-            .fillMaxWidth()
-            .background(ByhColors.Surface, RoundedCornerShape(10.dp))
-            .border(1.dp, if (isActive) ByhColors.Accent else ByhColors.Outline, RoundedCornerShape(10.dp))
-            .clickable(enabled = canLoad && !isActive, onClick = onLoad)
-            .padding(12.dp),
+        Modifier.fillMaxWidth().background(ByhColors.Surface, RoundedCornerShape(10.dp)).padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            if (cue.name.isNotBlank()) Text(cue.name, color = ByhColors.Text, fontWeight = FontWeight.Medium)
+            val offset = if (offsetMs != null) " · +$offsetMs ms" else ""
+            Detail("${cue.destination()} · Cue ${cue.target}$offset")
+        }
+        Detail(status, color)
+    }
+}
+
+@Composable
+private fun StepActions(vm: AppViewModel, index: Int, done: Boolean, blocked: String?) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (!done) {
+            Button(
+                onClick = { vm.session.fireSequenceStep() }, enabled = blocked == null,
+                colors = dangerColors(), modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+            ) { Text("Fire step ${index + 1}") }
+            if (blocked != null) Detail(blocked, ByhColors.Warn)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            val padding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+            OutlinedButton(onClick = { vm.session.jogSequence(-1) }, enabled = index > 0, modifier = Modifier.weight(1f), contentPadding = padding) {
+                Text("Previous")
+            }
+            OutlinedButton(onClick = { vm.session.jogSequence(1) }, enabled = !done, modifier = Modifier.weight(1f), contentPadding = padding) {
+                Text("Next")
+            }
+            TextButton(onClick = { vm.session.unloadShow() }) { Text("Unload") }
+        }
+    }
+}
+
+@Composable
+private fun HardwareButton(vm: AppViewModel, armed: Boolean) {
+    val input by vm.session.stepInput.collectAsStateWithLifecycle()
+    val listening by vm.session.stepListen.collectAsStateWithLifecycle()
+    Column {
+        when {
+            listening -> {
+                Text("Press a button on inputs 5–8", color = ByhColors.Accent)
+                TextButton(onClick = { vm.session.cancelStepButtonBind() }) { Text("Cancel") }
+            }
+            input in 5..8 -> {
+                Text("Input $input fires steps", color = ByhColors.Text)
+                Row {
+                    TextButton(onClick = { vm.session.beginStepButtonBind() }, enabled = !armed) { Text("Rebind") }
+                    TextButton(onClick = { vm.session.clearStepButton() }) { Text("Clear") }
+                }
+            }
+            else -> OutlinedButton(onClick = { vm.session.beginStepButtonBind() }, enabled = !armed) {
+                Text("Bind hardware button")
+            }
+        }
+        if (armed && !listening) Detail("Turn the arm switch off to bind a button")
+    }
+}
+
+@Composable
+private fun HealthSummary(show: Show, state: ShowState, checks: Collection<ReceiverCheck>) {
+    val total = show.receivers.size
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Receiver checks", color = ByhColors.Text, fontWeight = FontWeight.SemiBold)
+        if (checks.isEmpty()) {
+            Detail("Checking…")
+            return@Column
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Metric("Online", checks.count { it.online }, total, Modifier.weight(1f))
+            Metric("Continuity", checks.sumOf { it.connectedOutputs }, checks.sumOf { it.outputs }, Modifier.weight(1f))
+        }
+        if (!show.isSequence) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Metric("Loaded", checks.count { it.loaded }, total, Modifier.weight(1f))
+                when (state.phase) {
+                    ShowPhase.RUNNING -> Metric("Playing", checks.count { it.playback == Playback.PLAYING }, total, Modifier.weight(1f))
+                    ShowPhase.PAUSED -> Metric("Paused", checks.count { it.playback == Playback.PAUSED }, total, Modifier.weight(1f))
+                    else -> Metric("Start ready", if (state.isLive) checks.count { it.ready } else null, total, Modifier.weight(1f))
+                }
+            }
+            if ((state.phase == ShowPhase.RUNNING || state.phase == ShowPhase.PAUSED) && checks.any { it.playback == null })
+                Detail("Some receivers have no playback report.")
+        }
+    }
+}
+
+@Composable
+private fun Metric(label: String, count: Int?, total: Int, modifier: Modifier) {
+    val warning = count != null && count < total
+    Column(modifier.background(ByhColors.Surface, RoundedCornerShape(10.dp)).padding(12.dp)) {
+        Detail(label)
+        Text(
+            if (count == null) "—" else "$count / $total",
+            color = if (warning) ByhColors.Warn else ByhColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 19.sp,
+        )
+    }
+}
+
+@Composable
+private fun ReceiverRow(
+    label: String,
+    count: Int,
+    check: ReceiverCheck?,
+    sequence: Boolean,
+    phase: ShowPhase,
+    canSwap: Boolean,
+    transmitOnly: Boolean = false,
+    onSwap: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().background(ByhColors.Surface, RoundedCornerShape(10.dp)).padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(show.name, color = ByhColors.Text, fontWeight = FontWeight.Medium)
-            Text(
-                if (show.isSequence) showSummary(show) else buildString {
-                    append("${show.nativeCues.size} cues")
-                    if (show.receivers.isNotEmpty()) append(" · ${show.receivers.joinToString()}")
-                    if (show.bilusocnCues.isNotEmpty()) {
-                        append(" · ${show.bilusocnZones.joinToString { "Z$it" }}")
-                    }
-                },
-                color = ByhColors.TextDim, fontSize = 12.sp, maxLines = 2,
-            )
+            Text(label, color = ByhColors.Text, fontWeight = FontWeight.SemiBold)
+            val status = when {
+                transmitOnly -> "433 MHz · Transmit only"
+                check == null -> "Checking"
+                !check.online -> "Offline"
+                sequence -> "Online"
+                phase == ShowPhase.RUNNING || phase == ShowPhase.PAUSED -> when (check.playback) {
+                    Playback.PLAYING -> "Playing"
+                    Playback.PAUSED -> "Paused"
+                    Playback.IDLE -> "Idle"
+                    null -> "No playback report"
+                }
+                !check.loaded -> "Load unconfirmed"
+                check.ready && (phase == ShowPhase.STARTING || phase == ShowPhase.COUNTDOWN) -> "Start ready"
+                else -> "Loaded"
+            }
+            val warning = check != null && (!check.online || (!sequence && !check.loaded))
+            val battery = check?.battery?.let { " · $it%" }.orEmpty()
+            Detail("$count ${if (count == 1) "cue" else "cues"} · $status$battery", if (warning) ByhColors.Warn else ByhColors.TextDim)
+            if (check?.online == true) {
+                if ((check.battery ?: 100) < 20) Detail("Low battery", ByhColors.Warn)
+                if (check.unavailable.isNotEmpty()) Detail("Unavailable · ${check.unavailable.joinToString()}", ByhColors.Danger)
+                if (check.open.isNotEmpty()) Detail("Open · ${check.open.joinToString()}", ByhColors.Warn)
+                if (check.unknown.isNotEmpty()) Detail("No reading · ${check.unknown.joinToString()}")
+            }
         }
-        if (!isActive) {
-            TextButton(onClick = onLoad, enabled = canLoad) { Text("Load") }
-        }
-        IconButton(onClick = onDelete, enabled = !isActive) {
-            Icon(Icons.Filled.Delete, contentDescription = "Delete", tint = ByhColors.TextDim)
-        }
+        if (canSwap) TextButton(onClick = onSwap) { Text("Swap") }
     }
+}
+
+@Composable
+private fun StartDialog(vm: AppViewModel, show: Show, blocked: String?, onDismiss: () -> Unit) {
+    val now by vm.now.collectAsStateWithLifecycle()
+    val issues = remember(now) { vm.session.precheck() }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Start show?") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(show.name, fontWeight = FontWeight.SemiBold)
+                Text("The countdown lasts 25 seconds. Keep the physical arm switch on. Turning it off stops the show.")
+                if (show.bilusocnCues.isNotEmpty()) Text("433 MHz cues use this phone. Keep the app open.")
+                if (blocked != null) Text(blocked, color = ByhColors.Warn)
+                if (issues.isNotEmpty()) {
+                    Text("Pre-start check", color = ByhColors.Warn, fontWeight = FontWeight.SemiBold)
+                    issues.forEach { Text("• $it", color = ByhColors.Warn, fontSize = 14.sp) }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onDismiss()
+                    vm.session.startShow()
+                },
+                enabled = blocked == null, colors = dangerColors(),
+            ) { Text(if (issues.isEmpty()) "Start" else "Start anyway") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun SwapDialog(show: Show, from: String, onDismiss: () -> Unit, onSwap: (String) -> Unit) {
+    var to by remember(from) { mutableStateOf("") }
+    val label = show.labelFor(from)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Replace $label") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    when {
+                        show.isSequence -> "All cues for $label move to the new receiver. Sequence steps stay on this phone."
+                        from.toIntOrNull() == null -> "The show reloads and $label is reset. All its cues move to the new receiver."
+                        else -> "The show reloads. All cues for $label move to the new receiver."
+                    },
+                )
+                OutlinedTextField(
+                    value = to, onValueChange = { to = it },
+                    label = { Text("New receiver") }, placeholder = { Text("RX12 or a zone number") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = { Button(onClick = { onSwap(to) }, enabled = to.isNotBlank()) { Text("Swap") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun Detail(text: String, color: Color = ByhColors.TextDim) {
+    Text(text, color = color, fontSize = 14.sp, lineHeight = 19.sp)
+}
+
+@Composable
+private fun dangerColors() = ButtonDefaults.buttonColors(containerColor = ByhColors.Danger, contentColor = Color.Black)
+
+private fun Show.labelFor(id: String): String {
+    val label = if (id.toIntOrNull() == null) id else "Zone $id"
+    return receiverLabels[id]?.takeIf { it.isNotBlank() && it != id }?.let { "$it · $label" } ?: label
+}
+
+private fun ShowCue.destination() = if (native) zone else "Zone $zone"
+
+private fun cueLabel(cue: ShowCue): String {
+    val name = if (cue.name.isBlank()) "" else " · ${cue.name}"
+    return "${cue.destination()} · Cue ${cue.target}$name"
 }

@@ -134,7 +134,6 @@ function EffectFields({ item, shell, onChange, onSave }) {
           <Button type="button" size="sm" variant="ghost" onClick={() => downloadJSON(sectionSetFor(item), filename + ".sections")}>
             Export section set
           </Button>}
-        {custom && <Button type="button" size="sm" variant="ghost" onClick={() => commit(null)}>Use automatic</Button>}
       </div>
       {error && <p role="alert" className="text-xs text-danger">{error}</p>}
       {!!choices.length && (

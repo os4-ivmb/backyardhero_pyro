@@ -167,11 +167,16 @@ class HubClient(private val scope: CoroutineScope) : DongleLink {
         return null
     }
 
+    // Discovery polls repeatedly while the library is open. Reuse the client
+    // for that Wi-Fi network, never a pool belonging to another network.
+    private val probeRequest = Request.Builder().url("http://${HubDefaults.HOST}:${HubDefaults.PORT}/api/info").build()
+    private var probeClient: Pair<Network, OkHttpClient>? = null
+
     private suspend fun probe(network: Network): HubInfo? = withContext(Dispatchers.IO) {
-        val client = httpFor(network, connectTimeoutMs = 1500, readTimeoutMs = 2000)
-        val req = Request.Builder().url("http://${HubDefaults.HOST}:${HubDefaults.PORT}/api/info").build()
+        val client = probeClient?.takeIf { it.first == network }?.second
+            ?: httpFor(network, connectTimeoutMs = 1500, readTimeoutMs = 2000).also { probeClient = network to it }
         runCatching {
-            client.newCall(req).execute().use { resp ->
+            client.newCall(probeRequest).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val body = resp.body?.string() ?: return@use null
                 val o = json.parseToJsonElement(body).jsonObject

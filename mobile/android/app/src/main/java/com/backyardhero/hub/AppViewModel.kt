@@ -1,11 +1,11 @@
 package com.backyardhero.hub
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import android.content.Context
 import com.backyardhero.hub.cloud.CloudClient
 import com.backyardhero.hub.cloud.CloudException
 import com.backyardhero.hub.cloud.CloudShowInfo
@@ -22,13 +22,20 @@ import com.backyardhero.hub.show.Show
 import com.backyardhero.hub.show.ShowParseException
 import com.backyardhero.hub.show.ShowParser
 import com.backyardhero.hub.show.ShowStore
+import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -39,10 +46,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val client = ActiveLink(viewModelScope, wifiClient, usbLink)
     val session = HubSession(app, viewModelScope, client)
     private val linkPrefs = app.getSharedPreferences(LINK_PREFS, Context.MODE_PRIVATE)
-    private val showStore = ShowStore(app)
-
-    private val _shows = MutableStateFlow<List<Show>>(emptyList())
-    val shows: StateFlow<List<Show>> = _shows.asStateFlow()
+    private val showStore = ShowStore(File(app.filesDir, "shows"))
+    val shows = showStore.shows
+    private val _libraryMessage = MutableStateFlow<String?>(null)
+    val libraryMessage = _libraryMessage.asStateFlow()
+    private val _replacement = MutableStateFlow<Show?>(null)
+    val replacement = _replacement.asStateFlow()
+    private val _importing = MutableStateFlow(false)
+    val importing = _importing.asStateFlow()
 
     /** The cloud builder account. Shows are downloaded from it into [shows]. */
     val cloud = CloudClient(app)
@@ -59,8 +70,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val cloudDownloading: StateFlow<String?> = _cloudDownloading.asStateFlow()
 
     /** Ticks twice a second so freshness / countdowns redraw. */
-    private val _now = MutableStateFlow(System.currentTimeMillis())
-    val now: StateFlow<Long> = _now.asStateFlow()
+    val now = flow {
+        while (true) {
+            emit(System.currentTimeMillis())
+            delay(500)
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(), System.currentTimeMillis())
+
+    /** Sample display-only telemetry on the freshness clock. Control gates
+     * and acknowledgments always read the session directly. */
+    val displayedReceivers = now.map { session.receivers.value }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(), session.receivers.value)
 
     /** True once a hub connection has succeeded this session. */
     private val _hasConnected = MutableStateFlow(false)
@@ -85,15 +105,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 keepAliveText(link, show, stepInput)
             }.distinctUntilChanged().collect { HubLinkService.sync(app, it) }
         }
-        viewModelScope.launch {
-            while (true) {
-                _now.value = System.currentTimeMillis()
-                delay(500)
-            }
-        }
-        viewModelScope.launch {
-            _shows.value = withContext(Dispatchers.IO) { showStore.list() }
-        }
+        viewModelScope.launch(Dispatchers.IO) { showStore.initialize() }
         if (cloud.account.value != null) refreshCloudShows()
     }
 
@@ -106,7 +118,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         e.message
     }
 
+    private var refreshJob: Job? = null
+    private var downloadJob: Job? = null
+
     fun cloudSignOut() {
+        refreshJob?.cancel()
+        downloadJob?.cancel()
         _cloudShows.value = null
         _cloudError.value = null
         viewModelScope.launch { cloud.signOut() }
@@ -115,7 +132,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshCloudShows() {
         if (_cloudLoading.value) return
         _cloudLoading.value = true
-        viewModelScope.launch {
+        refreshJob = viewModelScope.launch {
             try {
                 _cloudShows.value = cloud.listShows()
                 _cloudError.value = null
@@ -137,19 +154,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _cloudDownloading.value = info.id
-        viewModelScope.launch {
+        downloadJob = viewModelScope.launch {
             try {
                 val row = cloud.fetchShow(info.id)
                 withContext(Dispatchers.IO) {
                     val parsed = ShowParser.parse(row.json, row.info.name)
+                    if (session.show.value.show?.cloudId == row.info.id) {
+                        throw CloudException("Unload the show before updating it")
+                    }
                     showStore.saveCloud(parsed, row.info.id, row.info.updatedAt)
-                    _shows.value = showStore.list()
                 }
                 // The row may be newer than the list it was picked from.
                 _cloudShows.value = _cloudShows.value?.map { if (it.id == row.info.id) row.info else it }
                 _cloudError.value = null
             } catch (e: CloudException) {
                 _cloudError.value = e.message
+            } catch (_: IOException) {
+                _cloudError.value = "Couldn’t save the show on this phone"
             } catch (e: ShowParseException) {
                 _cloudError.value = "${info.name}: ${e.message}"
             } finally {
@@ -177,39 +198,92 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Returns an error message, or null on success. */
-    suspend fun importShow(uri: Uri): String? = withContext(Dispatchers.IO) {
-        val ctx = getApplication<Application>()
-        val name = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-            ?.substringBeforeLast('.')
-            ?: "Imported show"
-        val text = runCatching {
-            ctx.contentResolver.openInputStream(uri)?.use { it.readBytes().decodeToString() }
-        }.getOrNull() ?: return@withContext "Couldn't read the file"
-        try {
-            val show = ShowParser.parse(text, name)
-            showStore.save(show)
-            _shows.value = showStore.list()
-            null
-        } catch (e: ShowParseException) {
-            e.message
+    fun clearLibraryMessage() { _libraryMessage.value = null }
+
+    fun importShow(uri: Uri) {
+        if (_importing.value || _replacement.value != null) return
+        _importing.value = true
+        clearLibraryMessage()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val resolver = getApplication<Application>().contentResolver
+                val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                    ?.substringBeforeLast('.') ?: "Imported show"
+                val text = resolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
+                    val buffer = CharArray(8192)
+                    buildString {
+                        while (true) {
+                            val n = reader.read(buffer)
+                            if (n < 0) break
+                            if (length + n > MAX_IMPORT_CHARS) {
+                                throw ShowParseException("File too large. Use Export to app on the host.")
+                            }
+                            append(buffer, 0, n)
+                        }
+                    }
+                } ?: throw IOException()
+                val show = ShowParser.parse(text, name)
+                showStore.initialize()
+                if (shows.value.any { it.storeKey == show.storeKey }) {
+                    _replacement.value = show
+                } else {
+                    showStore.save(show)
+                    _libraryMessage.value = "Imported ${show.name}"
+                }
+            } catch (e: ShowParseException) {
+                _libraryMessage.value = "Import failed. ${e.message}"
+            } catch (_: IOException) {
+                _libraryMessage.value = "Couldn’t read or save this file"
+            } catch (_: SecurityException) {
+                _libraryMessage.value = "Access denied. Select the file again."
+            } finally {
+                _importing.value = false
+            }
         }
     }
 
-    /** Remap every cue on the loaded show from [from] to [to], and save it. */
+    fun resolveImport(replace: Boolean) {
+        val show = _replacement.value ?: return
+        _replacement.value = null
+        if (replace) changeLibrary(show) {
+            showStore.save(show)
+            _libraryMessage.value = "Replaced the local copy with ${show.name}"
+        }
+    }
+
+    fun loadFromLibrary(show: Show) {
+        // The link or the selected cloud revision can change while previewing.
+        if (client.state.value !is LinkState.Connected || session.show.value.show != null ||
+            shows.value.none { it === show } || (show.cloudId != null && show.cloudId == _cloudDownloading.value)
+        ) return
+        session.loadShow(show)
+    }
+
     fun swapLoadedReceiver(from: String, to: String) {
         val updated = session.swapLoadedReceiver(from, to) ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            showStore.save(updated)
-            _shows.value = showStore.list()
+            try {
+                showStore.save(updated)
+            } catch (_: IOException) {
+                _libraryMessage.value = "The receiver change could not be saved on this phone"
+            }
         }
     }
 
-    fun deleteShow(show: Show) {
+    fun deleteShow(show: Show) = changeLibrary(show) { showStore.delete(show) }
+
+    private fun changeLibrary(show: Show, change: () -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            showStore.delete(show)
-            _shows.value = showStore.list()
+            if (session.show.value.show?.storeKey == show.storeKey) {
+                _libraryMessage.value = "Unload the show first"
+                return@launch
+            }
+            try {
+                change()
+            } catch (_: IOException) {
+                _libraryMessage.value = "Couldn’t update the library on this phone"
+            }
         }
     }
 
@@ -236,6 +310,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        private const val MAX_IMPORT_CHARS = 8 * 1024 * 1024
         private const val LINK_PREFS = "hub_link"
         private const val KEY_LINK_MODE = "mode"
     }

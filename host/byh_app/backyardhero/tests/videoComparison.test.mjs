@@ -2,6 +2,45 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createVideoSync, videoInRange, videoReference, withVideoOffset } from "../src/util/simulation/video.js";
 import { hasSavedRender } from "../src/util/simulation/effects.js";
+import { audioPeaks, waveformColumns } from "../src/util/simulation/waveform.js";
+
+test("the file waveform captures both channels, short sounds and the final partial window", () => {
+  const channels = [new Float32Array(321), new Float32Array(321)];
+  channels[0][159] = -0.5;
+  channels[1][160] = 1;
+  channels[0][320] = 0.25;
+  const data = audioPeaks({
+    sampleRate: 16000, length: 321, duration: 321 / 16000,
+    numberOfChannels: 2, getChannelData: c => channels[c],
+  });
+  assert.equal(data.rate, 100);
+  assert.deepEqual([...data.peaks], [128, 255, 64]);
+  assert.deepEqual(waveformColumns(data, 0, 0.04, 4), [128, 255, 64, null]);
+});
+
+test("waveforms retain peaks on a compressed ruler and leave empty time outside the video", () => {
+  const data = { rate: 100, duration: 0.08, peaks: [0, 30, 75, 155, 45, 0, 85, 0] };
+  assert.deepEqual(waveformColumns(data, 0, 0.08, 2), [155, 85]);
+  assert.deepEqual(waveformColumns(data, -0.02, 0.06, 6), [null, null, 0, 30, 75, 155]);
+  assert.deepEqual(waveformColumns(data, 0.05, 0.04, 4), [0, 85, 0, null]);
+  assert.deepEqual(waveformColumns(data, 0.02, 0.02, 4), [75, 75, 155, 155]);
+  assert.deepEqual(waveformColumns(data, 5, 10, 2), [null, null]);
+});
+
+test("the whole-item waveform follows video nudges and re-zeroing without a second section offset", () => {
+  const item = { youtube_link: "https://youtu.be/M7lc1UVf-VE", youtube_link_start_sec: 4 };
+  const peaks = new Uint8Array(2000);
+  peaks[1360] = 255;
+  const data = { rate: 100, duration: 20, peaks };
+  const peakAt = (offset) => {
+    const ref = videoReference({ ...item, metadata: withVideoOffset(item, offset) });
+    return waveformColumns(data, ref.start + ref.offset, 10, 1000).indexOf(255);
+  };
+  assert.equal(peakAt(4.95), 465);
+  assert.equal(peakAt(5), 460);
+  assert.equal(peakAt(9.6), 0);
+  assert.equal(peakAt(0), 960);
+});
 
 test("video offsets follow the linked video and leave timing and section metadata alone", () => {
   const item = {

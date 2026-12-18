@@ -1,7 +1,7 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import path from 'path';
-import fs from 'fs';
+import { findProfileScript, findPython } from '@/util/profileScripts';
 
 import { getRepo } from '@/data';
 import { caps } from '@/util/profile';
@@ -17,28 +17,6 @@ const execFileAsync = promisify(execFile);
 //   startSec     first-lift time; defaults to the item's youtube_link_start_sec
 //   expected     seed delay in seconds, if the automatic one goes wrong
 //   sensitivity  >1 finds quieter sounds, <1 is stricter (default 1)
-
-const SCRIPT = path.join('fp_gen', 'lift_break_timer.py');
-
-function findScript() {
-  const cwd = process.cwd();
-  const candidates = [
-    ...(process.env.BYH_PYTHINGS_DIR ? [path.join(process.env.BYH_PYTHINGS_DIR, SCRIPT)] : []),
-    path.join('/app/pythings', SCRIPT),
-    path.resolve(cwd, '../../pythings', SCRIPT),
-    path.resolve(cwd, '../../../pythings', SCRIPT),
-    path.resolve(cwd, '../../../../pythings', SCRIPT),
-  ];
-  return candidates.find((p) => fs.existsSync(p));
-}
-
-function findPython(scriptPath) {
-  if (process.env.PYTHON_PATH) return process.env.PYTHON_PATH;
-  // Local dev: prefer fp_gen's own venv (install.sh), which has librosa etc.
-  const venvPython = path.join(path.dirname(scriptPath), 'venv', 'bin', 'python');
-  if (fs.existsSync(venvPython)) return venvPython;
-  return 'python3';
-}
 
 const optionalNumber = (v) => (v === undefined || v === null || v === '' ? undefined : Number(v));
 
@@ -85,7 +63,7 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Sensitivity must be between 0 and 10.' });
   }
 
-  const scriptPath = findScript();
+  const scriptPath = findProfileScript('lift_break_timer.py');
   if (!scriptPath) {
     return res.status(500).json({ error: 'lift_break_timer.py not found. Please check the installation.' });
   }

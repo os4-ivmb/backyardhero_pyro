@@ -1,1 +1,1 @@
-# No custom rules yet; release builds are not minified.
+# USB Serial bundles its driver keep rules in the AAR.

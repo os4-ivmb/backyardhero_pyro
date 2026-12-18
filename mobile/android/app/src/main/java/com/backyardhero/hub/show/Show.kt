@@ -1,6 +1,5 @@
 package com.backyardhero.hub.show
 
-import android.content.Context
 import com.backyardhero.hub.net.bool
 import com.backyardhero.hub.net.int
 import com.backyardhero.hub.net.long
@@ -16,7 +15,12 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import kotlin.math.max
 import kotlin.math.roundToLong
 
@@ -43,6 +47,9 @@ data class ShowCue(
     val native: Boolean,
     /** Set on manual-sequence cues. Cues whose step is missing are not fired. */
     val stepId: String? = null,
+    /** Optional loadout details. Neither changes the schedule. */
+    val itemType: String? = null,
+    val multiple: Int = 1,
 )
 
 data class Show(
@@ -58,26 +65,35 @@ data class Show(
     val cloudId: String? = null,
     /** The cloud copy's updated_at at download time. */
     val cloudUpdatedAt: String? = null,
+    val receiverLabels: Map<String, String> = emptyMap(),
+    /** Slot counts from the host plan, independent of reported hardware capacity. */
+    val plannedSlots: Map<String, Int> = emptyMap(),
 ) {
     /** Unique among stored shows: file imports are keyed by [id], cloud shows by [cloudId]. */
     val storeKey: String get() = cloudId?.let { "cloud-$it" } ?: id.toString()
     val isSequence: Boolean get() = type == ShowType.MANUAL_SEQUENCE
-    val nativeCues: List<ShowCue> get() = cues.filter { it.native }
-    /** 433 MHz cues. Fired live by the phone; they are not loaded into a receiver. */
-    val bilusocnCues: List<ShowCue> get() = cues.filter { !it.native }
-    val bilusocnZones: List<Int>
-        get() = bilusocnCues.mapNotNull { it.zone.toIntOrNull() }.distinct().sorted()
-    val receivers: List<String> get() = nativeCues.map { it.zone }.distinct().sorted()
-    val lastCueMs: Long get() = cues.maxOfOrNull { it.fireTimeMs } ?: 0
-    fun cuesFor(ident: String): List<ShowCue> = nativeCues.filter { it.zone == ident }.sortedBy { it.fireTimeMs }
-    fun bilusocnCuesFor(zone: Int): List<ShowCue> =
-        bilusocnCues.filter { it.zone.toIntOrNull() == zone }.sortedBy { it.fireTimeMs }
-
-    /** Steps in export order, each with the cues that name it, in cue-list order. */
-    fun groupedSteps(): List<Pair<ShowStep, List<ShowCue>>> {
-        val byStep = cues.groupBy { it.stepId }
-        return steps.map { step -> step to (byStep[step.id] ?: emptyList()) }
+    // A Show is a snapshot. Keep indexes on the instance so a copy (e.g. a
+    // receiver swap) gets fresh indexes and clock ticks never re-sort the show.
+    val nativeCues by lazy { cues.filter { it.native } }
+    val bilusocnCues by lazy { cues.filterNot { it.native } }
+    val bilusocnZones by lazy { bilusocnCues.mapNotNull { it.zone.toIntOrNull() }.distinct().sorted() }
+    val receivers by lazy { nativeCues.map { it.zone }.distinct().sorted() }
+    val lastCueMs by lazy { cues.maxOfOrNull { it.fireTimeMs } ?: 0L }
+    private val nativeById by lazy {
+        nativeCues.groupBy { it.zone }.mapValues { (_, rows) -> rows.sortedBy { it.fireTimeMs } }
     }
+    private val radioByZone by lazy {
+        bilusocnCues.groupBy { it.zone.toIntOrNull() }.mapValues { (_, rows) -> rows.sortedBy { it.fireTimeMs } }
+    }
+    fun cuesFor(ident: String): List<ShowCue> = nativeById[ident].orEmpty()
+    fun bilusocnCuesFor(zone: Int): List<ShowCue> = radioByZone[zone].orEmpty()
+
+    private val groups by lazy {
+        val byStep = cues.groupBy { it.stepId }
+        steps.map { step -> step to byStep[step.id].orEmpty() }
+    }
+    /** Steps in export order, each with the cues that name it, in cue-list order. */
+    fun groupedSteps(): List<Pair<ShowStep, List<ShowCue>>> = groups
 }
 
 class ShowParseException(message: String) : Exception(message)
@@ -93,6 +109,10 @@ object ShowParser {
         val root = runCatching { json.parseToJsonElement(text) }.getOrElse {
             throw ShowParseException("Not a JSON file")
         }
+        return parseRoot(root, fallbackName)
+    }
+
+    internal fun parseRoot(root: JsonElement, fallbackName: String): Show {
         val row: JsonObject? = when (root) {
             is JsonObject -> (root["show"] as? JsonObject) ?: root
             else -> null
@@ -113,25 +133,40 @@ object ShowParser {
     }
 
     private fun parseAppExport(row: JsonObject, fallbackName: String): Show {
-        val type = if (row.str("type") == "manual_sequence") ShowType.MANUAL_SEQUENCE else ShowType.TIMELINE
+        if (row.str("format") == "byh-app-show" && row["version"] != null && row.int("version") != 1) {
+            throw ShowParseException("Unsupported show version")
+        }
+        val type = when (row.str("type")) {
+            "manual_sequence" -> ShowType.MANUAL_SEQUENCE
+            "timeline", null -> ShowType.TIMELINE
+            else -> throw ShowParseException("Unsupported show type")
+        }
         val steps = (row["steps"] as? JsonArray)?.mapNotNull { stepFrom(it) } ?: emptyList()
-        val cues = (row["cues"] as? JsonArray)?.mapNotNull { el ->
-            val o = el as? JsonObject ?: return@mapNotNull null
+        // A phone export is already a resolved plan. Never silently discard
+        // a corrupt row or substitute an immediate time for a missing one.
+        val cues = (row["cues"] as? JsonArray)?.mapIndexed { i, el ->
+            fun invalid(): Nothing = throw ShowParseException("Invalid cue ${i + 1} in show file")
+            val o = el as? JsonObject ?: invalid()
             val zone = o.str("zone")?.trim().orEmpty()
-            val target = o.int("target") ?: return@mapNotNull null
-            if (zone.isEmpty() || target < 1) return@mapNotNull null
+            val target = o.int("target") ?: invalid()
+            if (zone.isEmpty() || target < 1 || num(o["target"]) != target.toDouble()) invalid()
+            val time = o.long("timeMs") ?: o.long("t")
+            if (time == null && type == ShowType.TIMELINE) invalid()
             val native = when (o.str("kind")) {
                 "bilusocn" -> false
                 "native" -> true
-                else -> o.bool("native") ?: (zone.toIntOrNull() == null)
+                null -> o.bool("native") ?: (zone.toIntOrNull() == null)
+                else -> invalid()
             }
             ShowCue(
-                fireTimeMs = max(1L, o.long("timeMs") ?: o.long("t") ?: 1L),
+                fireTimeMs = max(1L, time ?: 1L),
                 zone = zone,
                 target = target,
                 name = o.str("name") ?: "",
                 native = native,
                 stepId = o.str("stepId"),
+                itemType = o.str("type"),
+                multiple = (o.int("multiple") ?: 1).coerceAtLeast(1),
             )
         } ?: throw ShowParseException("Export has no cues")
         return finish(row, fallbackName, cues, type, steps, keepOrder = type == ShowType.MANUAL_SEQUENCE)
@@ -150,6 +185,12 @@ object ShowParser {
         if (type == ShowType.MANUAL_SEQUENCE && steps.isEmpty()) {
             throw ShowParseException("This sequence has no steps")
         }
+        if (type == ShowType.MANUAL_SEQUENCE && steps.distinctBy { it.id }.size != steps.size) {
+            throw ShowParseException("This sequence has duplicate step IDs")
+        }
+        if (cues.any { it.zone.any { ch -> ch.isWhitespace() || ch.isISOControl() } }) {
+            throw ShowParseException("Invalid receiver identifier")
+        }
         val id = row?.int("id") ?: (fallbackName.hashCode() and 0x7FFF).coerceAtLeast(1)
         if (id !in 1..65535) throw ShowParseException("Show id $id doesn't fit the receivers' 16-bit show id")
         val tooMany = cues.filter { it.native }.groupingBy { it.zone }.eachCount().filterValues { it > 255 }
@@ -158,6 +199,15 @@ object ShowParser {
         }
         val duration = row?.let { num(it["durationSec"]) ?: num(it["duration"]) }
             ?: (cues.maxOf { it.fireTimeMs } / 1000.0)
+        val labels = mutableMapOf<String, String>()
+        val slots = mutableMapOf<String, Int>()
+        val entries = row?.get("show_receivers") ?: row?.get("showReceivers")
+        entries?.let(::asArray)?.forEach { entry ->
+            val obj = entry as? JsonObject ?: return@forEach
+            val key = obj.str("id") ?: return@forEach
+            obj.str("label")?.trim()?.takeIf { it.isNotBlank() }?.let { labels[key] = it }
+            obj.int("cues")?.takeIf { it in 1..128 }?.let { slots[key] = it }
+        }
         return Show(
             id = id,
             name = row?.str("name")?.takeIf { it.isNotBlank() } ?: fallbackName,
@@ -166,6 +216,8 @@ object ShowParser {
             importedAt = System.currentTimeMillis(),
             type = type,
             steps = steps,
+            receiverLabels = labels,
+            plannedSlots = slots,
         )
     }
 
@@ -189,6 +241,8 @@ object ShowParser {
             name = o.str("name") ?: "",
             native = native,
             stepId = o.str("stepId"),
+            itemType = o.str("type"),
+            multiple = (o.int("multiple") ?: 1).coerceAtLeast(1),
         )
     }
 
@@ -244,7 +298,8 @@ object ShowParser {
         else -> null
     }
 
-    private fun num(e: JsonElement?): Double? = (e as? JsonPrimitive)?.content?.toDoubleOrNull()
+    private fun num(e: JsonElement?): Double? =
+        (e as? JsonPrimitive)?.content?.toDoubleOrNull()?.takeIf { it.isFinite() }
 }
 
 /**
@@ -266,25 +321,51 @@ fun Show.swapZone(from: String, toRaw: String): Pair<Show, String?> {
     }
     val tooMany = remapped.filter { it.native }.groupingBy { it.zone }.eachCount().filterValues { it > 255 }
     if (tooMany.isNotEmpty()) return this to "${tooMany.keys.joinToString()} would have more than 255 cues"
-    return copy(cues = remapped) to null
+    fun <T> Map<String, T>.moved(): Map<String, T> {
+        val original = get(from) ?: return this
+        return if (dest in this) this - from else (this - from) + (dest to original)
+    }
+    return copy(cues = remapped, receiverLabels = receiverLabels.moved(), plannedSlots = plannedSlots.moved()) to null
 }
 
 /** Imported shows, one JSON file each in the app's private storage. */
-class ShowStore(context: Context) {
-    private val dir = File(context.filesDir, "shows").apply { mkdirs() }
+class ShowStore(private val dir: File) {
     private val json = Json { prettyPrint = false }
+    private val _shows = MutableStateFlow<List<Show>>(emptyList())
+    val shows = _shows.asStateFlow()
+    private var initialized = false
 
-    fun list(): List<Show> = dir.listFiles { f -> f.extension == "json" }
-        ?.mapNotNull { f -> runCatching { decode(f.readText()) }.getOrNull() }
-        ?.sortedByDescending { it.importedAt }
-        ?: emptyList()
-
-    fun save(show: Show) {
-        File(dir, "${show.storeKey}.json").writeText(encode(show))
+    // Called on IO. Serialize disk changes and publish only after a successful
+    // rename. An import or download needn't decode every other show again.
+    @Synchronized
+    fun initialize() {
+        if (initialized) return
+        _shows.value = dir.listFiles { f -> f.extension == "json" }
+            ?.mapNotNull { f -> runCatching { decode(f.readText()) }.getOrNull() }
+            ?.sortedByDescending { it.importedAt }.orEmpty()
+        initialized = true
     }
 
+    @Synchronized
+    fun save(show: Show) {
+        initialize()
+        if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Cannot create show library")
+        val file = File(dir, "${show.storeKey}.json")
+        val temp = File(dir, "${show.storeKey}.tmp")
+        try {
+            temp.writeText(encode(show))
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            temp.delete()
+        }
+        _shows.value = (_shows.value.filterNot { it.storeKey == show.storeKey } + show).sortedByDescending { it.importedAt }
+    }
+
+    @Synchronized
     fun delete(show: Show) {
-        File(dir, "${show.storeKey}.json").delete()
+        initialize()
+        if (!File(dir, "${show.storeKey}.json").delete()) throw IOException("Cannot delete show")
+        _shows.value = _shows.value.filterNot { it.storeKey == show.storeKey }
     }
 
     /**
@@ -294,8 +375,10 @@ class ShowStore(context: Context) {
      * a receiver that reports the id of a show counts as loaded, so reusing
      * the id after an edit would leave the old cues in place.
      */
+    @Synchronized
     fun saveCloud(parsed: Show, cloudId: String, updatedAt: String): Show {
-        val taken = list().map { it.id }.toSet()
+        initialize()
+        val taken = _shows.value.map { it.id }.toSet()
         val show = parsed.copy(
             id = cloudShowId(cloudId, updatedAt, taken),
             cloudId = cloudId,
@@ -315,6 +398,13 @@ class ShowStore(context: Context) {
         if (s.cloudId != null) put("cloudId", s.cloudId)
         if (s.cloudUpdatedAt != null) put("cloudUpdatedAt", s.cloudUpdatedAt)
         put("type", if (s.isSequence) "manual_sequence" else "timeline")
+        put("showReceivers", buildJsonArray {
+            for (zone in s.receiverLabels.keys + s.plannedSlots.keys) add(buildJsonObject {
+                put("id", zone)
+                s.receiverLabels[zone]?.let { put("label", it) }
+                s.plannedSlots[zone]?.let { put("cues", it) }
+            })
+        })
         put("cues", buildJsonArray {
             for (c in s.cues) add(buildJsonObject {
                 put("timeMs", c.fireTimeMs)
@@ -322,6 +412,8 @@ class ShowStore(context: Context) {
                 put("target", c.target)
                 put("name", c.name)
                 put("kind", if (c.native) "native" else "bilusocn")
+                if (c.itemType != null) put("type", c.itemType)
+                if (c.multiple > 1) put("multiple", c.multiple)
                 if (c.stepId != null) put("stepId", c.stepId)
             })
         })
@@ -336,11 +428,12 @@ class ShowStore(context: Context) {
         }
     }.toString()
 
-    private fun decode(text: String): Show = ShowParser.parse(text, "Show").let { parsed ->
+    private fun decode(text: String): Show {
         // parse() stamps importedAt as "now". Keep the stored time.
         val o = json.parseToJsonElement(text).jsonObject
+        val parsed = ShowParser.parseRoot(o, "Show")
         val at = (o["importedAt"] as? JsonPrimitive)?.content?.toLongOrNull() ?: parsed.importedAt
-        parsed.copy(
+        return parsed.copy(
             importedAt = at,
             cloudId = (o["cloudId"] as? JsonPrimitive)?.content,
             cloudUpdatedAt = (o["cloudUpdatedAt"] as? JsonPrimitive)?.content,

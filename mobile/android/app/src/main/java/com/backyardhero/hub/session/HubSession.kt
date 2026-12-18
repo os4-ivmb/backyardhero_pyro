@@ -28,6 +28,11 @@ import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -143,11 +148,11 @@ data class ShowState(
     val sequenceFiring: Boolean = false,
 ) {
     val hasShowLoaded: Boolean
-        get() = show != null && phase in setOf(
-            ShowPhase.LOADING, ShowPhase.LOADED, ShowPhase.STARTING, ShowPhase.COUNTDOWN,
-            ShowPhase.RUNNING, ShowPhase.PAUSED, ShowPhase.COMPLETE,
-        )
-    val isLive: Boolean get() = phase in setOf(ShowPhase.STARTING, ShowPhase.COUNTDOWN, ShowPhase.RUNNING, ShowPhase.PAUSED)
+        get() = show != null && phase != ShowPhase.IDLE && phase != ShowPhase.LOAD_ERROR
+    val isLive: Boolean get() = when (phase) {
+        ShowPhase.STARTING, ShowPhase.COUNTDOWN, ShowPhase.RUNNING, ShowPhase.PAUSED -> true
+        else -> false
+    }
 }
 
 data class LogLine(val atMs: Long, val outbound: Boolean, val text: String)
@@ -212,8 +217,13 @@ class HubSession(
     )
     val ledBrightness: StateFlow<Int> = _ledBrightness.asStateFlow()
 
-    private val _log = MutableStateFlow<List<LogLine>>(emptyList())
-    val log: StateFlow<List<LogLine>> = _log.asStateFlow()
+    private val history = LogHistory()
+    private val logChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    // Coalesce bursts for the log viewer only. No list copies while it is closed.
+    val log = logChanges.onStart { emit(Unit) }.conflate().map {
+        delay(120)
+        history.snapshot()
+    }.stateIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), emptyList())
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 32)
     /** Short user-facing notices (toasts / snackbars). */
@@ -262,6 +272,9 @@ class HubSession(
     private fun onDisconnected() {
         failPendingAcks()
         _switches.value = Switches()
+        _wifi.value = null
+        auxKnown = false
+        cancelStepButtonBind()
         _dongle.update { it.copy(lastTickPhoneMs = null) }
     }
 
@@ -361,7 +374,16 @@ class HubSession(
                 }
             }
             is Inbound.OtherJson -> appendLog(LogLine(now, false, line))
-            is Inbound.Ack -> onAck(msg.seq, msg.result)
+            is Inbound.Ack -> {
+                onAck(msg.seq, msg.result)
+                val issue = when (msg.result) {
+                    0 -> "not delivered"
+                    2 -> "dropped (queue full)"
+                    3 -> "rejected"
+                    else -> null
+                }
+                if (issue != null) appendLog(LogLine(now, false, "WARN Command #${msg.seq} $issue"))
+            }
         }
         afterStateChange(now)
     }
@@ -380,11 +402,28 @@ class HubSession(
             queueMax = tick.queueMax,
             avgLatencyMs = tick.avgLatencyMs,
         )
-        for (r in tick.receivers) mergeReceiver(r, now, seenNow = false, fromTick = true)
+        // Publish one consistent snapshot per tick instead of copying and
+        // publishing the entire receiver table once per receiver.
+        if (tick.receivers.isNotEmpty()) _receivers.update { current ->
+            val next = current.toMutableMap()
+            for (r in tick.receivers) {
+                if (r.ident.isNotBlank()) next[r.ident] = merged(next[r.ident], r, now, false, true)
+            }
+            next
+        }
     }
 
     private fun mergeReceiver(u: ReceiverUpdate, now: Long, seenNow: Boolean, fromTick: Boolean) {
         if (u.ident.isBlank()) return
+        _receivers.update { map ->
+            val next = merged(map[u.ident], u, now, seenNow, fromTick)
+            if (next == map[u.ident]) map else map + (u.ident to next)
+        }
+    }
+
+    private fun merged(
+        previous: ReceiverState?, u: ReceiverUpdate, now: Long, seenNow: Boolean, fromTick: Boolean,
+    ): ReceiverState {
         val offset = dongleClockOffset
         val seen: Long? = when {
             seenNow -> now
@@ -394,30 +433,27 @@ class HubSession(
                 (u.lastMessageDongleMs + offset).coerceAtMost(now)
             else -> null
         }
-        _receivers.update { map ->
-            val old = map[u.ident] ?: ReceiverState(ident = u.ident)
-            val merged = old.copy(
-                node = u.node ?: old.node,
-                battery = u.battery ?: old.battery,
-                showId = u.showId ?: old.showId,
-                loadComplete = u.loadComplete ?: old.loadComplete,
-                startReady = u.startReady ?: old.startReady,
-                lastSeenMs = maxOfNullable(old.lastSeenMs, seen),
-                latencyMs = u.latencyMs ?: old.latencyMs,
-                successPct = u.successPct ?: old.successPct,
-                fw = u.fw ?: old.fw,
-                boardVersion = u.boardVersion ?: old.boardVersion,
-                numBoards = u.numBoards ?: old.numBoards,
-                noBoardsDetected = u.noBoardsDetected ?: old.noBoardsDetected,
-                cuesAvailable = u.cuesAvailable ?: old.cuesAvailable,
-                fireDurationMs = u.fireDurationMs ?: old.fireDurationMs,
-                continuity = u.continuity ?: old.continuity,
-                stateFlags = u.stateFlags ?: old.stateFlags,
-                retryAvgX10 = u.retryAvgX10 ?: old.retryAvgX10,
-                rxCaps = u.rxCaps ?: old.rxCaps,
-            )
-            map + (u.ident to merged)
-        }
+        val old = previous ?: ReceiverState(ident = u.ident)
+        return old.copy(
+            node = u.node ?: old.node,
+            battery = u.battery ?: old.battery,
+            showId = u.showId ?: old.showId,
+            loadComplete = u.loadComplete ?: old.loadComplete,
+            startReady = u.startReady ?: old.startReady,
+            lastSeenMs = maxOfNullable(old.lastSeenMs, seen),
+            latencyMs = u.latencyMs ?: old.latencyMs,
+            successPct = u.successPct ?: old.successPct,
+            fw = u.fw ?: old.fw,
+            boardVersion = u.boardVersion ?: old.boardVersion,
+            numBoards = u.numBoards ?: old.numBoards,
+            noBoardsDetected = u.noBoardsDetected ?: old.noBoardsDetected,
+            cuesAvailable = u.cuesAvailable ?: old.cuesAvailable,
+            fireDurationMs = u.fireDurationMs ?: old.fireDurationMs,
+            continuity = u.continuity?.takeUnless { it.contentEquals(old.continuity) } ?: old.continuity,
+            stateFlags = u.stateFlags ?: old.stateFlags,
+            retryAvgX10 = u.retryAvgX10 ?: old.retryAvgX10,
+            rxCaps = u.rxCaps ?: old.rxCaps,
+        )
     }
 
     private fun maxOfNullable(a: Long?, b: Long?): Long? = when {
@@ -646,12 +682,11 @@ class HubSession(
         val sw = _switches.value
         val st = _show.value
         val show = st.show
-        val steps = show?.groupedSteps().orEmpty()
         return when {
             client.state.value !is LinkState.Connected -> "Not connected to the hub"
             show == null || !show.isSequence || st.phase != ShowPhase.LOADED -> "Load a sequence first"
             st.sequenceFiring -> "A step is still firing"
-            st.sequenceIndex >= steps.size -> "Every step has been fired"
+            st.sequenceIndex >= show.steps.size -> "Every step has been fired"
             !sw.known -> "Waiting for switch status from the hub"
             !sw.armed -> "Arm switch is off"
             !sw.startEngaged -> "Start switch is off"
@@ -709,7 +744,7 @@ class HubSession(
         val show = _show.value.show ?: return
         if (!show.isSequence) return
         if (_show.value.sequenceFiring) showJob?.cancel()
-        val last = show.groupedSteps().size
+        val last = show.steps.size
         _show.update {
             it.copy(
                 sequenceFiring = false,
@@ -1200,7 +1235,7 @@ class HubSession(
         val show = st.show ?: return false
         if (!show.isSequence || st.phase != ShowPhase.LOADED) return false
         if (!sw.armed || !sw.startEngaged || !sw.manualEngaged) return false
-        return st.sequenceFiring || st.sequenceIndex in 1 until show.groupedSteps().size
+        return st.sequenceFiring || st.sequenceIndex in 1 until show.steps.size
     }
 
     private fun pushLedState(force: Boolean) {
@@ -1234,7 +1269,8 @@ class HubSession(
     }
 
     private fun appendLog(line: LogLine) {
-        _log.update { (it + line).takeLast(300) }
+        history.append(line)
+        logChanges.tryEmit(Unit)
     }
 
     companion object {
@@ -1248,4 +1284,25 @@ class HubSession(
         private const val STEP_BUTTON_LOCKOUT_MS = 400L
         private const val STEP_BIND_TIMEOUT_MS = 15_000L
     }
+}
+
+/** Bounded in memory, even if the dongle repeatedly emits long error lines. */
+internal class LogHistory {
+    private val lines = ArrayDeque<LogLine>(300)
+
+    @Synchronized
+    fun append(line: LogLine) {
+        val text = line.text
+        val safe = when {
+            text.contains("wifi_set", ignoreCase = true) || text.contains("\"pass\"", ignoreCase = true) ->
+                if (text.startsWith("(not sent)")) "(not sent) wifi_set [redacted]" else "wifi_set [redacted]"
+            text.length > 2048 -> text.take(2047) + "…"
+            else -> text
+        }
+        if (lines.size == 300) lines.removeFirst()
+        lines.addLast(if (safe === text) line else line.copy(text = safe))
+    }
+
+    @Synchronized
+    fun snapshot(): List<LogLine> = lines.toList()
 }

@@ -340,16 +340,26 @@ export function shellEntries(item) {
 export function sectionChunks(entries, segments) {
   const indices = new Map();
   entries.forEach((entry, i) => { if (entry.id) indices.set(entry.id, i); });
-  const chunks = segments.map((segment, index) => ({
-    segment, index, start: indices.get(segment.simulationRange?.startId),
-  }));
+  const chunks = segments.map((segment, index) => {
+    const range = segment.simulationRange;
+    let start = indices.get(range?.startId);
+    // A cleared section starts immediately after its left neighbor's last
+    // block. An insertion in that gap belongs to the cleared section.
+    if (range?.afterId === null) start = 0;
+    else if (indices.has(range?.afterId)) start = indices.get(range.afterId) + 1;
+    return { segment, index, start };
+  });
   // Moving a section in inventory keeps its assigned artwork with its ID.
-  if (chunks.every(c => c.start != null)) chunks.sort((a, b) => a.start - b.start);
+  const anchored = chunks.every(c => c.start != null);
+  const gap = chunk => chunk.segment.simulationRange?.afterId !== undefined;
+  if (anchored) chunks.sort((a, b) => a.start - b.start || Number(gap(b)) - Number(gap(a)));
+  const allowEmpty = anchored && chunks.some(gap);
   let elapsed = 0, previous = -1;
   chunks.forEach((chunk, i) => {
     const last = Math.max(i, entries.length - (chunks.length - i));
     const suggested = i === 0 ? 0 : chunk.start ?? entries.findIndex(e => e.at >= elapsed);
-    chunk.start = Math.min(entries.length, last, Math.max(previous + 1, suggested < 0 ? last : suggested));
+    chunk.start = allowEmpty ? suggested :
+      Math.min(entries.length, last, Math.max(previous + 1, suggested < 0 ? last : suggested));
     previous = chunk.start;
     elapsed += Number(chunk.segment.duration) || 0;
   });
@@ -456,19 +466,43 @@ export function withSectionCut(item, entries, segmentId, start) {
 
 export function withSectionStarts(item, entries, chunks) {
   const timeline = entries.map(entry => entry.id ? entry : { ...entry, id: newEffectId() });
-  const cuts = new Map(chunks.map(c => [c.segment.id, timeline[c.start]?.id]));
+  const cuts = new Map(chunks.map((c, i) => {
+    const empty = c.start === (chunks[i + 1]?.start ?? timeline.length);
+    const range = empty ? { afterId: timeline[c.start - 1]?.id ?? null } : { startId: timeline[c.start].id };
+    return [c.segment.id, range];
+  }));
   const meta = parseMetadata(item.metadata);
   return {
     ...meta, simulation3d: validateEffect({ version: 2, timeline }),
-    segments: meta.segments.map(s => cuts.get(s?.id) ? { ...s, simulationRange: { startId: cuts.get(s.id) } } : s),
+    segments: meta.segments.map(s => cuts.has(s?.id) ? { ...s, simulationRange: cuts.get(s.id) } : s),
   };
+}
+
+// Remove an inclusive range without shifting any surviving launch times.
+// Move cuts by the number of deleted blocks to their left, even when the
+// deleted block was itself the start of a section.
+export function deleteTimelineEffects(item, entries, { start, end }, shellNumber) {
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end >= entries.length) {
+    throw new Error("Select effects on the current timeline.");
+  }
+  const next = [...entries.slice(0, start), ...entries.slice(end + 1)];
+  if (!next.length) return withEffect(item.metadata, null, shellNumber);
+  const segments = shellNumber == null ? getSegments(item) : [];
+  if (!segments.length || !savedEffect(item)?.timeline) {
+    return withEffect(item.metadata, { version: 2, timeline: next }, shellNumber);
+  }
+  const chunks = sectionChunks(entries, segments);
+  for (const chunk of chunks) {
+    chunk.start -= Math.max(0, Math.min(chunk.start, end + 1) - start);
+  }
+  return withSectionStarts(item, next, chunks);
 }
 
 // Freeze suggested cuts when the item is saved, after all blocks and
 // sections have been added. Later timing edits then follow the same IDs.
 export function saveSectionCuts(item) {
   const sections = getSegments(item);
-  if (!sections.length || sections.every(s => s.simulationRange?.startId)) return item.metadata;
+  if (!sections.length || sections.every(s => s.simulationRange?.startId || s.simulationRange?.afterId !== undefined)) return item.metadata;
   const entries = savedEffect(item)?.timeline;
   if (!entries || entries.length < sections.length) return item.metadata;
   return withSectionStarts(item, entries, sectionChunks(entries, sections));
@@ -506,13 +540,20 @@ export function readSectionSet(text, item) {
 
 export function withEffect(metadata, effect, shellNumber) {
   if (shellNumber == null) {
-    const meta = setVisual(parseMetadata(metadata), effect);
+    const previous = parseMetadata(metadata);
+    const meta = setVisual(previous, effect);
     // Replacing the whole render with an unrelated import or automatic
     // preview must not leave dangling references to its former blocks.
     if (Array.isArray(meta.segments) && meta.segments.some(s => s?.simulationRange)) {
-      const ids = new Set(meta.simulation3d?.timeline?.map(e => e.id));
-      meta.segments = meta.segments.map(s => s?.simulationRange &&
-        !ids.has(s.simulationRange.startId) ? unlink(s) : s);
+      const ids = new Set(meta.simulation3d?.timeline?.map(e => e.id).filter(Boolean));
+      const original = previous.simulation3d?.timeline;
+      const sameTimeline = Array.isArray(original) && original.some(e => ids.has(e?.id));
+      meta.segments = meta.segments.map(s => {
+        const range = s?.simulationRange;
+        if (!range) return s;
+        const linked = range.afterId === null ? sameTimeline : ids.has(range.afterId ?? range.startId);
+        return linked ? s : unlink(s);
+      });
     }
     return meta;
   }

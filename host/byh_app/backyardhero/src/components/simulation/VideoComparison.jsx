@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { FiTarget, FiVideo, FiVideoOff } from "react-icons/fi";
 import { Button, cn, inputClass } from "@/design";
-import { createVideoSync, videoInRange, videoReference, withVideoOffset } from "@/util/simulation/video";
+import { createVideoSync, videoInRange, withVideoOffset } from "@/util/simulation/video";
+import { WaveformControls } from "./VideoWaveform";
 import { usePreviewClock } from "./Simulation";
 
 // Shared loader from the original shot timing editor. Load only on request
@@ -117,9 +118,8 @@ function Offset({ video, onChange }) {
 }
 
 export default function VideoComparison({
-  item, onMetadataChange, sectionStart, onZero, time, playing, duration, setTime, setPlaying, children,
+  item, video, waveform, onWaveform, onMetadataChange, sectionStart, onZero, time, playing, duration, setTime, setPlaying, children,
 }) {
-  const video = useMemo(() => videoReference(item), [item]);
   const [visible, setVisible] = useState(false);
   const shown = visible && !!video;
   const start = video ? video.start + video.offset : 0;
@@ -156,10 +156,11 @@ export default function VideoComparison({
           leading={shown ? <FiVideoOff /> : <FiVideo />} onClick={() => setVisible(!visible)}>
           {shown ? "Hide video" : "Show video"}
         </Button>
-        {shown && <>
-          <Button type="button" size="sm" variant="subtle" leading={<FiTarget />} disabled={!player}
+        <WaveformControls key={"audio-" + video.videoId} videoId={video.videoId} waveform={waveform} onChange={onWaveform} />
+        {(shown || waveform?.visible) && <>
+          {shown && <Button type="button" size="sm" variant="subtle" leading={<FiTarget />} disabled={!player}
             title="Set the whole item’s 3D timeline to 0:00 at the current YouTube frame"
-            onClick={setZero}>Set 3D zero here</Button>
+            onClick={setZero}>Set 3D zero here</Button>}
           <Offset key={video.videoId} video={video} onChange={offset} />
           <Button type="button" size="xs" variant="ghost" disabled={!video.offset}
             onClick={() => offset(0)}>Reset offset</Button>

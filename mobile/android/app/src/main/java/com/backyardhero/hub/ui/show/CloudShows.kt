@@ -11,7 +11,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
@@ -99,7 +101,7 @@ fun LazyListScope.cloudShowsSection(
     }
     if (account == null || cloudShows == null) return
     val downloaded = localShows.mapNotNull { s -> s.cloudId?.let { it to s } }.toMap()
-    items(cloudShows, key = { "cloud-row-${it.id}" }) { info ->
+    items(cloudShows, key = { "cloud-row-${it.id}" }, contentType = { "cloud" }) { info ->
         val local = downloaded[info.id]
         CloudShowRow(
             info = info,
@@ -164,7 +166,7 @@ fun CloudSignInDialog(onDismiss: () -> Unit, signIn: suspend (String, String) ->
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text("Cloud builder sign-in") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 OutlinedTextField(
                     value = email,
                     onValueChange = { email = it },

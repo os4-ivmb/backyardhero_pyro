@@ -2,10 +2,10 @@ package com.backyardhero.hub.ui.manual
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -50,12 +50,14 @@ fun ManualFireTab(vm: AppViewModel) {
     val haptics = LocalHapticFeedback.current
 
     val blocked = remember(switches, show, link) { vm.session.manualFireBlockedReason() }
-    val idents = (registered + receivers.keys).sortedWith(identOrder)
-    val zoneList = zones.sorted()
-    val keys = idents + zoneList.map { zoneKey(it) }
-    var selected by rememberSaveable { mutableStateOf<String?>(null) }
-    val current = selected?.takeIf { it in keys } ?: keys.firstOrNull()
-    var lastFired by remember { mutableStateOf<String?>(null) }
+    val idents = remember(registered, receivers.keys) { (registered + receivers.keys).sortedWith(identOrder) }
+    val zoneList = remember(zones) { zones.sorted() }
+    val keys = remember(idents, zoneList) { idents + zoneList.map(::zoneKey) }
+    // A newly discovered receiver can sort before the selected one. Never
+    // silently switch the active grid when telemetry changes the list.
+    var selected by rememberSaveable { mutableStateOf(keys.firstOrNull()) }
+    val current = selected?.takeIf { it in keys }
+    var lastCommand by remember(current) { mutableStateOf<String?>(null) }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         GateBanner(blocked)
@@ -66,11 +68,11 @@ fun ManualFireTab(vm: AppViewModel) {
             return@Column
         }
 
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        LazyRow(
+            Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            for (ident in idents) {
+            items(idents, key = { it }) { ident ->
                 val online = receivers[ident]?.online(now) == true
                 FilterChip(
                     selected = ident == current,
@@ -85,7 +87,7 @@ fun ManualFireTab(vm: AppViewModel) {
                     ),
                 )
             }
-            for (zone in zoneList) {
+            items(zoneList, key = ::zoneKey) { zone ->
                 val key = zoneKey(zone)
                 FilterChip(
                     selected = key == current,
@@ -101,7 +103,11 @@ fun ManualFireTab(vm: AppViewModel) {
         }
         Spacer(Modifier.height(12.dp))
 
-        val key = current!!
+        if (current == null) {
+            Text("Select a receiver or zone", color = ByhColors.TextDim)
+            return@Column
+        }
+        val key = current
         val zone = zoneOf(key)
         if (zone != null) {
             Text(
@@ -109,17 +115,17 @@ fun ManualFireTab(vm: AppViewModel) {
                 color = ByhColors.Text,
                 fontWeight = FontWeight.Medium,
             )
-            lastFired?.let { Text(it, color = ByhColors.Accent, fontSize = 13.sp) }
+            lastCommand?.let { Text(it, color = ByhColors.Accent, fontSize = 13.sp) }
             Spacer(Modifier.height(8.dp))
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                 CueGrid(
-                    receiver = ReceiverState(ident = key, cuesAvailable = BscFire.CUES),
+                    receiver = remember(key) { ReceiverState(ident = key, cuesAvailable = BscFire.CUES) },
                     enabled = blocked == null,
                     big = true,
                     onCue = { target ->
                         if (vm.session.fireBilusocn(zone, target)) {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            lastFired = "Fired zone $zone cue $target"
+                            lastCommand = "Command sent · Zone $zone · Cue $target"
                         }
                     },
                 )
@@ -130,14 +136,14 @@ fun ManualFireTab(vm: AppViewModel) {
             Text(
                 buildString {
                     append(r.ident)
-                    append(if (online) " · online" else " · offline")
+                    append(if (online) " · online" else " · offline · last report")
                     r.batteryPct?.let { append(" · battery $it%") }
                     if (r.continuity != null) append(" · ${r.continuityCount()}/${r.cueCount} connected")
                 },
                 color = if (online) ByhColors.Text else ByhColors.Danger,
                 fontWeight = FontWeight.Medium,
             )
-            lastFired?.let { Text(it, color = ByhColors.Accent, fontSize = 13.sp) }
+            lastCommand?.let { Text(it, color = ByhColors.Accent, fontSize = 13.sp) }
             Spacer(Modifier.height(8.dp))
 
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -148,7 +154,7 @@ fun ManualFireTab(vm: AppViewModel) {
                     onCue = { target ->
                         if (vm.session.fire(r.ident, target)) {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            lastFired = "Fired ${r.ident} cue $target"
+                            lastCommand = "Command sent · ${r.ident} · Cue $target"
                         }
                     },
                 )

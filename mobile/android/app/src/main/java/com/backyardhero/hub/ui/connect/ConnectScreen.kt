@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -15,6 +16,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,10 +24,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -48,6 +51,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +63,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.backyardhero.hub.AppViewModel
 import com.backyardhero.hub.net.HubDefaults
@@ -69,16 +74,17 @@ import com.backyardhero.hub.net.UsbStatus
 import com.backyardhero.hub.net.WifiNetworkInfo
 import com.backyardhero.hub.ui.theme.ByhColors
 
-fun wifiScanPermissions(): Array<String> =
-    if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-    else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+fun wifiScanPermissions(): Array<String> = buildList {
+    add(Manifest.permission.ACCESS_COARSE_LOCATION)
+    add(Manifest.permission.ACCESS_FINE_LOCATION)
+    if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
+}.toTypedArray()
 
 private fun hasScanPermission(ctx: Context) = wifiScanPermissions().all {
     ContextCompat.checkSelfPermission(ctx, it) == PackageManager.PERMISSION_GRANTED
 }
 
 private fun locationOn(ctx: Context): Boolean {
-    if (Build.VERSION.SDK_INT >= 33) return true
     val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     return lm.isLocationEnabled
 }
@@ -93,106 +99,99 @@ fun ConnectScreen(vm: AppViewModel) {
     val joinState by vm.wifi.joinState.collectAsStateWithLifecycle()
 
     var permissionGranted by remember { mutableStateOf(hasScanPermission(ctx)) }
+    var permissionRequested by rememberSaveable { mutableStateOf(false) }
+    var locationEnabled by remember { mutableStateOf(locationOn(ctx)) }
+    var wifiEnabled by remember { mutableStateOf(vm.wifi.wifiEnabled) }
     var joinTarget by remember { mutableStateOf<WifiNetworkInfo?>(null) }
-    var showAll by remember { mutableStateOf(false) }
-
+    var showAll by rememberSaveable { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { result ->
-        permissionGranted = result.values.all { it }
-        if (permissionGranted) vm.wifi.scan()
-    }
+    ) { permissionGranted = hasScanPermission(ctx) }
 
-    LaunchedEffect(permissionGranted, mode) {
-        if (mode != LinkMode.WIRELESS) return@LaunchedEffect
-        if (permissionGranted) vm.wifi.scan()
-        else permissionLauncher.launch(wifiScanPermissions())
+    LifecycleResumeEffect(ctx) {
+        permissionGranted = hasScanPermission(ctx)
+        locationEnabled = locationOn(ctx)
+        wifiEnabled = vm.wifi.wifiEnabled
+        onPauseOrDispose { }
     }
+    val canScan = mode == LinkMode.WIRELESS && permissionGranted && locationEnabled && wifiEnabled
+    LaunchedEffect(canScan) { if (canScan) vm.wifi.scan() }
+    val visible = remember(networks, showAll) { if (showAll) networks else networks.filter { it.looksLikeHub } }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(ByhColors.Background)
-            .statusBarsPadding()
-            .padding(16.dp)
+    // Keep the entire connection flow reachable on small screens, in landscape
+    // and with large text. Permission prompts only follow an explicit scan request.
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Backyard Hero Hub", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = ByhColors.Text)
-        Spacer(Modifier.height(4.dp))
-        Text(
-            if (mode == LinkMode.USB)
-                "Plug the dongle into this phone's USB-C port. The app uses that serial connection."
-            else
-                "Join a hub dongle's WiFi network. The app connects automatically once it finds the hub.",
-            color = ByhColors.TextDim, fontSize = 14.sp,
-        )
-        Spacer(Modifier.height(16.dp))
-        LinkModeSelect(mode, vm::setLinkMode)
-        Spacer(Modifier.height(16.dp))
-
+        item {
+            Text("Connect a hub", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(12.dp))
+            LinkModeSelect(mode, vm::setLinkMode)
+        }
         if (mode == LinkMode.USB) {
-            UsbConnectBody(vm)
-            return@Column
+            item { Column { UsbConnectBody(vm) } }
+            return@LazyColumn
         }
-
-        HubSearchCard(link, joinState, onRetryJoin = { vm.wifi.clearJoinError() })
-        Spacer(Modifier.height(16.dp))
-
+        item { HubSearchCard(link, joinState, onRetryJoin = { vm.wifi.clearJoinError() }) }
+        item {
+            OutlinedButton(
+                onClick = { ctx.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Open Wi-Fi settings") }
+        }
         when {
-            !vm.wifi.wifiEnabled -> NoticeCard(
-                "WiFi is off",
-                "Turn on WiFi to find the hub.",
-                "Turn on WiFi",
-            ) { ctx.startActivity(Intent(Settings.Panel.ACTION_WIFI)) }
-
-            !permissionGranted -> NoticeCard(
-                "Allow WiFi scanning",
-                "The app needs permission to list nearby WiFi networks and find hubs. " +
-                    "You can also join the hub from WiFi settings instead.",
-                "Allow",
-            ) { permissionLauncher.launch(wifiScanPermissions()) }
-
-            !locationOn(ctx) -> NoticeCard(
-                "Location is off",
-                "Android only returns WiFi scan results with location turned on.",
-                "Location settings",
-            ) { ctx.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
-        }
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                if (showAll) "Nearby networks" else "Nearby hubs",
-                color = ByhColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 16.sp,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(onClick = { showAll = !showAll }) { Text(if (showAll) "Hubs only" else "Show all") }
-            if (scanning) {
-                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            } else {
-                IconButton(onClick = { vm.wifi.scan() }, enabled = permissionGranted) {
-                    Icon(Icons.Filled.Refresh, contentDescription = "Scan", tint = ByhColors.TextDim)
+            !wifiEnabled -> item {
+                NoticeCard("Wi-Fi is off", "Turn on Wi-Fi to find the hub.", "Turn on Wi-Fi") {
+                    ctx.startActivity(Intent(Settings.Panel.ACTION_WIFI))
                 }
             }
-        }
-
-        val visible = if (showAll) networks else networks.filter { it.looksLikeHub }
-        if (visible.isEmpty()) {
-            Text(
-                if (showAll) "No networks found yet." else
-                    "No hubs found yet. Hubs broadcast as ${HubDefaults.SSID_PREFIX}XXXX unless renamed. " +
-                        "Make sure the hub switch was on when it powered up, then rescan.",
-                color = ByhColors.TextDim, fontSize = 14.sp, modifier = Modifier.padding(vertical = 12.dp),
-            )
-        }
-        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(visible, key = { it.ssid }) { net ->
-                NetworkRow(net) { joinTarget = net }
+            !permissionGranted -> item {
+                NoticeCard(
+                    "Scan for nearby hubs",
+                    "Android requires precise location access to list Wi-Fi networks. " +
+                        "You can also join the hub in Wi-Fi settings without scanning here.",
+                    if (permissionRequested) "App permissions" else "Allow scanning",
+                ) {
+                    if (permissionRequested) {
+                        ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}")))
+                    } else {
+                        permissionRequested = true
+                        permissionLauncher.launch(wifiScanPermissions())
+                    }
+                }
+            }
+            !locationEnabled -> item {
+                NoticeCard("Location is off", "Turn on location to scan for networks.", "Location settings") {
+                    ctx.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                }
+            }
+            else -> {
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (showAll) "Nearby networks" else "Nearby hubs",
+                            fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { showAll = !showAll }) { Text(if (showAll) "Hubs only" else "Show all") }
+                        if (scanning) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        } else {
+                            IconButton(onClick = { vm.wifi.scan() }) { Icon(Icons.Filled.Refresh, "Scan again") }
+                        }
+                    }
+                }
+                if (visible.isEmpty()) item {
+                    Text(
+                        if (showAll) "No networks found yet." else
+                            "No ${HubDefaults.SSID_PREFIX} networks found. Choose Show all if you renamed the hub.",
+                        color = ByhColors.TextDim, fontSize = 14.sp,
+                    )
+                }
+                items(visible, key = { it.ssid }) { net -> NetworkRow(net) { joinTarget = net } }
             }
         }
-
-        OutlinedButton(
-            onClick = { ctx.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("Open WiFi settings") }
     }
 
     joinTarget?.let { net ->
@@ -217,7 +216,7 @@ private fun UsbConnectBody(vm: AppViewModel) {
     val (title, detail, busy) = when (val s = status) {
         UsbStatus.Idle, UsbStatus.NoDevice -> Triple(
             "Waiting for a dongle",
-            "Use a data cable and turn the board's power switch on. A hub dongle can stay in hub mode; the cable is the connection.",
+            "Connect the powered dongle to this phone with a USB data cable.",
             false,
         )
         is UsbStatus.NeedsPermission -> Triple(
@@ -289,7 +288,7 @@ private fun HubSearchCard(link: LinkState, join: JoinState, onRetryJoin: () -> U
         join is JoinState.Joining -> Triple("Joining ${join.ssid}", "Confirm in the system dialog if asked.", true)
         join is JoinState.Joined -> Triple("Joined ${join.ssid}", "Looking for the hub server…", true)
         join is JoinState.Failed -> Triple("Couldn't join", join.reason, false)
-        else -> Triple("Looking for a hub", "Checking the WiFi networks this phone is on…", true)
+        else -> Triple("Waiting for a hub", "Join the hub’s Wi-Fi network to connect automatically.", false)
     }
     Row(
         Modifier
@@ -300,7 +299,7 @@ private fun HubSearchCard(link: LinkState, join: JoinState, onRetryJoin: () -> U
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (busy) CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 3.dp)
-        else Icon(Icons.Filled.Router, null, tint = ByhColors.Danger, modifier = Modifier.size(28.dp))
+        else Icon(Icons.Filled.Router, null, tint = if (join is JoinState.Failed) ByhColors.Danger else ByhColors.Accent, modifier = Modifier.size(28.dp))
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
             Text(title, color = ByhColors.Text, fontWeight = FontWeight.SemiBold)
@@ -367,16 +366,16 @@ private fun JoinDialog(
     onJoin: (String) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    var password by remember { mutableStateOf(if (net.looksLikeHub) HubDefaults.DEFAULT_PASSWORD else "") }
+    var password by remember { mutableStateOf(if (net.secured && net.looksLikeHub) HubDefaults.DEFAULT_PASSWORD else "") }
     var reveal by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Join ${net.ssid}") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(
                     "The app can join this network directly (Android will ask you to confirm), " +
-                        "or you can join it from WiFi settings and come back.",
+                        "or you can join it from Wi-Fi settings and come back.",
                     fontSize = 13.sp, color = ByhColors.TextDim,
                 )
                 if (net.secured) {
@@ -402,11 +401,11 @@ private fun JoinDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onJoin(password) }, enabled = !net.secured || password.length >= 8) { Text("Join") }
+            Button(onClick = { onJoin(password) }, enabled = !net.secured || password.length in 8..63) { Text("Join") }
         },
         dismissButton = {
             Box {
-                TextButton(onClick = onOpenSettings) { Text("WiFi settings") }
+                TextButton(onClick = onOpenSettings) { Text("Wi-Fi settings") }
             }
         },
     )

@@ -1,16 +1,19 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { FiClipboard, FiCopy, FiEye, FiPlus } from "react-icons/fi";
+import { FiClipboard, FiCopy, FiEye, FiPlus, FiTrash2 } from "react-icons/fi";
 import { Button, cn, inputClass } from "@/design";
+import { asyncAlert, asyncConfirm } from "@/components/common/AsyncPrompt";
 import { segmentLabel } from "@/util/segments";
 import {
   MAX_TIMELINE_SECONDS, defaultHeight, firePeriod, isBreak, pasteTimeline,
-  sectionChunks, sectionTimeline, validateEntry, validateEffect,
+  deleteTimelineEffects, sectionChunks, sectionTimeline, validateEntry, validateEffect, withEffect,
 } from "@/util/simulation/effects";
 import { previewOffset, timelineEntries } from "@/util/simulation/scene";
 import { itemScene } from "@/util/simulation/itemScene";
+import { videoReference } from "@/util/simulation/video";
 import { Preview } from "./Simulation";
 import VideoComparison from "./VideoComparison";
+import { VideoWaveform } from "./VideoWaveform";
 import EffectDialog from "./EffectDialog";
 
 const round = n => Math.round(n * 1000) / 1000;
@@ -25,7 +28,7 @@ const nameFor = entry => {
 
 const chunkName = c => "#" + (c.index + 1) + " · " + segmentLabel(c.segment, c.index);
 
-function TimelineMenu({ menu, entries, clipboard, onCopy, onPaste, onClose }) {
+function TimelineMenu({ menu, entries, clipboard, onCopy, onPaste, onDelete, onClose }) {
   const panel = useRef(null);
   const { x, y, index, chunk, at } = menu;
   useLayoutEffect(() => {
@@ -59,6 +62,14 @@ function TimelineMenu({ menu, entries, clipboard, onCopy, onPaste, onClose }) {
       </button>}
       {clipboard && at != null && <button type="button" className={itemClass} onClick={() => onPaste(at)}>
         <FiClipboard /> Paste here <span className="ml-auto text-xs text-fg-muted">{round(at)}s</span>
+      </button>}
+      {(index != null || chunk) && <div className="my-1 border-t border-border-subtle" />}
+      {index != null && <button type="button" className={cn(itemClass, "text-danger-fg")}
+        onClick={() => onDelete({ start: index, end: index })}>
+        <FiTrash2 /> Delete effect
+      </button>}
+      {chunk && <button type="button" className={cn(itemClass, "text-danger-fg")} onClick={() => onDelete(chunk)}>
+        <FiTrash2 /> Delete section effects
       </button>}
     </div>, document.body,
   );
@@ -99,7 +110,7 @@ const SectionRanges = React.memo(function SectionRanges({ entries, chunks, onCut
           const active = chunk === selected;
           const label = chunkName(chunk);
           const empty = end < start;
-          const fixedEnd = !next || next.start >= entries.length;
+          const fixedEnd = !next || (next.start >= entries.length && next.segment.simulationRange?.afterId === undefined);
           return (
             <div key={segment.id} onContextMenu={empty ? undefined : e => onMenu(e, { chunk })}
               className={cn("grid items-center gap-2 p-2 grid-cols-2 md:grid-cols-[1fr_1fr_1fr_auto]",
@@ -114,14 +125,14 @@ const SectionRanges = React.memo(function SectionRanges({ entries, chunks, onCut
                     First effect
                     <select aria-label={"First effect for " + label} className={inputClass + " mt-1"} value={start}
                       disabled={!previous} onChange={e => onCut(segment.id, Number(e.target.value))}>
-                      {options.slice(previous ? previous.start + 1 : start, previous ? end + 1 : start + 1)}
+                      {options.slice(previous ? Math.min(start, previous.start + 1) : start, previous ? end + 1 : start + 1)}
                     </select>
                   </label>
                   <label className="min-w-0 text-xs text-fg-secondary">
                     Last effect
                     <select aria-label={"Last effect for " + label} className={inputClass + " mt-1"} value={end}
                       disabled={fixedEnd} onChange={e => onCut(next.segment.id, Number(e.target.value) + 1)}>
-                      {options.slice(fixedEnd ? end : start, fixedEnd ? end + 1 : next.end)}
+                      {options.slice(fixedEnd ? end : start, fixedEnd ? end + 1 : Math.max(end + 1, next.end))}
                     </select>
                   </label>
                 </>}
@@ -140,7 +151,7 @@ const SectionRanges = React.memo(function SectionRanges({ entries, chunks, onCut
   );
 });
 
-function Track({ entries, duration, onSeek, onAdd, onEdit, cursor, selected, onMenu, placement, onPaste }) {
+function Track({ entries, duration, onSeek, onAdd, onEdit, cursor, selected, onMenu, placement, onPaste, waveform, videoZero }) {
   const ruler = useRef(null);
   const placed = useRef(false);
   const [widthPx, setWidthPx] = useState(900);
@@ -200,6 +211,15 @@ function Track({ entries, duration, onSeek, onAdd, onEdit, cursor, selected, onM
           {Number((duration * i / 4).toFixed(2))}s
         </span>)}
       </button>
+      {waveform?.visible && (
+        <button type="button" {...actions()} aria-label="Audio waveform. Click to seek, double-click to add an effect"
+          title={waveform.filename || "YouTube audio"}
+          className="relative block w-full h-11 border-t border-border-subtle bg-teal-400/5 cursor-crosshair hover:bg-teal-400/10">
+          <VideoWaveform waveform={waveform} zero={videoZero} duration={duration} width={widthPx} />
+          <span className="absolute inset-y-0 w-px pointer-events-none bg-sky-400" style={{ left: pct(100 * cursor / duration) }} />
+          {hover != null && <span className="absolute inset-y-0 w-px pointer-events-none bg-white/60" style={{ left: pct(100 * hover / duration) }} />}
+        </button>
+      )}
       <div className="max-h-48 overflow-y-auto border-t border-border-subtle">
         <div className="relative min-h-16"
           style={{ height: rows * 36 + 16, backgroundImage: "linear-gradient(to right, #8195b420 1px, transparent 1px)", backgroundSize: "25% 100%" }}>
@@ -215,7 +235,7 @@ function Track({ entries, duration, onSeek, onAdd, onEdit, cursor, selected, onM
             const units = 10000 / (duration * width);
             const period = firePeriod(entry);
             return (
-              <button type="button" key={index} title={placement ? undefined : detail + " · Double-click to edit · Right-click to copy"} aria-label={"Edit " + detail}
+              <button type="button" key={index} title={placement ? undefined : detail + " · Double-click to edit · Right-click to copy or delete"} aria-label={"Edit " + detail}
                 className="absolute h-8 overflow-hidden rounded-sm border px-1.5 text-left hover:brightness-125 focus-visible:z-10"
                 style={{ left: pct(left), width: pct(width), top: row * 36 + 10,
                   opacity: selected && (index < selected.start || index > selected.end) ? 0.4 : 1,
@@ -249,6 +269,9 @@ function Track({ entries, duration, onSeek, onAdd, onEdit, cursor, selected, onM
 }
 
 export default function EffectTimeline({ item, shell, effect, custom, onChange, onMetadataChange, segments, onCut, onConvert }) {
+  const video = useMemo(() => videoReference(item), [item]);
+  const [audio, setAudio] = useState(null);
+  const waveform = video && audio?.videoId === video.videoId ? audio : null;
   const [time, setTime] = useState(null);
   const [focusTime, setFocusTime] = useState(null);
   const [playing, setPlaying] = useState(false);
@@ -258,7 +281,7 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
   const [clipboard, setClipboard] = useState(null);
   const [placing, setPlacing] = useState(false);
   const [pasteError, setPasteError] = useState("");
-  const [lastPaste, setLastPaste] = useState(null);
+  const [lastEdit, setLastEdit] = useState(null);
   const trackHeader = useRef(null);
   const player = useRef(null);
   const whole = useMemo(() => itemScene(item, shell), [item, shell]);
@@ -312,12 +335,15 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
     setPlacing(true);
     requestAnimationFrame(() => trackHeader.current?.scrollIntoView({ block: "nearest" }));
   }, [entries]);
+  const rememberEdit = (metadata, action, message) => {
+    setLastEdit({ before: item.metadata, after: metadata, action, message });
+    onMetadataChange(metadata);
+  };
   const paste = at => {
     closeMenu();
     try {
       const next = pasteTimeline(entries, clipboard.entries, at);
-      onChange(next);
-      setLastPaste({ before: custom ? effect : null, after: JSON.stringify(next), at });
+      rememberEdit(withEffect(item.metadata, next, shell?.number), "paste", "Pasted at " + round(at) + "s");
       setPlaying(false);
       setPreviewId(null);
       setTime(at);
@@ -327,7 +353,8 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
       setPasteError(err.message);
     }
   };
-  const canUndo = useMemo(() => lastPaste && JSON.stringify(effect) === lastPaste.after, [lastPaste, effect]);
+  // Only undo when no other metadata has changed since this edit.
+  const canUndo = lastEdit && item.metadata === lastEdit.after;
   const seek = at => {
     const local = at - sectionStart;
     if (selected && (local < 0 || local > duration)) {
@@ -350,7 +377,7 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
   }, []);
   const cut = useCallback((id, start) => {
     onCut(id, start);
-    setLastPaste(null);
+    setLastEdit(null);
     setTime(null);
     setFocusTime(null);
     setPlaying(false);
@@ -371,8 +398,8 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
     setDialog({ index, initial: entries[index] });
   };
   const commit = (next, focus) => {
-    onChange(next.length ? validateEffect({ version: 2, timeline: next }) : null);
-    setLastPaste(null);
+    onChange(validateEffect({ version: 2, timeline: next }));
+    setLastEdit(null);
     setPreviewId(null);
     setTime(null);
     setFocusTime(focus ? focus.at + (isBreak(focus.style) ? focus.liftDelay : 0) +
@@ -385,6 +412,39 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
     else next[dialog.index] = entry;
     commit(next, entry);
   };
+  const remove = async range => {
+    closeMenu();
+    cancelPaste();
+    setPlaying(false);
+    const clear = !range;
+    const target = range || { start: 0, end: entries.length - 1 };
+    const count = target.end - target.start + 1;
+    const all = count === entries.length;
+    if (clear || target.segment) {
+      const scope = target.segment ? chunkName(target) :
+        shell ? "shell #" + shell.number : "the whole item";
+      const confirmed = await asyncConfirm({
+        title: clear ? "Clear all effects?" : "Delete section effects?",
+        message: `Remove ${count} effect${count === 1 ? "" : "s"} from ${scope}? ` +
+          (all ? "The automatic preview will return. " : "Other effects keep their timing. ") +
+          "This keeps your inventory sections and saved shot profile.",
+        okLabel: clear ? "Clear all effects" : "Delete section effects",
+        destructive: true,
+      });
+      if (!confirmed) return;
+    }
+    try {
+      const metadata = deleteTimelineEffects(item, entries, target, shell?.number);
+      rememberEdit(metadata, clear ? "clear" : "delete",
+        clear ? "Timeline cleared" : count === 1 ? "Effect deleted" : count + " effects deleted");
+      setDialog(null);
+      returnToZero();
+      if (!all) setTime(globalCursor);
+    } catch (error) {
+      if (dialog) throw error;
+      await asyncAlert(error.message);
+    }
+  };
   return (
     <>
       <div ref={player}>
@@ -392,7 +452,8 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
           <span className="truncate">Previewing {selected ? chunkName(selected) : "whole item"}</span>
           {selected && <Button type="button" size="sm" variant="outline" onClick={() => preview(null)}>Show whole item</Button>}
         </div>}
-        <VideoComparison item={item} onMetadataChange={onMetadataChange} sectionStart={sectionStart} onZero={returnToZero}
+        <VideoComparison item={item} video={video} waveform={waveform} onWaveform={setAudio}
+          onMetadataChange={onMetadataChange} sectionStart={sectionStart} onZero={returnToZero}
           time={cursor} playing={playing} duration={duration} setTime={setTime} setPlaying={setPlaying}>
           <Preview scene={scene} single height={280} playing={playing} time={cursor}
             duration={duration} onSeek={setTime} onPlay={play => {
@@ -406,36 +467,41 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
         {placing ? <PasteControls clipboard={clipboard} cursor={globalCursor} onCancel={cancelPaste} onPaste={paste} /> :
           <div className="flex flex-wrap gap-2 items-center">
             {canUndo && <>
-              <span role="status" className="text-xs text-fg-secondary">Pasted at {round(lastPaste.at)}s</span>
+              <span role="status" className="text-xs text-fg-secondary">{lastEdit.message}</span>
               <Button type="button" size="sm" variant="ghost" onClick={() => {
-                onChange(lastPaste.before);
-                setLastPaste(null);
+                onMetadataChange(lastEdit.before);
+                setLastEdit(null);
                 returnToZero();
-              }}>Undo paste</Button>
+              }}>Undo {lastEdit.action}</Button>
             </>}
+            {!!entries.length && <Button type="button" size="sm" variant="ghost" className="text-danger-fg"
+              leading={<FiTrash2 />} title="Clear this timeline and return to the automatic preview"
+              onClick={() => remove()}>Clear all effects</Button>}
             <Button type="button" size="sm" variant="primary" leading={<FiPlus />}
               onClick={() => add(time == null && !selected ? 0 : globalCursor)}>Add effect</Button>
           </div>}
       </div>
       <Track entries={entries} duration={whole.duration} cursor={globalCursor} onSeek={seek} onAdd={add} onEdit={edit}
+        waveform={waveform} videoZero={video && video.start + video.offset}
         selected={selected} onMenu={openMenu} placement={placing ? clipboard : null} onPaste={paste} />
       {pasteError && <p role="alert" className="text-xs text-danger">{pasteError}</p>}
       <p className="text-xs text-fg-secondary">
         {placing ? "Click the timeline to place the first effect, or enter a start time. Esc cancels." :
-          "Click to seek. Double-click to add or edit. Right-click an effect or section to copy."}{" "}
+          "Click to seek. Double-click to add or edit. Right-click an effect or section to copy or delete."}{" "}
         {selected ? "Highlighted effects play in this section. Edits apply to the whole item." :
           custom ? "Save the item to keep changes." : "Showing the automatic preview."}
       </p>
       {!!chunks.length && <SectionRanges entries={entries} chunks={chunks} selected={selected} onPreview={preview}
         onCut={cut} onMenu={openMenu} onCopy={copy} />}
-      {menu && <TimelineMenu menu={menu} entries={entries} clipboard={clipboard} onCopy={copy} onPaste={paste} onClose={closeMenu} />}
+      {menu && <TimelineMenu menu={menu} entries={entries} clipboard={clipboard} onCopy={copy} onPaste={paste}
+        onDelete={remove} onClose={closeMenu} />}
       {!!segments.length && !effect.timeline && <div className="flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
         {custom ? <Button size="sm" type="button" variant="outline" onClick={onConvert}>Use these effects for sections</Button> :
           "Add or generate effects once for the whole item, then choose where each section starts."}
       </div>}
       {dialog && <EffectDialog initial={dialog.initial} editing={dialog.index != null}
         onClose={() => setDialog(null)} onApply={apply}
-        onDelete={() => commit(entries.filter((_, i) => i !== dialog.index))} />}
+        onDelete={() => remove({ start: dialog.index, end: dialog.index })} />}
     </>
   );
 }

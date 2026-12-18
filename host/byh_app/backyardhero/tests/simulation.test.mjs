@@ -5,7 +5,7 @@ import { catalogRecordToInventoryPayload } from "../src/util/showImport/catalog.
 import { generateEffect, readEffects, savedEffect, withEffect, validateEffect, STYLES, FOUNTAIN_TYPES, MAX_STAGES } from "../src/util/simulation/effects.js";
 import { generateSectionEffect, withSectionEffect, readSectionSet, sectionSetFor, MAX_FILE_SIZE } from "../src/util/simulation/effects.js";
 import { BREAK_DIAMETERS, hasSavedRender, validateEntry, withSectionCut, saveSectionCuts, sectionChunks, sectionBounds, exportSectionEffect } from "../src/util/simulation/effects.js";
-import { pasteTimeline, sectionTimeline } from "../src/util/simulation/effects.js";
+import { deleteTimelineEffects, pasteTimeline, sectionTimeline } from "../src/util/simulation/effects.js";
 import { buildScene, combineSectionEffects, effectFor, layoutOrigins, previewOffset, timelineEntries, visibleEvents } from "../src/util/simulation/scene.js";
 import { itemScene, renderShotProfile } from "../src/util/simulation/itemScene.js";
 import { computeShots } from "../src/util/timelineShots.js";
@@ -698,6 +698,58 @@ test("section boundaries follow effects through edits, preserve overlapping bloc
   assert.throws(() => withSectionCut(item, whole, "b", 0));
   assert.throws(() => withSectionCut(item, whole, "deleted", 1));
   assert.equal(original.segments[1].simulationRange, undefined);
+});
+
+test("deleting a section start keeps the next block in that section even at a shared timestamp", () => {
+  const metadata = withSectionCut(split, [fountain, burst, fan, { ...comet, at: 2 }, comet], "b", 2);
+  const entries = metadata.simulation3d.timeline;
+  const after = deleteTimelineEffects({ ...split, metadata }, entries, { start: 2, end: 2 });
+  assert.deepEqual(after.simulation3d.timeline, [entries[0], entries[1], entries[3], entries[4]]);
+  assert.equal(after.segments[1].simulationRange.startId, entries[3].id);
+  assert.deepEqual(savedEffect({ ...split, metadata: after }, after.segments[1]).timeline.map(e => e.at), [0, 3]);
+  assert.equal(metadata.segments[1].simulationRange.startId, entries[2].id);
+  assert.throws(() => deleteTimelineEffects(split, entries, { start: 0, end: 5 }));
+});
+
+test("cleared sections stay empty on save and can be filled without borrowing a neighboring block", () => {
+  const segments = ["a", "b", "c"].map(id => ({ id, duration: 2 }));
+  const item = { ...split, metadata: { segments, simulation3d: timeline(
+    ...Array.from({ length: 6 }, (_, at) => ({ ...comet, at })),
+  ) } };
+  const saved = { ...item, metadata: saveSectionCuts(item) };
+  const entries = saved.metadata.simulation3d.timeline;
+  for (const chunk of sectionChunks(entries, saved.metadata.segments)) {
+    const cleared = { ...saved, metadata: deleteTimelineEffects(saved, entries, chunk) };
+    const reloaded = { ...item, metadata: JSON.stringify(saveSectionCuts(cleared)) };
+    const remaining = savedEffect(reloaded).timeline;
+    assert.equal(remaining.length, 4);
+    assert.equal(savedEffect(reloaded, chunk.segment), null);
+    assert.deepEqual(buildScene({ items: [{ ...reloaded, segmentId: chunk.segment.id }] }).events, []);
+    for (const section of segments.filter(s => s.id !== chunk.segment.id)) {
+      assert.deepEqual(savedEffect(reloaded, section), savedEffect(saved, section));
+    }
+    const refilled = { ...reloaded, metadata: withEffect(reloaded.metadata,
+      pasteTimeline(remaining, sectionTimeline(entries, chunk), chunk.start)) };
+    assert.deepEqual(savedEffect(refilled, chunk.segment).timeline.map(e => e.at), [0, 1]);
+    const replaced = withEffect(reloaded.metadata, timeline({ ...comet, id: "unrelated" }));
+    assert.ok(replaced.segments.every(s => !s.simulationRange));
+    const empty = deleteTimelineEffects(reloaded, remaining, { start: 0, end: remaining.length - 1 });
+    assert.deepEqual(empty.segments, segments);
+    assert.equal(empty.simulation3d, undefined);
+    assert.equal(savedEffect(saved).timeline.length, 6);
+  }
+});
+
+test("clearing all effects unlinks cuts, keeps the video and inventory, and respects the selected shell", () => {
+  const metadata = { ...withSectionCut(split, [fountain, fan], "b", 1), simulationVideo: { offset: 1.5 } };
+  const cleared = deleteTimelineEffects({ ...split, metadata }, metadata.simulation3d.timeline, { start: 0, end: 1 });
+  assert.deepEqual(cleared.segments, split.metadata.segments);
+  assert.deepEqual(cleared.simulationVideo, metadata.simulationVideo);
+  assert.deepEqual(cleared.extra, metadata.extra);
+  assert.equal(hasSavedRender({ ...split, metadata: cleared }), false);
+  const pack = withEffect(withEffect(shell.metadata, timeline(fan)), timeline(comet), 1);
+  const result = deleteTimelineEffects({ ...shell, metadata: pack }, [comet], { start: 0, end: 0 }, 1);
+  assert.deepEqual(result, withEffect(shell.metadata, timeline(fan)));
 });
 
 test("pasting a section anchors the first lift and keeps simultaneous effects, spacing and original cuts", () => {

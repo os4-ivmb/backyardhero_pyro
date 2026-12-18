@@ -6,6 +6,7 @@
 //     id, name, durationSec,
 //     type: "timeline" | "manual_sequence",
 //     cues: [{ zone, target, timeMs, name?, kind: "native"|"bilusocn", stepId? }],
+//     showReceivers?: [{ id, label?, cues?, kind }],
 //     steps?: [{ id, fireMode: "simultaneous"|"staggered", intervalMs }]
 //   }
 //
@@ -14,15 +15,23 @@
 // order the console fires them in (step order, then item order). Cues that
 // don't belong to a step are left out, matching the console.
 
-import { isBilusocnEntry } from "./showReceivers";
-import { groupItemsIntoSteps, isManualSequenceShow, showConfigOf } from "./showConfig";
+import { isBilusocnEntry } from "./showReceivers.js";
+import { groupItemsIntoSteps, isManualSequenceShow, showConfigOf } from "./showConfig.js";
 
 export function buildAppShow(show) {
   const sequence = isManualSequenceShow(show);
   const kinds = new Map();
+  const showReceivers = [];
   for (const entry of Array.isArray(show?.showReceivers) ? show.showReceivers : []) {
     if (entry?.id == null) continue;
-    kinds.set(String(entry.id), isBilusocnEntry(entry) ? "bilusocn" : "native");
+    const id = String(entry.id);
+    const kind = isBilusocnEntry(entry) ? "bilusocn" : "native";
+    kinds.set(id, kind);
+    // Optional loadout metadata. Keep images, inventory and hardware settings out of the file.
+    const receiver = { id, kind };
+    if (entry.label) receiver.label = String(entry.label);
+    if (Number.isInteger(entry.cues)) receiver.cues = entry.cues;
+    showReceivers.push(receiver);
   }
 
   const items = Array.isArray(show?.items) ? show.items : [];
@@ -47,6 +56,8 @@ export function buildAppShow(show) {
     );
     const cue = { zone, target, timeMs, kind };
     if (it.name) cue.name = String(it.name);
+    if (it.type) cue.type = String(it.type);
+    if (Number(it.multiple) > 1) cue.multiple = Number(it.multiple);
     if (sequence && it.stepId != null) cue.stepId = String(it.stepId);
     cues.push(cue);
   }
@@ -61,6 +72,7 @@ export function buildAppShow(show) {
     type: sequence ? "manual_sequence" : "timeline",
     cues,
   };
+  if (showReceivers.length) out.showReceivers = showReceivers;
   if (sequence) out.steps = steps;
   return out;
 }

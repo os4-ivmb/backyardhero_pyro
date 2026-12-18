@@ -22,7 +22,9 @@ Automatic effects follow the item description or name. Numbered shells use their
 1. In **Inventory → 3D simulation**, click anywhere on the timeline to seek the preview and linked video. Double-click an empty spot to add an effect, then choose **Aerial** or **Ground**. Double-click the ruler to add at a time already covered by another block. **Add effect** starts at zero or the time you scrubbed to. Adjust **Start (s)** for precise placement.
 2. Choose the effect and check the isolated preview. A **Break** has its own lift delay (1.4 s by default), colors, shape, finish, optional rising tail and optional lift mine. The 0.5″, 1″, 1.25″, 1.75″, 2″ and 3″ tube diameter presets scale the burst and use illustrative heights of 15, 30, 39, 54, 66 and 90 m respectively. **Mine**, **Comet** and **Crossette** have independent height and color settings. A lift mine uses the same settings as a standalone mine and appears at each lift. A rising tail shares the comet's tail effects.
 3. Choose **Add effect** in the dialog to place the block. The first block replaces the automatic preview in the form. Layer as many blocks as needed, including simultaneous starts. Double-click a block to change its time or settings, duplicate it with the displayed settings, or remove it. The main player previews the full sequence.
-4. Choose **Save changes** on the inventory item. A cube in **Tags** indicates a saved custom render on the item, a section or a numbered shell. **Use automatic** removes the selected override. **Export JSON** copies the selected visual.
+4. Choose **Save changes** on the inventory item. A cube in **Tags** indicates a saved custom render on the item, a section or a numbered shell. **Export JSON** copies the selected visual.
+
+Right-click a block and choose **Delete effect** to remove it, including all launches in a multi-fire block. **Delete section effects** removes the blocks in that section and keeps the section itself. The remaining effects keep their times. **Clear all effects** removes every block on the current item or selected shell and returns to the automatic preview. Section and whole-timeline deletions ask for confirmation. You can undo the deletion before making another timeline edit. Choose **Save changes** to keep the result. The saved shot profile stays independent.
 
 The timeline counts seconds from the start of the visual cue. Each break follows its own lift. The preview plays the authored sequence once, even if the item also has a shot profile. Editing the render leaves show cues, inventory duration and device commands unchanged.
 
@@ -40,7 +42,7 @@ New imports from the cloud catalog include any 3D effect saved by an admin. This
 
 Automatic and version 1 cake previews still use the shot profile when available. Without a profile, the preview distributes each stage’s shots across that stage. Editing an older effect or choosing **Use these effects for sections** converts the visual to timeline blocks. To start with the generated shots, choose **Generate from item** before editing.
 
-**Fish (swimming snake)** starts with a brocade spread. Each star then makes several independent turns, leaving a curved glitter trail. The same cue follows the same paths on replay. The generator recognizes both “fish” and “swimming snakes”, including descriptions such as “gold brocade with swimming snakes”. Saved custom effects keep their settings until you choose **Use automatic** or change the effect.
+**Fish (swimming snake)** starts with a brocade spread. Each star then makes several independent turns, leaving a curved glitter trail. The same cue follows the same paths on replay. The generator recognizes both “fish” and “swimming snakes”, including descriptions such as “gold brocade with swimming snakes”. Saved custom effects keep their settings until you clear the timeline or change the effect.
 
 **Aerial → Crossette** lifts as a colored comet and splits into four smaller comets of the same color. **Lift delay (s)** controls how long each comet rises before it splits. Timeline blocks default to 1.4 seconds. Set it to zero for an immediate split. For a multi-fire, successive shots cycle through the selected colors. Each shot counts once. Both “crosette” and “crossette” resolve to this effect.
 
@@ -53,6 +55,10 @@ Add a YouTube link under **Timing source**. In **3D simulation**, choose **Show 
 Move YouTube to the desired starting frame and choose **Set 3D zero here**. Both players pause and the whole item’s 3D timeline returns to 0:00 at that video frame, even during a section preview. Effect positions stay the same.
 
 **Video offset (s)** adjusts the alignment relative to the item’s YouTube start time. A positive offset moves the start later in the recording. The − and + buttons adjust it by 0.05 seconds. **Reset offset** restores the original alignment. Choose **Save changes** to keep the offset for this item and video. The comparison leaves the timing source and shot profile unchanged.
+
+Choose **Show waveform** to see the linked recording’s audio under the effect ruler. Click a peak to seek or double-click to add an effect there. The waveform follows the video offset and the 3D zero point. It stays on the whole item’s time axis during section playback. **Hide waveform** and **Hide video** work independently. Keep the video open to hear it.
+
+The local app uses its YouTube audio tools and FFmpeg on demand. It keeps recent waveforms in memory. In the cloud editor, choose **Load waveform from file**. The file icon also works in the local app if YouTube audio is unavailable. Choose a matching file that starts at the beginning of the video, up to one hour and 96 MB. The browser reads the file locally for this editing session.
 
 ### Sections
 

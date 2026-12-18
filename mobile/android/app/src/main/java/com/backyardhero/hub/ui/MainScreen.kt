@@ -1,24 +1,30 @@
 package com.backyardhero.hub.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Usb
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
@@ -31,81 +37,137 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.backyardhero.hub.AppViewModel
+import com.backyardhero.hub.R
 import com.backyardhero.hub.net.LinkMode
 import com.backyardhero.hub.net.LinkState
 import com.backyardhero.hub.session.ShowPhase
+import com.backyardhero.hub.ui.connect.ConnectScreen
 import com.backyardhero.hub.ui.manual.ManualFireTab
 import com.backyardhero.hub.ui.receivers.ReceiversTab
 import com.backyardhero.hub.ui.settings.HubSettingsSheet
+import com.backyardhero.hub.ui.show.CueSheet
+import com.backyardhero.hub.ui.show.ShowLibrary
 import com.backyardhero.hub.ui.show.ShowTab
 import com.backyardhero.hub.ui.theme.ByhColors
 
-private enum class Tab(val label: String) { SHOW("Show"), RECEIVERS("Receivers"), MANUAL("Manual fire") }
+private enum class Tab(val label: String, val icon: ImageVector) {
+    CONNECT("Connect", Icons.Filled.Router), SHOW("Shows", Icons.Filled.Movie),
+    RECEIVERS("Receivers", Icons.Filled.Sensors), MANUAL("Manual fire", Icons.Filled.Bolt)
+}
+
+private val offlineTabs = listOf(Tab.CONNECT, Tab.SHOW)
+private val hubTabs = listOf(Tab.SHOW, Tab.RECEIVERS, Tab.MANUAL)
 
 @Composable
 fun MainScreen(vm: AppViewModel) {
-    var tab by rememberSaveable { mutableIntStateOf(0) }
+    val link by vm.client.state.collectAsStateWithLifecycle()
+    val hasConnected by vm.hasConnected.collectAsStateWithLifecycle()
+    val state by vm.session.show.collectAsStateWithLifecycle()
+    val connected = link is LinkState.Connected
+    val inSession = connected || (hasConnected && link !is LinkState.NoHub)
+    val tabs = if (inSession) hubTabs else offlineTabs
+    var selected by rememberSaveable { mutableStateOf(Tab.CONNECT) }
     var settingsOpen by remember { mutableStateOf(false) }
+    var previewKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val holder = rememberSaveableStateHolder()
     val snackbar = remember { SnackbarHostState() }
+    val live = state.isLive || state.sequenceFiring
+    val tab = if (selected in tabs) selected else tabs.first()
 
-    LaunchedEffect(Unit) {
-        vm.session.events.collect { snackbar.showSnackbar(it) }
+    LaunchedEffect(inSession) {
+        if (!inSession) settingsOpen = false
+        if (selected !in tabs) selected = tabs.first()
     }
+    // A physical switch can change the session while an operator is reviewing a plan.
+    LaunchedEffect(live) {
+        if (live) {
+            previewKey = null
+            settingsOpen = false
+            selected = Tab.SHOW
+        }
+    }
+    LaunchedEffect(vm) { vm.session.events.collect { snackbar.showSnackbar(it) } }
+    BackHandler(enabled = tab != tabs.first() && previewKey == null) { selected = tabs.first() }
 
     Scaffold(
         containerColor = ByhColors.Background,
-        topBar = { StatusBar(vm, onSettings = { settingsOpen = true }) },
+        topBar = {
+            if (inSession) StatusBar(vm, onSettings = { settingsOpen = true })
+            else OfflineHeader()
+        },
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
             NavigationBar(containerColor = ByhColors.Surface) {
-                Tab.entries.forEachIndexed { i, t ->
+                for (t in tabs) {
                     NavigationBarItem(
-                        selected = tab == i,
-                        onClick = { tab = i },
-                        icon = {
-                            Icon(
-                                when (t) {
-                                    Tab.SHOW -> Icons.Filled.Movie
-                                    Tab.RECEIVERS -> Icons.Filled.Sensors
-                                    Tab.MANUAL -> Icons.Filled.Bolt
-                                },
-                                contentDescription = t.label,
-                            )
-                        },
-                        label = { Text(t.label) },
-                        colors = NavigationBarItemDefaults.colors(indicatorColor = ByhColors.SurfaceHigh),
+                        selected = tab == t,
+                        onClick = { previewKey = null; selected = t },
+                        icon = { Icon(t.icon, contentDescription = null) },
+                        label = { Text(if (t == Tab.SHOW && state.show != null) "Console" else t.label) },
+                        colors = NavigationBarItemDefaults.colors(
+                            indicatorColor = ByhColors.Accent.copy(alpha = 0.16f),
+                            selectedIconColor = ByhColors.Accent, selectedTextColor = ByhColors.Accent,
+                        ),
                     )
                 }
             }
         },
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
-            when (Tab.entries[tab]) {
-                Tab.SHOW -> ShowTab(vm)
-                Tab.RECEIVERS -> ReceiversTab(vm)
-                Tab.MANUAL -> ManualFireTab(vm)
+        Box(
+            Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            Box(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
+                when (tab) {
+                    Tab.CONNECT -> ConnectScreen(vm)
+                    Tab.SHOW -> {
+                        val shows by vm.shows.collectAsStateWithLifecycle()
+                        val preview = previewKey?.let { key ->
+                            state.show?.takeIf { it.storeKey == key } ?: shows.firstOrNull { it.storeKey == key }
+                        }
+                        when {
+                            preview != null && !live -> CueSheet(preview) { previewKey = null }
+                            state.show != null -> ShowTab(vm) { previewKey = it.storeKey }
+                            else -> holder.SaveableStateProvider("library") {
+                                ShowLibrary(vm, connected) { previewKey = it.storeKey }
+                            }
+                        }
+                    }
+                    Tab.RECEIVERS -> holder.SaveableStateProvider("receivers") { ReceiversTab(vm) }
+                    Tab.MANUAL -> ManualFireTab(vm)
+                }
             }
         }
     }
-
-    if (settingsOpen) HubSettingsSheet(vm, onDismiss = { settingsOpen = false })
+    if (settingsOpen && inSession) HubSettingsSheet(vm, onDismiss = { settingsOpen = false })
 }
 
-enum class Tone(val color: Color) {
-    OK(ByhColors.Ok), WARN(ByhColors.Warn), DANGER(ByhColors.Danger), NEUTRAL(ByhColors.TextDim), LIVE(ByhColors.Accent)
+@Composable
+private fun OfflineHeader() {
+    Row(
+        Modifier.fillMaxWidth().background(ByhColors.Surface).statusBarsPadding().padding(end = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.size(54.dp))
+        Text("Backyard Hero", Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("No hub linked", color = ByhColors.TextDim, fontSize = 13.sp)
+    }
 }
 
 @Composable
@@ -114,113 +176,87 @@ private fun StatusBar(vm: AppViewModel, onSettings: () -> Unit) {
     val mode by vm.client.mode.collectAsStateWithLifecycle()
     val dongle by vm.session.dongle.collectAsStateWithLifecycle()
     val switches by vm.session.switches.collectAsStateWithLifecycle()
-    val receivers by vm.session.receivers.collectAsStateWithLifecycle()
-    val registered by vm.session.registered.collectAsStateWithLifecycle()
     val show by vm.session.show.collectAsStateWithLifecycle()
     val now by vm.now.collectAsStateWithLifecycle()
-
-    val known = (registered + receivers.keys)
-    val online = known.count { receivers[it]?.online(now) == true }
-
+    val connected = link is LinkState.Connected
+    val silent = connected && dongle.silent(now)
+    val congested = dongle.queueMax > 0 && dongle.queue * 4 > dongle.queueMax * 3
     Column(
-        Modifier
-            .fillMaxWidth()
-            .background(ByhColors.Surface)
-            .statusBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 8.dp)
+        Modifier.fillMaxWidth().background(ByhColors.Surface).statusBarsPadding()
+            .padding(start = 16.dp, end = 6.dp, bottom = 8.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            val (linkText, linkTone) = when (val l = link) {
-                is LinkState.Connected -> (if (mode == LinkMode.USB) "Connected" else l.label) to Tone.OK
-                is LinkState.Connecting -> "Connecting…" to Tone.WARN
-                is LinkState.Reconnecting -> "Reconnecting…" to Tone.DANGER
-                LinkState.NoHub -> "No hub" to Tone.DANGER
-            }
-            Stat(if (mode == LinkMode.USB) "USB" else "Hub", linkText, linkTone)
-            Spacer(Modifier.width(14.dp))
-            val dongleSilent = link is LinkState.Connected && dongle.silent(now)
-            Stat(
-                "Dongle",
-                when {
-                    link !is LinkState.Connected -> "—"
-                    dongleSilent -> "Silent"
-                    else -> "q ${dongle.queue}/${dongle.queueMax} · ch ${dongle.rfChannel ?: "?"}"
-                },
-                when {
-                    link !is LinkState.Connected -> Tone.NEUTRAL
-                    dongleSilent -> Tone.DANGER
-                    dongle.queueMax > 0 && dongle.queue * 4 > dongle.queueMax * 3 -> Tone.WARN
-                    else -> Tone.OK
-                },
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(
+                if (mode == LinkMode.USB) Icons.Filled.Usb else Icons.Filled.Wifi, null, Modifier.size(20.dp),
+                tint = if (connected && !silent) ByhColors.Ok else ByhColors.Danger,
             )
-            Spacer(Modifier.weight(1f))
-            IconButton(onClick = onSettings, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Filled.Settings, contentDescription = "Hub settings", tint = ByhColors.TextDim)
-            }
+            Text(
+                when {
+                    !connected -> "Reconnecting…"
+                    silent -> "Dongle silent"
+                    mode == LinkMode.USB -> "USB connected"
+                    else -> link.label
+                },
+                Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = if (connected && !silent) ByhColors.Text else ByhColors.Danger,
+            )
+            val known = connected && switches.known
+            val armed = known && switches.armed
+            Text(
+                when {
+                    !known -> "ARM ?"
+                    armed -> "ARMED"
+                    silent -> "ARM ?"
+                    else -> "DISARMED"
+                },
+                color = if (armed) Color.Black else ByhColors.Text, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.background(if (armed) ByhColors.Danger else ByhColors.SurfaceHigh, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+            IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, "Hub settings", tint = ByhColors.TextDim) }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            ArmChip(switches.known, switches.armed)
-            Stat(
-                "Receivers",
-                "$online/${known.size}",
-                when {
-                    known.isEmpty() -> Tone.NEUTRAL
-                    online == known.size -> Tone.OK
-                    online == 0 -> Tone.DANGER
-                    else -> Tone.WARN
-                },
-            )
-            val (showText, showTone) = showSummary(show.phase, show.startAtMs, show.pausedAtMs, now)
-            Stat("Show", showText, showTone)
-            if (switches.manualEngaged) Stat("Mode", "Manual fire", Tone.LIVE)
+        Row(
+            Modifier.fillMaxWidth().padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            ReceiverCount(vm, now, connected && !silent)
+            if (connected && !silent) {
+                Text(
+                    "Q ${dongle.queue}/${dongle.queueMax} · Ch ${dongle.rfChannel ?: "?"}",
+                    color = if (congested) ByhColors.Warn else ByhColors.TextDim, fontSize = 12.sp,
+                )
+            }
+            val status = when (show.phase) {
+                ShowPhase.IDLE -> if (switches.manualEngaged) "Manual" else "Idle"
+                ShowPhase.LOADING -> "Loading"
+                ShowPhase.LOADED -> if (show.sequenceFiring) "Step active" else "Loaded"
+                ShowPhase.LOAD_ERROR -> "Load error"
+                ShowPhase.STARTING, ShowPhase.COUNTDOWN -> "T−${((show.startAtMs ?: now) - now).coerceAtLeast(0).plus(999) / 1000}s"
+                ShowPhase.RUNNING -> clock(now - (show.startAtMs ?: now))
+                ShowPhase.PAUSED -> "Paused"
+                ShowPhase.COMPLETE -> "Complete"
+            }
+            Text(status, color = if (show.phase == ShowPhase.LOAD_ERROR) ByhColors.Danger else ByhColors.Accent,
+                fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
         }
     }
 }
 
-private fun showSummary(phase: ShowPhase, startAt: Long?, pausedAt: Long?, now: Long): Pair<String, Tone> = when (phase) {
-    ShowPhase.IDLE -> "—" to Tone.NEUTRAL
-    ShowPhase.LOADING -> "Loading" to Tone.WARN
-    ShowPhase.LOADED -> "Loaded" to Tone.OK
-    ShowPhase.LOAD_ERROR -> "Load error" to Tone.DANGER
-    ShowPhase.STARTING -> "Starting T-${secs(startAt, now)}" to Tone.LIVE
-    ShowPhase.COUNTDOWN -> "T-${secs(startAt, now)}" to Tone.LIVE
-    ShowPhase.RUNNING -> "Running ${clock(startAt?.let { now - it } ?: 0)}" to Tone.LIVE
-    ShowPhase.PAUSED -> "Paused ${clock(if (startAt != null && pausedAt != null) pausedAt - startAt else 0)}" to Tone.WARN
-    ShowPhase.COMPLETE -> "Complete" to Tone.OK
+@Composable
+private fun RowScope.ReceiverCount(vm: AppViewModel, now: Long, fresh: Boolean) {
+    val receivers by vm.displayedReceivers.collectAsStateWithLifecycle()
+    val registered by vm.session.registered.collectAsStateWithLifecycle()
+    val known = receivers.size + registered.count { it !in receivers }
+    val online = receivers.values.count { it.online(now) }
+    Text(
+        if (fresh) "$online/$known online" else "Status unavailable",
+        Modifier.weight(1f), fontSize = 12.sp,
+        color = if (fresh && online != known) ByhColors.Warn else ByhColors.TextDim,
+    )
 }
-
-private fun secs(startAt: Long?, now: Long): Long = ((startAt ?: now) - now).coerceAtLeast(0) / 1000
 
 fun clock(ms: Long): String {
-    val s = (ms.coerceAtLeast(0) / 1000)
-    return "%d:%02d".format(s / 60, s % 60)
-}
-
-@Composable
-fun Stat(label: String, value: String, tone: Tone) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(8.dp).background(tone.color, CircleShape))
-        Spacer(Modifier.width(5.dp))
-        Text(label, color = ByhColors.TextDim, fontSize = 11.sp)
-        Spacer(Modifier.width(4.dp))
-        Text(value, color = ByhColors.Text, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-    }
-}
-
-@Composable
-private fun ArmChip(known: Boolean, armed: Boolean) {
-    val (text, bg) = when {
-        !known -> "ARM ?" to ByhColors.SurfaceHigh
-        armed -> "ARMED" to ByhColors.Danger
-        else -> "SAFE" to ByhColors.SurfaceHigh
-    }
-    Text(
-        text,
-        color = if (armed && known) Color.White else ByhColors.TextDim,
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Bold,
-        modifier = Modifier
-            .background(bg, RoundedCornerShape(4.dp))
-            .padding(horizontal = 8.dp, vertical = 2.dp),
-    )
+    val seconds = ms.coerceAtLeast(0) / 1000
+    return "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
 }

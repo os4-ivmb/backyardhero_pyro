@@ -31,6 +31,7 @@ data class WifiNetworkInfo(
     val secured: Boolean,
 ) {
     val looksLikeHub: Boolean get() = ssid.startsWith(HubDefaults.SSID_PREFIX)
+    @Suppress("DEPRECATION") // Keep a consistent five-step scale on API 29 and later.
     val signalBars: Int get() = WifiManager.calculateSignalLevel(levelDbm, 5)
 }
 
@@ -167,9 +168,14 @@ class HubWifi(context: Context) {
     fun join(ssid: String, password: String?) {
         releaseJoin()
         _joinState.value = JoinState.Joining(ssid)
-        val spec = WifiNetworkSpecifier.Builder().setSsid(ssid).apply {
-            if (!password.isNullOrEmpty()) setWpa2Passphrase(password)
-        }.build()
+        val spec = try {
+            WifiNetworkSpecifier.Builder().setSsid(ssid).apply {
+                if (!password.isNullOrEmpty()) setWpa2Passphrase(password)
+            }.build()
+        } catch (_: IllegalArgumentException) {
+            _joinState.value = JoinState.Failed(ssid, "Check the network name and password or join in Wi-Fi settings.")
+            return
+        }
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -192,7 +198,12 @@ class HubWifi(context: Context) {
             }
         }
         joinCallback = cb
-        connectivity.requestNetwork(request, cb)
+        try {
+            connectivity.requestNetwork(request, cb)
+        } catch (_: SecurityException) {
+            joinCallback = null
+            _joinState.value = JoinState.Failed(ssid, "Allow Wi-Fi access or join in Wi-Fi settings.")
+        }
     }
 
     fun releaseJoin() {

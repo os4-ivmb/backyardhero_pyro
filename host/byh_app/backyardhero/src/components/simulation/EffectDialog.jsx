@@ -292,7 +292,7 @@ export default function EffectDialog({ initial, editing, onClose, onApply, onDel
         <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-border-subtle px-4 py-3">
           {editing && <div className="mr-auto flex items-center gap-1">
             <Button type="button" size="sm" variant="ghost" aria-label="Delete effect" title="Delete effect"
-              onClick={() => { try { onDelete(); } catch (err) { setError(err.message); } }}
+              onClick={async () => { try { await onDelete(); } catch (err) { setError(err.message); } }}
               className="text-danger-fg"><FiTrash2 /></Button>
             <Button type="button" size="sm" variant="ghost" aria-label="Duplicate effect" title="Duplicate effect" disabled={!entry}
               onClick={() => apply(true)} leading={<FiCopy />}><span className="hidden sm:inline">Duplicate</span></Button>
