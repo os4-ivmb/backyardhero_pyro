@@ -65,7 +65,7 @@ test('3D shot profiles are editable without a video and replacement requires an 
     { style: 'salute', colors: ['#abcdef'], at: 0, liftDelay: 1.234 },
   ] } });
   db.prepare("UPDATE inventory SET type='CAKE_350G', metadata=?, duration=12 WHERE id=1").run(metadata);
-  const expected = [[1234, 1554, '#abcdef']];
+  const expected = [[0, 1554, '#abcdef']];
   assert.equal((await request('POST', render)).status, 201);
   const { data } = await request('GET');
   assert.deepEqual(data.shot_timestamps, expected);

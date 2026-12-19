@@ -507,7 +507,7 @@ export default function ShowControl({
 }) {
   const { stagedShow, setStagedShow, saveConsoleSettings, systemConfig } = useAppStore();
   const stateData = useStateAppStore((s) => s.stateData);
-  const { mode, isShowLoaded, protoStatus, isArmed, startSwActive } = useAppMode();
+  const { mode, isShowLoaded, protoStatus, isArmed, startSwActive, isManualFire } = useAppMode();
   // Receiver verification for the staged show. Drives the Load Show
   // disabled/blocked state below: if the show references a missing /
   // disabled / under-cued receiver the operator can't load until they
@@ -753,7 +753,9 @@ export default function ShowControl({
         variant: "warn",
         disabled: true,
         icon: <FaClock aria-hidden />,
-        hint: "Turn the show start switch on",
+        hint: isManualFire
+          ? "Turn on Show Start. Manual Fire can stay on."
+          : "Turn on Show Start.",
       };
       // Armed + start switch on but the daemon hasn't asserted
       // waiting_for_client_start yet. This is a sub-second transient
@@ -769,7 +771,7 @@ export default function ShowControl({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLive, isLoadingShow, waitingClientStart, dstc, isShowLoaded, hasErrors, isReadyToFire,
-      allReceiversOnline, errors?.length, protoStatus, isArmed, startSwActive,
+      allReceiversOnline, errors?.length, protoStatus, isArmed, startSwActive, isManualFire,
       showRcvVerification.hasError, showRcvVerification.summary,
       // W5/stale-closure: the primary action's onClick (handleLoad) closes
       // over the staged show's id + auth code; recompute when those change

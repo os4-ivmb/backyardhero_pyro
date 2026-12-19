@@ -49,7 +49,7 @@ export default function MobileStatusBar() {
   const handleSocketMessage = useStateAppStore((s) => s.handleSocketMessage);
   const patchStateData = useStateAppStore((s) => s.patchStateData);
   const {
-    mode,
+    isManualFire,
     daemonActive,
     deviceRunning,
     deviceIsTransmitting,
@@ -408,10 +408,10 @@ export default function MobileStatusBar() {
                 {restartingDongle ? "Restarting…" : "Restart base"}
               </button>
             ) : null}
-            {mode.id === "manual_fire" ? (
+            {linkOk && daemonActive && isManualFire ? (
               <div className="col-span-2 flex justify-center">
                 <Badge tone="armed" leading={<Dot tone="armed" pulse />}>
-                  Manual fire active
+                  Manual fire on
                 </Badge>
               </div>
             ) : null}

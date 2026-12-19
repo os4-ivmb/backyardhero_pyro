@@ -22,7 +22,7 @@ import useStateAppStore from "@/store/useStateAppStore";
 //   disconnected   — WS / daemon unreachable.
 //   live           — proto_handler running (STARTED / countdown).
 //   armed          — device_is_armed AND show is loaded (live-fire imminent).
-//   manual_fire    — manual_fire_active (key turned).
+//   manual_fire    — manual_fire_active with no loaded show.
 //   ready          — Show loaded and pre-checks pass.
 //   standby        — Show staged but not yet loaded.
 //   design         — Default. Editing / browsing inventory.
@@ -54,7 +54,7 @@ export const APP_MODES = {
     id: "manual_fire",
     label: "Manual Fire",
     tone: "armed",
-    description: "Key turned — manual fire active.",
+    description: "Manual fire key is on.",
   },
   armed: {
     id: "armed",
@@ -132,7 +132,7 @@ export default function useAppMode() {
     if (!wsAlive || !daemonActive) return APP_MODES.disconnected;
     if (isLiveProto) return APP_MODES.live;
     if (isArmed && showLoaded) return APP_MODES.armed;
-    if (isManualFire) return APP_MODES.manual_fire;
+    if (isManualFire && !showLoaded) return APP_MODES.manual_fire;
     if (showLoaded && fireCheckFailures === 0) return APP_MODES.ready;
     if (showLoaded) return APP_MODES.standby; // Loaded but pre-checks failing.
     return APP_MODES.design;

@@ -94,7 +94,7 @@ export default function StatusBar() {
   const handleSocketMessage = useStateAppStore((s) => s.handleSocketMessage);
   const patchStateData = useStateAppStore((s) => s.patchStateData);
   const {
-    mode,
+    isManualFire,
     daemonActive,
     deviceRunning,
     deviceIsTransmitting,
@@ -529,9 +529,9 @@ export default function StatusBar() {
           <span className="font-mono text-base text-fg-primary num">{cursorText}</span>
         </div>
 
-        {mode.id === "manual_fire" ? (
+        {linkOk && daemonActive && isManualFire ? (
           <Badge tone="armed" leading={<Dot tone="armed" pulse />}>
-            Manual fire active
+            Manual fire on
           </Badge>
         ) : null}
       </div>

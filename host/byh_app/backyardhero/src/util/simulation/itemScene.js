@@ -16,11 +16,9 @@ export function itemScene(item, shell, segment) {
 
 export function renderShotProfile(item) {
   if (!cakeTypesWithFiringProfiles(item?.type) || !savedEffect(item)) return null;
-  // Profiles mark visible effects. A break starts after its lift, a lift
-  // mine starts at launch, and a comet or crossette includes its full
-  // ascent and any end break or split in the same profile entry.
-  // Keep coincident events and round only the final endpoints to ms.
-  return itemScene(item).events.map(({ time, life, color }) => [
-    Math.round(time * 1000), Math.round((time + life) * 1000), color,
-  ]);
+  // The scene orders breaks by burst time. Profiles run from launch to
+  // the last fade, so different lift delays can change the shot order.
+  return itemScene(item).events.map(({ time, rise, life, color }) => [
+    Math.round(Math.max(0, time - rise) * 1000), Math.round((time + life) * 1000), color,
+  ]).sort((a, b) => a[0] - b[0]);
 }

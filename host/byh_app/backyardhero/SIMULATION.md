@@ -58,7 +58,9 @@ The timeline counts seconds from the start of the visual cue. Each break follows
 
 On a multishot item, choose **Save as shot timing profile** below a custom 3D timeline. Review the count and end time, then confirm to save the item and the profile together. This uses the entire item even when you’re previewing one section. You can open the profile from the chart icon in **Inventory → Tags** with or without a video.
 
-Each entry stores the visible start and end in milliseconds and the effect’s starting color. Color fades stay in the 3D render. Breaks start after the lift delay. Lift mines get separate entries. A comet and its end break share one entry, as do a crossette and its split. Simultaneous effects keep separate entries, and a fountain keeps its full duration.
+Each entry stores the shot’s launch and end times in milliseconds, along with its starting color. For an aerial break, the profile starts at launch and ends when the burst fades, so the duration includes the lift. Each launch in a multi-fire block keeps its own start time.
+
+Color fades stay in the 3D render. Lift mines get separate entries. A comet and its end break share one entry, as do a crossette and its split. Simultaneous effects keep separate entries, and a fountain keeps its full duration.
 
 The profile is a snapshot. Later edits to either timeline stay independent. Choose **Save as shot timing profile** again to replace the profile after confirmation. The video offset and the item duration stay as entered.
 

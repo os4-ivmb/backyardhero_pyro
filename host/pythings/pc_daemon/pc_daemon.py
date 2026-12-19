@@ -1366,21 +1366,12 @@ class FireworkDaemon:
                 arming_state = gpio_handler.read_key(ARMING_GPIO_KEY)
                 man_fire_state = gpio_handler.read_key(MAN_FIRE_GPIO_KEY)
 
-
-                if self.last_man_fire_state == LOW and man_fire_state == HIGH:
-                    print("Manual Fire Disabled.")
-                    if self.protocol_handler.show_loaded:
-                        self.led_handler.update("show_run_state", RUN_STATE.STOPPED.value)
-                    else:
-                        self.led_handler.update("show_run_state", RUN_STATE.OFF.value)
-                    self.man_fire_enabled=False
-
-                elif self.last_man_fire_state == HIGH and man_fire_state == LOW:
-                    
-                    print("Manual Fire Enabled. Schedule Stopped")
-                    self.stop_schedule(False)
-                    self.man_fire_enabled=True
-                    self.led_handler.update("show_run_state",RUN_STATE.MANUAL_FIRE.value)
+                # The manual key gates individual cues. A loaded timeline
+                # keeps control of the run LED, including during countdown.
+                self.man_fire_enabled = man_fire_state == LOW
+                if self.last_man_fire_state != man_fire_state and not self.protocol_handler.show_loaded:
+                    state = RUN_STATE.MANUAL_FIRE if self.man_fire_enabled else RUN_STATE.OFF
+                    self.led_handler.update("show_run_state", state.value)
 
                 # Arming switch logic
                 if self.last_arming_state == LOW and arming_state == HIGH:
@@ -1400,17 +1391,10 @@ class FireworkDaemon:
                 if arming_state == LOW:  # Only allow actions if the system is armed
                     if self.last_switch_state == HIGH and switch_state == LOW:
                         print("Start/stop switch transitioned from HIGH to LOW")
-                        if not self.protocol_handler:
-                            pass
-                        else:
+                        if self.protocol_handler:
                             if self.protocol_handler.show_loaded:
-                                print("Schedule found")
-                                if(not self.man_fire_enabled):
-                                    self.start_schedule()
-                                else:
-                                    self.write_error("Cannot start a show when manual fire is enabled. Hit Stop, disengage manual fire, then try again.")
-                                    self.led_handler.update("error_state", ERR_STATE.DAEMON.value)
-                            elif(self.man_fire_enabled):
+                                self.start_schedule()
+                            elif self.man_fire_enabled:
                                 self.led_handler.update("show_run_state",RUN_STATE.MANUAL_FIRE.value)
                             else:
                                 self.write_error("Tried to start show but no show loaded and manual fire is off.")
@@ -1475,6 +1459,10 @@ class FireworkDaemon:
         its fire key live and every manual-fire gate is on. Runs after the
         switch-edge logic in monitor_switch, so an edge's own LED update
         lands first."""
+        # A stale sequence heartbeat must never replace a timeline's status.
+        if self.protocol_handler and self.protocol_handler.show_loaded:
+            self._sequence_led_on = False
+            return
         gates = arming_state == LOW and switch_state == LOW and man_fire_state == LOW
         want = gates and time.monotonic() < self._sequence_run_until
         if want and not self._sequence_led_on:
@@ -1786,11 +1774,13 @@ class FireworkDaemon:
         # and broadcasts a 433MHz TX packet straight from (zone, target)
         # -- there are no DB rows backing Bilusocn zones now (they live
         # on shows). Native (or omitted) keeps the existing behaviour.
-        if(gpio_handler.read_key(ARMING_GPIO_KEY) != LOW):
+        # For Start and Manual Fire require both the last monitor sample and
+        # the current level. A release may arrive between polls.
+        if gpio_handler.read_key(ARMING_GPIO_KEY) != LOW:
             self.write_error(f"Cannot manually fire zone:{zone} target:{target} if arming switch is not on.")
-        elif(self.last_switch_state != LOW):
-            self.write_error(f"Cannot manually fire zone:{zone} target:{target}  if start switch is not on.")
-        elif(self.last_man_fire_state != LOW):
+        elif self.last_switch_state != LOW or gpio_handler.read_key(SWITCH_GPIO_KEY) != LOW:
+            self.write_error(f"Cannot manually fire zone:{zone} target:{target} if start switch is not on.")
+        elif self.last_man_fire_state != LOW or gpio_handler.read_key(MAN_FIRE_GPIO_KEY) != LOW:
             self.write_error(f"Cannot manually fire zone:{zone} target:{target} if system is not in manual fire mode.")
         else:
             self.protocol_handler.handle_manual_fire(zone, target, kind=kind)
@@ -2319,6 +2309,8 @@ class FireworkDaemon:
         self.led_handler.update("show_load_state",RUN_STATE.OFF.value)
         if(self.protocol_handler):
             self.protocol_handler.unload_show()
+        state = RUN_STATE.MANUAL_FIRE if self.man_fire_enabled else RUN_STATE.OFF
+        self.led_handler.update("show_run_state", state.value)
         self.current_schedule = None
         self.loaded_show_name = None
         self.loaded_show_id = None
@@ -2424,6 +2416,8 @@ class FireworkDaemon:
     def signal_show_loaded(self, show_id):
         self.loaded_show_id = show_id
         self.led_handler.update("show_load_state", LOAD_STATE.LOADED.value)
+        if self.is_armed and not self.start_sw_active:
+            self.led_handler.update("show_run_state", RUN_STATE.ARMED.value)
         self.write_time_cursor(0)
 
     def signal_show_load_failed(self, reason=""):
@@ -2515,16 +2509,11 @@ class FireworkDaemon:
             if hasattr(self.protocol_handler, 'set_beat_flash'):
                 self.protocol_handler.set_beat_flash(row[4], row[5])
             if(self.protocol_handler.load_show(firing_array, show_id, show_receivers=show_receivers)):
-                self.led_handler.update("show_load_state", LOAD_STATE.LOADED.value)
                 print(f"Show ID {show_id} loaded and processed.")
                 self.loaded_show_name = row[0]
-                self.loaded_show_id = show_id
-                self.write_time_cursor(0)
+                self.signal_show_loaded(show_id)
                 # Set the schedule but don't start it yet
                 self.current_schedule = firing_array
-                if(self.is_armed):
-                    print("SRS ARM")
-                    self.led_handler.update("show_run_state", RUN_STATE.ARMED.value)
                 self.refresh_check_errors()
             else:
                 if(self.protocol_handler.load_waiting):

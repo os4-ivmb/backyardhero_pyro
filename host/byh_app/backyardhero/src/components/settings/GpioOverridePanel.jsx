@@ -40,7 +40,7 @@ const SWITCHES = [
   {
     key: "manfire",
     label: "Manual fire",
-    hint: "The manual-fire key. On = manual fire mode engaged.",
+    hint: "Controls individual cues. Changing it does not start or stop a show.",
   },
 ];
 

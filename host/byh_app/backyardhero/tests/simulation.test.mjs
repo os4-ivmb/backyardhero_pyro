@@ -580,6 +580,20 @@ test("rack geometry follows the current layout and cell keys, independent of fus
   }
 });
 
+test("shot profiles follow launch times even when the bursts appear out of order", () => {
+  const spider = { style: "spider", at: 0, liftDelay: 1.21, colors: ["#00ff00"] };
+  const later = { ...spider, at: 1.66, colors: ["#ff0000"] };
+  const profile = (...entries) => renderShotProfile({
+    type: "CAKE_200G", metadata: withEffect({}, timeline(...entries)),
+  });
+  assert.deepEqual(profile(spider, { ...spider, at: 0.5, liftDelay: 0.1, colors: ["#ffffff"] }, later), [
+    [0, 2710, "#00ff00"],
+    [500, 2100, "#ffffff"],
+    [1660, 4370, "#ff0000"],
+  ]);
+  assert.deepEqual(profile(later), [[1660, 4370, "#ff0000"]]);
+});
+
 test("shot profiles capture the whole render including concurrent colors, delays and exact durations", () => {
   const effect = timeline(
     { ...fountain, duration: 8.125 },
@@ -594,9 +608,9 @@ test("shot profiles capture the whole render including concurrent colors, delays
     [0, 8125, "#ffaa00"],
     [2000, 3650, "#ff0000"],
     [2000, 6050, "#55dd77"],
+    [2000, 5700, "#0099ff"],
     [2375, 4025, "#ff0000"],
-    [3400, 5700, "#0099ff"],
-    [3775, 6075, "#ffffff"],
+    [2375, 6075, "#ffffff"],
     [6000, 6320, "#1599fe"],
     [6000, 6320, "#1599fe"],
   ]);
@@ -616,7 +630,9 @@ test("profiles require a saved multishot render and handle older effects, founta
   assert.equal(renderShotProfile({ type: "CAKE_200G", name: "10 shot" }), null);
   assert.equal(renderShotProfile({ ...split, metadata: { simulation3d: timeline() } }), null);
   assert.equal(renderShotProfile({ ...split, type: "AERIAL_SHELL" }), null);
-  assert.equal(renderShotProfile(split).length, 40);
+  const legacyShots = renderShotProfile(split);
+  assert.equal(legacyShots.length, 40);
+  assert.equal(legacyShots[0][0], 0);
   for (const type of ["CAKE_FOUNTAIN", "GENERIC"]) {
     const item = { type, metadata: { simulation3d: timeline(fountain, comet) } };
     const shots = renderShotProfile(item);

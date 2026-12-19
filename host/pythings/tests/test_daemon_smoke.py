@@ -148,7 +148,8 @@ def test_switch_errors_sleep_and_are_rate_limited(daemon, modules, monkeypatch):
             daemon.running = False
     monkeypatch.setattr(daemon, 'load_webact_state_and_settings', broken)
     monkeypatch.setattr(daemon, 'write_error', errors.append)
-    monkeypatch.setattr(modules[0].time, 'sleep', sleep)
+    # Do not count sleeps from the command window's background thread.
+    monkeypatch.setattr(modules[0], 'time', SimpleNamespace(sleep=sleep, monotonic=time.monotonic))
     daemon.monitor_switch()
     assert sleeps == [.1, .1, .1]
     assert len(errors) == 1

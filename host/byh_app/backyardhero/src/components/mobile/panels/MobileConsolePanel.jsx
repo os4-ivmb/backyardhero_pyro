@@ -168,7 +168,7 @@ function MobileShowPicker() {
 function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFire, countdownSeconds }) {
   const { stagedShow, setStagedShow } = useAppStore();
   const stateData = useStateFields(["fw_state.show_running", "fw_state.waiting_for_client_start", "fw_state.dstc", "fw_state.loaded_show_id", "fw_state.proto_handler_status", "fw_state.sst", "fw_state.receivers", "fw_state.fire_check_failures", "fw_state.proto_handler_errors"]);
-  const { mode, isShowLoaded, protoStatus, isArmed, startSwActive } = useAppMode();
+  const { mode, isShowLoaded, protoStatus, isArmed, startSwActive, isManualFire } = useAppMode();
   const showRcvVerification = useShowReceiverVerification();
 
   const handlerInStartPhase =
@@ -304,7 +304,9 @@ function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFir
         variant: "warn",
         disabled: true,
         icon: <FaClock aria-hidden />,
-        hint: "Turn the show start switch on",
+        hint: isManualFire
+          ? "Turn on Show Start. Manual Fire can stay on."
+          : "Turn on Show Start.",
       };
     }
     return {
@@ -316,7 +318,7 @@ function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFir
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isLive, isLoadingShow, waitingClientStart, dstc, isShowLoaded, hasErrors, isReadyToFire,
-    allReceiversOnline, errors?.length, protoStatus, isArmed, startSwActive,
+    allReceiversOnline, errors?.length, protoStatus, isArmed, startSwActive, isManualFire,
     showRcvVerification.hasError, showRcvVerification.summary,
   ]);
 

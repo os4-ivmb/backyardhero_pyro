@@ -21,8 +21,8 @@ import {
 // Previously this screen showed the firing grid all the time and put a
 // blocking red banner on top when a precondition wasn't met. The redesign
 // inverts that: the firing grid only renders when the system is genuinely
-// ready (active protocol + manual_fire_active + device_is_armed + no loaded
-// show). Otherwise we show a clear, large "gate" describing the missing
+// ready (live link, active protocol, ARM, Show Start and Manual Fire).
+// Otherwise we show a clear, large "gate" describing the missing
 // condition.
 //
 // Two tabs split the firing surface by RF transport:
@@ -501,20 +501,17 @@ export default function ManualFirePanel() {
   // written", not "daemon accepted" — but a failed POST should still be
   // visible rather than silent, W5).
   const [fireError, setFireError] = useState(null);
-  const stateData = useStateFields(["fw_state.active_protocol", "fw_state.device_is_armed", "fw_state.loaded_show_id", "fw_state.manual_fire_active", "fw_state.receivers", "fw_state.settings", "fw_state.show_loaded"]);
+  const stateData = useStateFields(["fw_state.loaded_show_id", "fw_state.dstc", "fw_state.receivers", "fw_state.settings"]);
   const { systemConfig, stagedShow } = useAppStore();
-  const { wsAlive, daemonActive } = useAppMode();
+  const {
+    wsAlive, daemonActive, activeProtocol, isManualFire, isArmed, startSwActive, isShowLoaded,
+  } = useAppMode();
 
   const fw = stateData.fw_state || {};
   const receiverMap = fw.receivers || systemConfig.receivers || EMPTY_RECEIVER_MAP;
-  const showLoaded = !!fw.show_loaded || !!fw.loaded_show_id;
-  const hasProtocol = !!fw.active_protocol;
-  const keyTurned = !!fw.manual_fire_active;
-  const armSwitchActive = !!fw.device_is_armed;
   const receiverTimeoutMs = normalizeReceiverTimeoutMs(fw.settings?.receiver_timeout_ms);
 
-  // Compute the primary blocker (if any). Priority: link-down → show-loaded
-  // → no protocol → manual key → arm switch.
+  // The same three switches gate manual cues with or without a timeline.
   const blocker = useMemo(() => {
     // W5: never present a clickable fire grid against frozen telemetry.
     // If the WS link is stale or the daemon is down we can't trust ANY
@@ -525,32 +522,36 @@ export default function ManualFirePanel() {
       body: "The live connection to the firing controller is stale. Manual fire is disabled until telemetry resumes.",
       tone: "danger",
     };
-    if (showLoaded) return {
-      icon: <FaTriangleExclamation />,
-      title: "Manual fire disabled while a show is loaded",
-      body: "Unload the active show on the Console tab before using manual fire.",
-      tone: "danger",
-    };
-    if (!hasProtocol) return {
+    if (!activeProtocol) return {
       icon: <FaTriangleExclamation />,
       title: "No active firing protocol",
       body: "Wait for the daemon to bind to a transmitter and an active protocol, then come back.",
       tone: "warn",
     };
-    if (!keyTurned) return {
+    if (!isManualFire) return {
       icon: <FaKey />,
-      title: "Turn the key on the box",
-      body: "Manual fire requires the physical key on the firing controller to be in the manual position. Once turned, the fire grid will appear here.",
+      title: "Manual fire key is off",
+      body: "The manual fire key controls individual cues. Turning it on or off does not start or stop a show.",
       tone: "warn",
     };
-    if (!armSwitchActive) return {
+    if (!isArmed) return {
       icon: <FaTriangleExclamation />,
       title: "ARM switch is off",
-      body: "Manual fire commands are blocked until the controller is armed. Turn the ARM switch on to reveal the fire grid.",
+      body: "Manual fire requires the controller to be armed.",
+      tone: "danger",
+    };
+    if (!startSwActive) return {
+      icon: <FaTriangleExclamation />,
+      title: "Show Start is off",
+      body: !isShowLoaded
+        ? "Manual fire requires ARM, Show Start and Manual Fire to be on."
+        : fw.dstc
+        ? "Turning on Show Start enables manual cues and makes Launch available on the Console."
+        : "Turning on Show Start also starts the loaded show.",
       tone: "danger",
     };
     return null;
-  }, [wsAlive, daemonActive, showLoaded, hasProtocol, keyTurned, armSwitchActive]);
+  }, [wsAlive, daemonActive, activeProtocol, isManualFire, isArmed, startSwActive, isShowLoaded, fw.dstc]);
 
   // Native fire goes through the daemon's DB-resolved path; Bilusocn
   // bypasses resolution entirely (no DB row exists for the zone) and
@@ -605,7 +606,8 @@ export default function ManualFirePanel() {
     () => buildCueAssignmentMap(stagedShow?.items),
     [stagedShow?.items]
   );
-  const showCueAssignments = !showLoaded && !!stagedShow?.id;
+  // A second client may have loaded a different show from the one staged here.
+  const showCueAssignments = !!stagedShow?.id && (!isShowLoaded || stagedShow.id === fw.loaded_show_id);
 
   // ---- Bilusocn fixed cue grid -----------------------------------------
   // Bilusocn zones always expose 12 cues (three 4ch dipswitch ranges
@@ -627,11 +629,13 @@ export default function ManualFirePanel() {
   return (
     <Section
       title="Manual fire"
-      description="Direct cue ignition. Pick a receiver, then fire its cues."
+      description={isShowLoaded && !blocker
+        ? "Manual cues fire immediately. The loaded show keeps its schedule, including any cues you fire here."
+        : "Direct cue ignition. Pick a receiver, then fire its cues."}
       actions={
-        keyTurned && armSwitchActive && !blocker
+        !blocker
           ? <Badge tone="armed" pulse>Manual fire active</Badge>
-          : keyTurned && !armSwitchActive
+          : isManualFire && !isArmed
           ? <Badge tone="danger">ARM switch off</Badge>
           : <Badge tone="neutral">Idle</Badge>
       }

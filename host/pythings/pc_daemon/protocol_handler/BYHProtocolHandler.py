@@ -2106,9 +2106,8 @@ class BYHProtocolHandler:
 
     def handle_manual_fire(self, zone, target, kind=None):
         # Bilusocn manual fire is a direct broadcast: there is no DB
-        # receiver row to resolve, since 433MHz zones now live on shows
-        # and the manual-fire screen is gated to "no show loaded". The
-        # host sends `kind="bilusocn"` to opt into the resolver bypass;
+        # receiver row to resolve, since 433MHz zones live on shows.
+        # The host sends `kind="bilusocn"` to opt into the resolver bypass;
         # we just translate (zone, target) into a TX packet and ship it.
         if kind == "bilusocn":
             try:
