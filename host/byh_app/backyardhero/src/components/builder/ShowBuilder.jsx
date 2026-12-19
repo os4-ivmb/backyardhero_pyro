@@ -39,6 +39,7 @@ import ControlsTab from "./ControlsTab";
 import HistoryPanel from "./HistoryPanel";
 import SequenceEditor from "./SequenceEditor";
 import { AddInventoryForm } from "../inventory/InventoryManager";
+import { inventoryDelay, isSingleShot, singleShotOptions, singleShotTypes } from "@/util/singleShot";
 import { SegmentsBadge } from "../inventory/InventoryList";
 import { computeShowWarnings } from "@/util/showWarnings";
 import useStateFields from "@/store/useStateFields";
@@ -60,6 +61,7 @@ import { normalizeYouTubeUrl } from "@/util/youtube";
 import { parseOptionalUnitCost } from "@/util/inventoryUnitCost";
 import usePersistentState from "@/utils/usePersistentState";
 import RackShellsSelector from "./RackShellsSelector";
+import CueLaunchModal from "./CueLaunchModal";
 import CellShellSelector from "./CellShellSelector";
 import WaveSurfer from 'wavesurfer.js';
 import { analyzeAudioFile, bpmFromTapTimes } from "@/utils/bpmAnalyzer";
@@ -117,6 +119,7 @@ const ADD_ITEM_TYPES = [
   { value: "CAKE_350G", label: "Cake 350g" },
   { value: "CAKE_500G", label: "Cake 500g" },
   { value: "COMPOUND_CAKE", label: "Compound cake" },
+  ...singleShotOptions,
   { value: "AERIAL_SHELL", label: "Aerial shell" },
   { value: "GENERIC", label: "Generic / placeholder" },
   { value: "FUSE", label: "Fuse" },
@@ -145,6 +148,7 @@ export const mergeCues = (receivers) => {
 
 // Item types that support firing multiples of the same physical item per cue.
 const MULTIPLE_FIRE_TYPES = new Set([
+  ...singleShotTypes,
   "CAKE_FOUNTAIN",
   "CAKE_200G",
   "CAKE_350G",
@@ -161,11 +165,10 @@ const SECTION_SELECT_TOOLTIP =
 
 // `stepLabel` (e.g. "step 3") switches the copy to manual-sequence wording and
 // hides the timeline-only start time.
-// Aerial shells rarely have a length in inventory; without one the timeline
-// draws them as "unknown length". Give such cues a 1s burst by default.
+// Give single shots and aerial shells without a duration a 1s timeline span.
 const DEFAULT_AERIAL_SHELL_DURATION_SEC = 1;
 const withDefaultShellDuration = (cue) =>
-  cue && cue.type === "AERIAL_SHELL" && !(Number(cue.duration) > 0)
+  cue && (cue.type === "AERIAL_SHELL" || isSingleShot(cue.type)) && !(Number(cue.duration) > 0)
     ? { ...cue, duration: DEFAULT_AERIAL_SHELL_DURATION_SEC }
     : cue;
 
@@ -203,6 +206,13 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
   const [target, setTarget] = useState(null);
   const [metaLabel, setMetaLabel] = useState("");
   const [metaDelaySec, setMetaDelaySec] = useState(0);
+  const [launch, setLaunch] = useState({});
+  const [launchOpen, setLaunchOpen] = useState(false);
+  const hasLaunch = (launch.launchAngle ?? 90) !== 90 || (launch.launchElevationFt ?? 0) !== 0;
+  useEffect(() => {
+    setLaunchOpen(false);
+    setLaunch({ launchAngle: editItem?.launchAngle, launchElevationFt: editItem?.launchElevationFt });
+  }, [isOpen, editItem]);
   // Duration (seconds) for GENERIC / placeholder cues. Other item types
   // derive duration from their inventory item / composite structure, so
   // this is only surfaced and used when selectedType === "GENERIC".
@@ -585,7 +595,14 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
     // place instead of appending a new one.
     // For a new cue, emit one copy per routing (deep-cloned past the first so
     // composite structures aren't shared between cues).
-    const emit = (obj) => {
+    const emit = (item) => {
+      // Composite edit paths can carry a copy of the old cue. Clear it
+      // on reset and keep the normal add payload free of preview fields.
+      const obj = { ...item };
+      delete obj.launchAngle;
+      delete obj.launchElevationFt;
+      if ((launch.launchAngle ?? 90) !== 90) obj.launchAngle = launch.launchAngle;
+      if (launch.launchElevationFt) obj.launchElevationFt = launch.launchElevationFt;
       if (isEdit) {
         onAdd({ ...obj, id: editItem.id });
         return;
@@ -625,8 +642,7 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
       // This matches the behavior for fused lines
       // "No fuse delay" (ignitor in the lift charge) drops the fuse term.
       const skipFuse = isAerialShell && noFuseDelay;
-      const itemDelay = (skipFuse ? 0 : (selectedItem.fuse_delay || selectedItem.fuseDelay || 0))
-        + (selectedItem.type === "AERIAL_SHELL" ? (selectedItem.lift_delay || 0) : 0);
+      const itemDelay = inventoryDelay(selectedItem, { noFuseDelay: skipFuse });
 
       // Number of physical items fired together on this cue. Stored only when >1
       // so legacy items continue to behave as singles. Used by loadout/cost.
@@ -899,6 +915,14 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
             : `Cue · t = ${Number(startAtSec || 0).toFixed(2)}s`
         }
         size="lg"
+        dismissOnEscape={!launchOpen}
+        footerStart={
+          <Button size="xs" variant={hasLaunch ? "subtle" : "ghost"} leading={<FiBox />}
+            title="Set 3D launch angle and elevation" aria-label="Set 3D launch angle and elevation"
+            className="min-w-0" onClick={() => setLaunchOpen(true)}>
+            {hasLaunch ? `${launch.launchAngle ?? 90}° · ${launch.launchElevationFt ?? 0} ft` : "3D launch"}
+          </Button>
+        }
         footer={
           <>
             <Button variant="outline" onClick={onClose}>
@@ -1433,6 +1457,11 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
           ) : null}
         </div>
       </Modal>
+
+      {launchOpen && (
+        <CueLaunchModal initial={launch} onClose={() => setLaunchOpen(false)}
+          onApply={value => { setLaunch(value); setLaunchOpen(false); }} />
+      )}
 
       {/* FusedLineBuilderModal */}
       {isFusedBuilderOpen && (
@@ -3387,11 +3416,12 @@ const SAVEABLE_ITEM_ATTRIBUTES = [
   "delay", "rackId", "rackCells", "rackName", "rackSpacing", "fireableItem",
   "fireableItemId", "fuse", "spacing", "leadInInches", "shells", "multiple",
   "steps", "firstStepFuseDelay",
+  "launchAngle", "launchElevationFt",
   // Preserve the extra delay when refreshInventory recalculates cue timing
   // from the item's current fuse and lift delays.
   "metaDelaySec",
   // Aerial shell lit directly into the lift charge: its delay omits the
-  // shell's fuse delay (see itemFuseLiftDelay).
+  // shell's fuse delay (see inventoryDelay).
   "noFuseDelay",
   // Specific shell from an aerial shell pack (null/absent = any shell).
   "shellNumber",
@@ -3423,7 +3453,7 @@ const coerceNum = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 const cueName = (it) => (it && it.name ? `“${it.name}”` : "cue");
 // Tracked fields whose change counts as an "edit" (beyond move/lock, handled
 // separately). Kept in sync with the History panel's diff view.
-const DIFF_FIELD_KEYS = ["duration", "zone", "target", "delay", "name", "type", "metaDelaySec", "noFuseDelay", "shellNumber", "stepId", "segmentId"];
+const DIFF_FIELD_KEYS = ["duration", "zone", "target", "delay", "name", "type", "metaDelaySec", "noFuseDelay", "shellNumber", "stepId", "segmentId", "launchAngle", "launchElevationFt"];
 const itemFieldsDiffer = (p, n) =>
   DIFF_FIELD_KEYS.some((k) => String(p[k] ?? "") !== String(n[k] ?? ""));
 // Firing order within manual-sequence steps (items-array order of cues that
@@ -3731,15 +3761,6 @@ const ShowBuilder = (props) => {
   const [emptyInventoryModalOpen, setEmptyInventoryModalOpen] = useState(false);
   const [inventoryAddOpen, setInventoryAddOpen] = useState(false);
 
-  // Fuse (+ lift, for aerial shells) delay contributed by an inventory item.
-  // A cue flagged `noFuseDelay` (aerial shell lit straight into the lift
-  // charge) skips the fuse term.
-  const itemFuseLiftDelay = (inv, cue) =>
-    (inv?.type === "AERIAL_SHELL" && cue?.noFuseDelay
-      ? 0
-      : Number(inv?.fuse_delay ?? inv?.fuseDelay ?? 0) || 0) +
-    (inv?.type === "AERIAL_SHELL" ? (Number(inv?.lift_delay ?? 0) || 0) : 0);
-
   const handleAddInventoryItem = async (item) => {
     const normalized = { ...item, unit_cost: parseOptionalUnitCost(item.unit_cost) };
     if (item.youtube_link && item.youtube_link.trim() !== "") {
@@ -3915,7 +3936,7 @@ const ShowBuilder = (props) => {
   const simulationEnabled = (showConfig.simulation3d ?? simulationDefault) && !isSequence;
   const showPreview = simulationEnabled && activeTab === "simulation" && !tabsCollapsed;
   const profiles = useTimelineProfiles(isSequence ? null : items);
-  const scene = usePreviewScene(showPreview, items, layoutReceivers, receiverLocations, inventory, profiles);
+  const scene = usePreviewScene(showPreview, items, layoutReceivers, receiverLocations, inventory, profiles, showMetadata.id);
   const previewEnd = Math.max(totalAudioDuration, scene?.duration || 0);
   const outsideAudio = !activeTrack?.url || (totalAudioDuration > 0 && audioCurrentTime >= totalAudioDuration);
   const silentPreview = !!scene && outsideAudio;
@@ -4322,7 +4343,7 @@ const ShowBuilder = (props) => {
       merged.lift_delay = inv_item.lift_delay ?? item.lift_delay;
       if (Number.isFinite(Number(item.metaDelaySec))) {
         merged.metaDelaySec = Number(item.metaDelaySec);
-        merged.delay = merged.metaDelaySec + itemFuseLiftDelay(inv_item, item);
+        merged.delay = merged.metaDelaySec + inventoryDelay(inv_item, item);
       }
       return withDefaultShellDuration(applySegmentToCue(merged, inv_item));
     }));

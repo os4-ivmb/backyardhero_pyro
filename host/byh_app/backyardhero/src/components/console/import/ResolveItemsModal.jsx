@@ -8,7 +8,7 @@ import {
   fetchCatalogRecords,
   buildCatalogIndex,
   suggestCatalogRecord,
-  catalogRecordToInventoryPayload,
+  importLibraryItem,
 } from "@/util/showImport/catalog";
 import { getTypeLabel } from "@/constants";
 import CatalogSearch from "./CatalogSearch";
@@ -99,14 +99,14 @@ export default function ResolveItemsModal({
   // Import a specific catalog record into inventory and link it to the label.
   const importRecord = async (label, rec) => {
     if (!rec || !label) return null;
+    setCatalogError(null);
     markBusy(label, true);
     try {
-      const created = await createInventoryItem(
-        catalogRecordToInventoryPayload(rec),
-      );
+      const { created } = await importLibraryItem(rec, createInventoryItem);
       if (created?.id != null) onSetMatch(label, created.id);
       return created;
-    } catch {
+    } catch (error) {
+      setCatalogError(error.message || "Could not import this item.");
       return null;
     } finally {
       markBusy(label, false);
@@ -123,7 +123,7 @@ export default function ResolveItemsModal({
         if (itemMatches?.[label] != null) continue;
         if (!suggestCatalogRecord(label, catalogIndex)) continue;
         // eslint-disable-next-line no-await-in-loop
-        await importFromCatalog(label);
+        if (!await importFromCatalog(label)) break;
       }
     } finally {
       setImportingAll(false);

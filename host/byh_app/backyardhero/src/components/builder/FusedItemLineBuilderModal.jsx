@@ -12,6 +12,7 @@ import {
 } from "@/design";
 
 import FusedLineBuilderModal from "./FusedLineBuilderModal";
+import { isSingleShot, singleShotOptions, singleShotTypes } from "@/util/singleShot";
 
 // Inventory item types that can be a step in a FUSED_LINE.
 // Mirrors MULTIPLE_FIRE_TYPES in ShowBuilder, plus FUSED_SHELL_LINE.
@@ -21,12 +22,14 @@ const FUSED_LINE_STEP_TYPES = [
   { value: "CAKE_350G", label: "Cake 350g" },
   { value: "CAKE_500G", label: "Cake 500g" },
   { value: "COMPOUND_CAKE", label: "Compound" },
+  ...singleShotOptions,
   { value: "AERIAL_SHELL", label: "Aerial Shell" },
   { value: "FUSED_SHELL_LINE", label: "Fused Shell Line" },
 ];
 
 // Item types that support firing multiples of the same physical item per step.
 const MULTIPLE_FIRE_TYPES = new Set([
+  ...singleShotTypes,
   "CAKE_FOUNTAIN",
   "CAKE_200G",
   "CAKE_350G",
@@ -57,7 +60,7 @@ const stepFromInventoryItem = (item, prev) => ({
   type: item.type,
   itemId: item.id,
   name: item.name,
-  duration: item.duration || 0,
+  duration: item.duration || (isSingleShot(item.type) ? 1 : 0),
   unit_cost: item.unit_cost ?? null,
   fuse_delay: item.fuse_delay ?? null,
   lift_delay: item.lift_delay ?? null,

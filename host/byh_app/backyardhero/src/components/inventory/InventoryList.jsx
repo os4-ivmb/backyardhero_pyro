@@ -6,11 +6,12 @@ import { FaImage, FaVideo, FaChartLine, FaStopwatch, FaTriangleExclamation } fro
 import { FaCheckCircle, FaUpload } from "react-icons/fa";
 import { FiBox, FiPackage } from "react-icons/fi";
 import { LuBlocks } from "react-icons/lu";
-import { getSegments } from "@/util/segments";
+import { getSegments, parseMetadata } from "@/util/segments";
 import { hasSavedRender } from "@/util/simulation/effects";
 import { normalizeYouTubeUrl } from "@/util/youtube";
 
-import { INV_TYPES, getTypeLabel } from "@/constants";
+import { INV_TYPES, getTypeLabel, inventoryTabs as TAB_CONFIG } from "@/constants";
+import { isSingleShot } from "@/util/singleShot";
 import {
   Card, Button, IconButton, Badge, Section,
   Table, THead, TH, TBody, TR, TD, cn,
@@ -23,26 +24,6 @@ import LiftDelayModal from "./LiftDelayModal";
 import ShellPackEditor from "./ShellPackEditor";
 import ImportCatalogModal from "./ImportCatalogModal";
 
-// Inventory categories. Each tab declares the raw item types it owns and
-// the columns to render. The tab strip is calm — count chips, no
-// background fills on inactive tabs.
-const TAB_CONFIG = {
-  multishot: {
-    label: "Multishot",
-    types: ["CAKE_FOUNTAIN", "CAKE_200G", "CAKE_350G", "CAKE_500G", "COMPOUND_CAKE", "GENERIC"],
-    columns: ["name", "type", "duration", "delay", "qty", "unitCost", "tags", "source"],
-  },
-  artillery: {
-    label: "Artillery",
-    types: ["AERIAL_SHELL"],
-    columns: ["name", "fuseDelay", "liftDelay", "qty", "unitCost", "tags", "source", "shells"],
-  },
-  fuse: {
-    label: "Fuse",
-    types: ["FUSE"],
-    columns: ["name", "color", "burnRate", "qty", "unitCost", "tags", "source"],
-  },
-};
 const TAB_KEYS = Object.keys(TAB_CONFIG);
 // Shells and fuses stay visible at zero quantity: shells are tracked per pack
 // and fuse quantity isn't a per-use count.
@@ -72,10 +53,9 @@ const fmtDelay = (item) => {
   return parts.length ? parts.join(" ") : "—";
 };
 
-export default function InventoryList({ inventory, setActiveItem, refreshInventory }) {
+export default function InventoryList({ inventory, setActiveItem, refreshInventory, activeTab, setActiveTab }) {
   const [sortKey, setSortKey] = useState("name");
   const [sortDirection, setSortDirection] = useState("asc");
-  const [activeTab, setActiveTab] = useState("multishot");
   const [firingProfiles, setFiringProfiles] = useState({});
   const profileRevision = useAppStore(s => s.shotProfileRevision);
   const [profileItem, setProfileItem] = useState(null);
@@ -247,7 +227,12 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
                   <FaTriangleExclamation aria-hidden />
                 </span>
               )}
-              <span className="truncate font-medium text-fg-primary">{it.name}</span>
+              <span className="min-w-0 truncate font-medium text-fg-primary">
+                {it.name}
+                {parseMetadata(it.metadata).manufacturer && <span className="block text-xs font-normal text-fg-muted">
+                  {String(parseMetadata(it.metadata).manufacturer)}
+                </span>}
+              </span>
               <SegmentsBadge item={it} />
             </div>
           </TD>
@@ -312,7 +297,7 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
           <div className="flex items-center gap-2 text-fg-muted">
             {it.image ? <FaImage title="Has image" aria-hidden /> : null}
             <InventoryVideoLink item={it} />
-            {it.youtube_link && it.youtube_link.trim() !== "" && it.type === "AERIAL_SHELL" ? (
+            {isSingleShot(it.type) ? null : it.youtube_link && it.youtube_link.trim() !== "" && it.type === "AERIAL_SHELL" ? (
               // Shells: estimate lift delay from the video instead of a shot profile.
               <button
                 onClick={(e) => { e.stopPropagation(); setLiftDelayItem(it); }}
@@ -379,7 +364,7 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <div role="tablist" className="flex items-center gap-0 border-b border-border-subtle pb-0">
+        <div role="tablist" className="flex max-w-full items-center overflow-x-auto overflow-y-hidden border-b border-border-subtle">
           {TAB_KEYS.map((key) => {
             const active = activeTab === key;
             return (
@@ -389,7 +374,7 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
                 aria-selected={active}
                 onClick={() => setActiveTab(key)}
                 className={cn(
-                  "px-3 h-9 -mb-px border-b-2 inline-flex items-center gap-2 text-sm transition-colors",
+                  "shrink-0 whitespace-nowrap px-3 h-9 border-b-2 inline-flex items-center gap-2 text-sm transition-colors",
                   active
                     ? "text-fg-primary border-accent font-semibold"
                     : "text-fg-muted border-transparent hover:text-fg-secondary"
@@ -419,7 +404,7 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
             Hide out of stock
           </label>
           <Button size="sm" variant="outline" leading={<FaUpload />} onClick={() => setIsImportOpen(true)}>
-            Import
+            Import from Pyro Library
           </Button>
         </div>
       </div>
@@ -614,10 +599,11 @@ export function RenderTag({ item }) {
 export function InventoryVideoLink({ item, className }) {
   const href = normalizeYouTubeUrl(item.youtube_link);
   if (!href) return null;
+  const start = Math.floor(Number(item.youtube_link_start_sec));
 
   return (
     <a
-      href={href}
+      href={Number.isFinite(start) && start > 0 ? href + "?t=" + start + "s" : href}
       target="_blank"
       rel="noopener noreferrer"
       title="Open YouTube link"

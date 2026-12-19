@@ -85,9 +85,9 @@ jobs:
         env:
           DEVICE: ${{ needs.candidate.outputs.device }}
           SRC_DIR: artifacts
-          DOWNLOAD_STORAGE: ${{ vars.DOWNLOAD_STORAGE }}
-          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          DOWNLOAD_STORAGE: ${{ secrets.DOWNLOAD_STORAGE }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           FIRMWARE_SIGNING_KEY: ${{ secrets.FIRMWARE_SIGNING_KEY }}

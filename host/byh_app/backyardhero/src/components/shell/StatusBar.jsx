@@ -386,7 +386,7 @@ export default function StatusBar() {
       <GpioOverrideBar />
 
       <div
-        className="px-3 h-12 flex items-center gap-4 text-sm"
+        className="px-3 h-12 flex items-center gap-2 lg:gap-4 text-sm"
       >
         {/* ─── Link button (web ↔ daemon backend WS) ───────────────────── */}
         <button

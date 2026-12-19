@@ -40,3 +40,17 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/pages/building-your-application/deploying) for more details.
+
+## Single Shot inventory
+
+Under **Inventory → Single Shot**, choose **Add item** and select Single Shot, Single Shot Artillery, Comet or Mine. Quantity counts individual products. Keep numbered shell packs under **Artillery**. Each item can have a manufacturer, an optional fractional lift delay in seconds, a YouTube video with a whole-second start time, and its own 3D effect. Leave lift blank when it does not apply. Zero is saved explicitly.
+
+Expand **3D simulation** to import an effect file or create a timeline, then save the item. The inventory video link opens at the saved start time. The show editor lists the four types individually.
+
+## Pyro Library
+
+Use **Inventory → Import from Pyro Library** to search by name, type or manufacturer and filter by 3D preview or YouTube availability. The on-device app downloads the public directory and keeps a validated copy in BYH_DATA_DIR for offline search. **Refresh** checks for a newer copy. Sign in under **Settings → Cloud** to import a full item or share one of your own. The cloud builder uses your existing browser login.
+
+The optional manufacturer is stored in inventory metadata. **Share to Pyro Library** on an existing item asks for confirmation and publishes the current form as a snapshot. Normal saves and Cloud sync keep your inventory private. Imports copy saved visuals and start with zero stock. Editing a copy never updates the original.
+
+For local development set BYH_PYRO_INDEX_URL to the public JSON location and BYH_PYRO_GATEWAY to the trusted gateway origin. The gateway must use the same Supabase project as Settings. These overrides are server-side only. The default endpoints are https://download.backyard-hero.com/download/pyro/index-v1.json and https://cloud.backyard-hero.com/api/pyro.

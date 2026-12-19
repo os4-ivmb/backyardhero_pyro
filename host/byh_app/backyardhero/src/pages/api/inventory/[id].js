@@ -1,6 +1,7 @@
 import { getRepo } from "@/data";
 import { parseOptionalUnitCost } from "@/util/inventoryUnitCost";
 import { isMissingNonNegative } from "@/util/requiredNumber";
+import { singleShotTiming } from "@/util/singleShot";
 import { caps } from "@/util/profile";
 import { getBlobStore, localImageKey } from "@/data/blobStore";
 
@@ -68,6 +69,10 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: 'All shell fields are required.' });
     }
 
+    let timing;
+    try { timing = singleShotTiming(req.body); }
+    catch (error) { return res.status(400).json({ error: error.message }); }
+
     try {
       const metadataStr = metadata ? (typeof metadata === 'string' ? metadata : JSON.stringify(metadata)) : null;
       const sourceValue = source || 'user_created';
@@ -76,7 +81,7 @@ export default async function handler(req, res) {
       const existing = repo.inventory.getById ? await repo.inventory.getById(entityId) : null;
       const result = await repo.inventory.update(entityId, {
         name, type, duration, fuse_delay, lift_delay, burn_rate, color,
-        available_ct, youtube_link, youtube_link_start_sec, image,
+        available_ct, youtube_link, youtube_link_start_sec, image, ...timing,
         metadata: metadataStr, unit_cost: unitCost, source: sourceValue,
       });
       if (result.changes === 0) return res.status(404).json({ error: 'Inventory item not found.' });

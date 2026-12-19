@@ -7,6 +7,8 @@ import { generateSectionEffect, withSectionEffect, readSectionSet, sectionSetFor
 import { BREAK_DIAMETERS, hasSavedRender, validateEntry, withSectionCut, saveSectionCuts, sectionChunks, sectionBounds, exportSectionEffect } from "../src/util/simulation/effects.js";
 import { deleteTimelineEffects, pasteTimeline, sectionTimeline } from "../src/util/simulation/effects.js";
 import { buildScene, combineSectionEffects, effectFor, layoutOrigins, previewOffset, timelineEntries, visibleEvents } from "../src/util/simulation/scene.js";
+import { axisAngle } from "../src/util/simulation/launch.js";
+import { rackFields, readRack } from "../src/util/rackLayout.js";
 import { itemScene, renderShotProfile } from "../src/util/simulation/itemScene.js";
 import { computeShots } from "../src/util/timelineShots.js";
 import { cameraFor, makeRenderer, fishOffset, crossettePaths, scramblerPath, horsetailPath } from "../src/components/simulation/drawScene.js";
@@ -146,7 +148,7 @@ test("fountain names and imports preserve type, colors, height and spark texture
   assert.equal(row.effect.fountainType, "waterfall");
   assert.equal(row.effect.finish, "strobe");
   assert.equal(row.effect.height, 7);
-  assert.equal(generateEffect(shell, "Silver waterfall").style, "willow");
+  assert.equal(generateEffect(shell, "Silver waterfall").style, "horsetail");
   assert.throws(() => validateEffect({ ...fan, fountainType: "unknown" }));
   const legacy = validateEffect({ ...fan, fountainType: undefined, shots: 140 });
   assert.equal(legacy.fountainType, "cone");
@@ -494,6 +496,90 @@ const fan = {
 };
 const timeline = (...entries) => ({ version: 2, timeline: entries });
 
+test("cue placement shifts every inventory angle and lift mine once, leaving inventory and timings intact", () => {
+  const item = { ...split, metadata: withEffect({}, timeline(fan, fountain)) };
+  const original = structuredClone(item);
+  const bare = { itemId: item.id, type: item.type, startTime: 3 };
+  const aim = { launchAngle: 75, launchElevationFt: 10 };
+  const simulate = cue => buildScene({ items: [cue], inventory: [item] }).events;
+  const events = simulate({ ...bare, ...aim });
+  const control = simulate(bare);
+  assert.deepEqual(simulate({ ...bare, launchAngle: 90, launchElevationFt: 0 }), control);
+  assert.deepEqual(events.map(e => e.time), control.map(e => e.time));
+  for (const style of ["mine", "peony"]) {
+    const shots = events.filter(e => e.style === style);
+    assert.deepEqual(shots.map(e => e.angle), [105, 90, 75, 60, 45]);
+    assert.ok(shots.every(e => e.elevation === 6 + 3.048));
+  }
+  assert.equal(events[0].style, "fountain");
+  assert.equal(events[0].angle, 75);
+  assert.equal(events[0].elevation, 3.048);
+  assert.deepEqual(item, original);
+});
+
+test("generated stages, repeated cues and fused steps inherit a single launch reference", () => {
+  const item = { ...split, metadata: withEffect({}, sweeping) };
+  const step = { itemId: item.id, type: item.type, duration: 5 };
+  const line = { type: "FUSED_LINE", steps: [step, { ...step, fuseDelay: 1 }], startTime: 2,
+    launchAngle: 70, launchElevationFt: 20 };
+  const scene = buildScene({ items: [line], inventory: [item] });
+  assert.equal(scene.events.length, 12);
+  assert.ok(scene.events.every(e => e.elevation === 6.096));
+  for (const i of [0, 6]) {
+    const group = scene.events.slice(i, i + 5);
+    assert.equal(group[2].angle, 70);
+    assert.equal(group[0].angle + group[4].angle, 140);
+    assert.equal(scene.events[i + 5].angle, 70);
+  }
+  assert.equal(scene.events[6].time - scene.events[0].time, 6);
+  const edge = buildScene({ items: [{ ...cue, launchAngle: 0, launchElevationFt: -10 }], inventory: [shell] });
+  assert.equal(edge.events[0].spread, 1.56);
+  assert.ok(edge.floor <= -3.048);
+});
+
+test("rack sweep endpoints follow the full axis, including even, empty and singleton grids", () => {
+  const angles = (n, sweep) => Array.from({ length: n }, (_, i) => axisAngle(i, n, sweep));
+  assert.deepEqual(angles(3, 30), [105, 90, 75]);
+  assert.deepEqual(angles(4, 30), [105, 95, 85, 75]);
+  assert.deepEqual(angles(5, 25), [102.5, 96.25, 90, 83.75, 77.5]);
+  assert.deepEqual(angles(1, 180), [90]);
+  assert.deepEqual(angles(2, 0), [90, 90]);
+  const row = { name: "Empty", x_rows: 2, y_rows: 4, x_spacing: 3, y_spacing: 3, cells: "{}", fuses: "{}" };
+  assert.deepEqual(readRack(row).sweep, { x: 0, y: 0 });
+  const sweep = { x: 22.5, y: 30 };
+  const empty = readRack(rackFields({ ...row, sweep }));
+  assert.deepEqual(empty.cells, {});
+  assert.deepEqual(empty.sweep, sweep);
+  const loaded = { ...empty, cells: { "0_1": { shellId: "abc", fuseId: "A" } }, fuses: { A: { cells: ["0_1"] } } };
+  assert.deepEqual(readRack(rackFields(loaded)), loaded);
+  assert.deepEqual(JSON.parse(rackFields({ ...loaded, sweep: { x: 0, y: 0 } }).cells), loaded.cells);
+  for (const x of [-1, 181, NaN, "30"]) assert.throws(() => rackFields({ ...row, sweep: { x } }), RangeError);
+});
+
+test("rack geometry follows the current layout and cell keys, independent of fuse order or single-cell storage", () => {
+  const rack = { id: 3, x_rows: 3, y_rows: 3, sweep: { x: 40, y: 30 } };
+  const cell = { shellId: shell.id, shellNumber: 1 };
+  const base = { type: "RACK_SHELLS", rackId: "3", startTime: 5, rackSpacing: { x: 3, y: 6 } };
+  const inventory = [shell, { id: 7, type: "FUSE", burn_rate: 2 }];
+  const fused = { ...base, fireableItem: { type: "fused", fuse: { type: "7" },
+    cells: ["2_2", "2_1", "1_1", "1_0"], cellData: [cell, cell, cell, cell] } };
+  const preview = (cue, layout = rack) => buildScene({ items: [cue], inventory, racks: [layout] }).events;
+  const events = preview(fused);
+  assert.deepEqual(events.map(e => [e.time, e.angle, e.depthAngle]),
+    [[5, 70, 75], [6, 70, 90], [6.5, 90, 90], [7.5, 90, 105]]);
+  assert.ok(events[0].depthSpread > 0 && events[3].depthSpread < 0);
+  assert.equal(events[2].depthSpread, 0);
+  assert.equal(events[2].spread, 0);
+  assert.ok(preview(fused, { ...rack, sweep: { x: 0, y: 0 } }).every(e => e.vertical === 1));
+  for (const cellData of [cell, [cell]]) {
+    const single = { ...base, rackCells: ["0_2"], fireableItem: { type: "single", cellData } };
+    const [shot] = preview(single);
+    assert.deepEqual([shot.angle, shot.depthAngle, shot.time], [110, 75, 5]);
+    assert.equal(preview(single, { ...rack, y_rows: 5 })[0].depthAngle, 90);
+    assert.equal(preview(single, { ...rack, id: 4 })[0].angle, 90);
+  }
+});
+
 test("shot profiles capture the whole render including concurrent colors, delays and exact durations", () => {
   const effect = timeline(
     { ...fountain, duration: 8.125 },
@@ -546,7 +632,7 @@ test("timeline import keeps only visual fields, applies defaults, scales diamete
   const [file] = readEffects(JSON.stringify(raw), "test.byh.json", split);
   const [ground, first, second] = file.effect.timeline;
   assert.deepEqual(ground, { ...fountain, fountainType: "cone" });
-  assert.deepEqual(first, { ...burst, diameter: 1.75, angle: 90, elevation: 0,
+  assert.deepEqual(first, { ...burst, diameter: 1.75, decay: 1, angle: 90, elevation: 0,
     liftDelay: 1.4, height: 54, tail: "none", tailEffect: "none", finish: "none" });
   assert.deepEqual(second.liftMine, fan.liftMine);
   assert.deepEqual(BREAK_DIAMETERS, [0.5, 1, 1.25, 1.75, 2, 3]);
@@ -589,8 +675,48 @@ test("independent fades survive section copy, inventory save, JSON import and co
 
 const scrambler = {
   ...comet, scrambler: true, liftDuration: 2.25, angle: 67, elevation: 9,
-  endBreak: { style: "ring", diameter: 1.25, colors: ["#dd3344"], fadeTo: "#ffc454", finish: "strobe" },
+  endBreak: { style: "ring", diameter: 1.25, decay: 1, colors: ["#dd3344"], fadeTo: "#ffc454", finish: "strobe" },
 };
+
+test("break decay survives saving and conversion, and scales only the burst after each lift", () => {
+  const block = { ...fan, decay: 0.5 };
+  const end = { ...scrambler, endBreak: { ...scrambler.endBreak, decay: 2 } };
+  const item = { type: "CAKE_200G", metadata: JSON.stringify(withEffect({}, timeline(block, end))) };
+  const [file] = readEffects(JSON.stringify(savedEffect(item)), "decay.byh.json", item);
+  const [slow, fast] = file.effect.timeline;
+  assert.equal(slow.decay, 0.5);
+  assert.equal(fast.endBreak.decay, 2);
+  const scene = itemScene(item);
+  const shells = scene.events.filter(e => e.style === "peony");
+  assert.deepEqual(shells.map(e => e.time), [3.4, 3.9, 4.4, 4.9, 5.4]);
+  assert.ok(shells.every(e => e.life === 4.6 && e.rise === 1.4));
+  assert.ok(scene.events.filter(e => e.style === "mine").every(e => e.life === 1.65));
+  const flight = scene.events.find(e => e.style === "comet");
+  assert.equal(flight.endBreak.time, 7.25);
+  assert.equal(flight.endBreak.life, 1.15);
+  assert.equal(flight.cometLife, 2.75);
+  assert.equal(previewOffset(flight), previewOffset(fast));
+  assert.equal(previewOffset(shells[0]), previewOffset(slow));
+  assert.equal(scene.duration, 10);
+  assert.deepEqual(visibleEvents(scene, 9.9), [shells.at(-1)]);
+  assert.deepEqual(visibleEvents(scene, 10), []);
+  assert.ok(renderShotProfile(item).some(([start, end]) => start === 5000 && end === 8400));
+  const legacy = { ...generateEffect(shell, "Silver willow"), decay: 0.25 };
+  const [converted] = timelineEntries(shell, legacy, false);
+  assert.equal(converted.decay, 0.25);
+  assert.equal(itemScene({ metadata: withEffect({}, legacy) }).events[0].life, 14.4);
+});
+
+test("only breaks accept decay and invalid rates cannot enter the timeline", () => {
+  assert.equal(validateEntry({ ...comet, endBreak: burst }).endBreak.decay, 1);
+  for (const entry of [comet, fountain, { ...comet, style: "mine" }]) {
+    assert.ok(!("decay" in validateEntry({ ...entry, decay: 2 })));
+  }
+  for (const decay of [0, -1, NaN, Infinity, "0.5", ""]) {
+    assert.throws(() => validateEntry({ ...burst, decay }), /Decay/);
+    assert.throws(() => validateEntry({ ...comet, endBreak: { ...burst, decay } }), /Decay/);
+  }
+});
 
 test("a comet keeps its lift, scrambler and independent end break through save, import and paste", () => {
   const plain = validateEntry(comet);
@@ -929,10 +1055,50 @@ function captureFrames(t) {
   return { canvas, draw, strokes, tiles };
 }
 
+test("peonies draw tapered outward streaks while rings keep their individual points", t => {
+  const { canvas, draw } = captureFrames(t);
+  const surface = canvas();
+  const ctx = surface.getContext("2d");
+  const view = { yaw: 0.5, pitch: 0.12, zoom: 1 };
+  const frame = style => makeRenderer(surface, itemScene({
+    metadata: withEffect({}, timeline({ ...burst, style, at: 0, liftDelay: 0 })),
+  }), view, false);
+  const peony = frame("peony"), ring = frame("ring");
+  let circles = 0, from;
+  const segments = [];
+  ctx.arc = () => circles++;
+  ctx.moveTo = (x, y) => { from = [x, y]; };
+  ctx.lineTo = (x, y) => segments.push({ from, to: [x, y], width: ctx.lineWidth });
+  const [[x, y, size]] = draw(peony, 0.4);
+  const distance = ([px, py]) => Math.hypot(px - x - size / 2, py - y - size / 2);
+  assert.equal(circles, 0);
+  assert.ok(segments.length > 100);
+  assert.ok(segments.filter(s => distance(s.from) > distance(s.to)).length > segments.length * 0.95);
+  assert.ok(segments[0].width > segments[1].width);
+  segments.length = 0;
+  draw(ring, 0.4);
+  assert.equal(segments.length, 0);
+  assert.ok(circles > 0);
+});
+
+test("Nishiki glitter stays suspended as new sparks appear below it", t => {
+  const { canvas, draw } = captureFrames(t);
+  const entry = { ...burst, style: "nishiki willow", at: 0, liftDelay: 0 };
+  const scene = itemScene({ metadata: withEffect({}, timeline(entry)) });
+  const frame = makeRenderer(canvas(), scene, { yaw: 0.6, pitch: 0.2, zoom: 1 }, false);
+  const centers = fraction => draw(frame, scene.duration * fraction).map(([x, y, w, h]) =>
+    (x + w / 2).toFixed(4) + "," + (y + h / 2).toFixed(4));
+  const open = centers(0.5), late = new Set(centers(0.75));
+  const hanging = open.filter(point => late.has(point));
+  assert.ok(hanging.length > open.length / 2);
+  assert.ok(late.size > hanging.length);
+  assert.deepEqual(centers(0.5), open);
+});
+
 test("multicolor sparks blend to one color on the effect clock and seek back exactly", t => {
   const { canvas, draw, strokes } = captureFrames(t);
   const colors = ["#ff0000", "#00ff00"], fadeTo = "#0000ff";
-  for (const style of ["peony", "mine", "horsetail", "fish", "fountain", "ghost ring", "crossette"]) {
+  for (const style of ["peony", "nishiki willow", "mine", "horsetail", "fish", "fountain", "ghost ring", "crossette"]) {
     const entry = { ...fountain, at: 3, style, colors, fadeTo, liftDelay: 2, finish: "none" };
     const scene = itemScene({ metadata: withEffect({}, timeline(entry)) });
     const event = scene.events[0];
@@ -1012,6 +1178,32 @@ test("scramblers meander smoothly in 3D and meet their end break precisely on a 
   assert.deepEqual(new Set(strokes), new Set([scrambler.endBreak.fadeTo]));
   assert.deepEqual(draw(frame, event.time + 1), ascent);
   assert.deepEqual(draw(frame, scene.duration), []);
+});
+
+test("a tilted rack comet reaches its end break in depth at the correct elevation from every view", t => {
+  const { canvas, draw } = captureFrames(t);
+  const pack = { ...shell, metadata: withEffect(shell.metadata, timeline(scrambler), 1) };
+  const rack = { id: "a", x_rows: 3, y_rows: 3, sweep: { x: 30, y: 40 } };
+  const item = { type: "RACK_SHELLS", rackId: rack.id, launchAngle: 80, launchElevationFt: 10,
+    fireableItem: { type: "single", cells: ["0_2"], cellData: { shellId: shell.id, shellNumber: 1 } } };
+  const scene = buildScene({ items: [item], inventory: [pack], racks: [rack] });
+  const [event] = scene.events;
+  assert.equal(event.angle, 67 + 15 - 10);
+  assert.equal(event.depthAngle, 70);
+  assert.equal(event.elevation, 9 + 3.048);
+  assert.ok(event.depthSpread > 0 && scene.depthReach >= event.height * event.depthSpread);
+  const tip = scramblerPath(event)(1);
+  assert.equal(tip.z, event.depthSpread);
+  const center = ([x, y, width]) => [x + width / 2, y + width / 2];
+  for (const yaw of [0, Math.PI / 2, -1.2]) {
+    const view = { yaw, pitch: 0.18, zoom: 1 };
+    const frame = draw(makeRenderer(canvas(), scene, view, true), event.endBreak.time);
+    const head = center(frame.find(([, , width]) => width === 20));
+    const flash = center(frame.find(([, , width]) => width === 60));
+    const point = cameraFor(scene, 650, 320, view)(tip.x * event.height, tip.y * event.height + event.elevation, tip.z * event.height);
+    assert.deepEqual(head, flash);
+    assert.ok(Math.hypot(head[0] - point.x, head[1] - point.y) < 1e-6);
+  }
 });
 
 test("salutes flash at the break, scale with shell diameter and fade without spreading stars", t => {
@@ -1136,7 +1328,7 @@ test("each style draws finite, repeatable 3D positions when seeking and orbiting
       assert.notDeepEqual(later, first);
       assert.deepEqual(draw(frame, time), first);
     }
-    const rotated = makeRenderer(canvas(), scene, { ...view, yaw: 1.25 }, true);
+    const rotated = makeRenderer(canvas(), scene, { ...view, yaw: 1.25, pitch: 0.08 }, true);
     assert.notDeepEqual(draw(rotated, time), first);
   }
   assert.equal(fountainFrames.size, FOUNTAIN_TYPES.length);

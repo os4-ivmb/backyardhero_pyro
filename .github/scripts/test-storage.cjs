@@ -178,19 +178,18 @@ test('only the promotion steps receive bucket credentials and both run the stora
     assert.ok(steps.some(s => /npm test|test-storage.cjs/.test(s.run)));
     const last = steps.at(-1);
     for (const name of ['DOWNLOAD_STORAGE', ...Object.keys(env)]) {
-      const scope = name.includes('KEY') ? 'secrets' : 'vars';
-      assert.equal(last.env[name], '${{ ' + scope + '.' + name + ' }}');
+      assert.equal(last.env[name], '${{ secrets.' + name + ' }}');
     }
     for (const job of Object.values(wf.jobs)) {
       // A job that calls a reusable workflow has no steps; it must not be handed the keys either.
       if (!job.steps) {
         assert.ok(job.uses);
         assert.notEqual(job.secrets, 'inherit');
-        assert.doesNotMatch(JSON.stringify(job), /secrets\.R2_/);
+        assert.doesNotMatch(JSON.stringify(job), /secrets\.(R2_|DOWNLOAD_STORAGE)/);
         continue;
       }
       for (const step of job.steps) {
-        if (step !== last) assert.doesNotMatch(JSON.stringify(step), /secrets\.R2_/);
+        if (step !== last) assert.doesNotMatch(JSON.stringify(step), /secrets\.(R2_|DOWNLOAD_STORAGE)/);
       }
     }
   }
@@ -235,6 +234,10 @@ test('the manual migration accepts only signed records and has no publishing or 
   assert.equal(workflow.on, 'workflow_dispatch');
   assert.match(workflow.jobs.mirror.if, /refs\/heads\/main/);
   assert.doesNotMatch(JSON.stringify(workflow), /FIRMWARE_SIGNING_KEY|DOWNLOAD_DEPLOY|DOCKERHUB/);
+  const copy = workflow.jobs.mirror.steps.at(-1);
+  for (const name of Object.keys(env)) {
+    assert.equal(copy.env[name], '${{ secrets.' + name + ' }}');
+  }
   const crypto = require('node:crypto');
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
   const sign = fields => {

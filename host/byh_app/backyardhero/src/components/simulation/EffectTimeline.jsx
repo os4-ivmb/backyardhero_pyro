@@ -5,7 +5,7 @@ import { Button, cn, inputClass } from "@/design";
 import { asyncAlert, asyncConfirm } from "@/components/common/AsyncPrompt";
 import { segmentLabel } from "@/util/segments";
 import {
-  MAX_TIMELINE_SECONDS, defaultHeight, firePeriod, isBreak, pasteTimeline,
+  MAX_TIMELINE_SECONDS, TAIL_EFFECTS, defaultHeight, firePeriod, isBreak, pasteTimeline,
   deleteTimelineEffects, sectionChunks, sectionTimeline, validateEntry, validateEffect, withEffect,
 } from "@/util/simulation/effects";
 import { previewOffset, timelineEntries } from "@/util/simulation/scene";
@@ -15,12 +15,15 @@ import { Preview } from "./Simulation";
 import VideoComparison from "./VideoComparison";
 import { VideoWaveform } from "./VideoWaveform";
 import EffectDialog from "./EffectDialog";
+import EffectLegend from "./EffectLegend";
+import { effectAtCursor } from "@/util/simulation/examples";
 
 const round = n => Math.round(n * 1000) / 1000;
 const pct = n => n + "%";
 const nameFor = entry => {
   const multi = entry.multiFire;
-  let name = entry.scrambler ? "Scrambler comet" : entry.style[0].toUpperCase() + entry.style.slice(1);
+  const style = entry.fountainType || entry.style;
+  let name = entry.scrambler ? "Scrambler comet" : style[0].toUpperCase() + style.slice(1);
   if (entry.endBreak) name += " + " + entry.endBreak.style;
   if (!multi) return name;
   const sweep = firePeriod(entry) > 0 && multi.startAngle !== multi.endAngle;
@@ -386,11 +389,14 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
   const add = at => {
     setPlaying(false);
     const style = effect.style || "peony";
+    const texture = TAIL_EFFECTS.includes(effect.tail) && effect.tail !== "none";
     const initial = validateEntry({
       at: Math.min(MAX_TIMELINE_SECONDS, round(at)), style, colors: effect.colors || ["#ffc454"],
       height: defaultHeight(style, item.type),
       duration: Math.min(MAX_TIMELINE_SECONDS, Math.max(0.01, Number(item.duration) || 5)),
-      fountainType: effect.fountainType,
+      fountainType: effect.fountainType, finish: effect.finish,
+      tail: texture ? "gold" : effect.tail, tailColor: effect.tailColor,
+      scrambler: effect.scrambler, tailEffect: texture ? effect.tail : "none",
     });
     setDialog({ initial });
   };
@@ -467,6 +473,7 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
         <h4 className="text-sm text-fg-primary font-semibold">Effect timeline</h4>
         {placing ? <PasteControls clipboard={clipboard} cursor={globalCursor} onCancel={cancelPaste} onPaste={paste} /> :
           <div className="flex flex-wrap gap-2 items-center">
+            <EffectLegend effect={() => effectAtCursor(scene, cursor)} />
             {canUndo && <>
               <span role="status" className="text-xs text-fg-secondary">{lastEdit.message}</span>
               <Button type="button" size="sm" variant="ghost" onClick={() => {

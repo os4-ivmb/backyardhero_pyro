@@ -24,6 +24,7 @@
 //     (a multiple of 8) — the size we'll provision the show receiver at.
 
 import { SHOW_RECEIVER_CUE_OPTIONS } from "../showReceivers.js";
+import { inventoryDelay, isSingleShot } from "../singleShot.js";
 
 export class BaseShowConverter {
   // Subclasses override these statics.
@@ -219,28 +220,20 @@ export class BaseShowConverter {
       const inv = matchedId != null ? invById[matchedId] : null;
 
       if (inv) {
-        // Delay contributed by the physical item, matching the add-item modal:
-        // fuse burn + (aerial) lift. Inventory-derived visuals/cost rehydrate
-        // from itemId on load, so we only persist the linking + timing fields.
-        const fuseDelay = Number(inv.fuse_delay ?? inv.fuseDelay ?? 0) || 0;
-        const liftDelay =
-          inv.type === "AERIAL_SHELL" ? Number(inv.lift_delay) || 0 : 0;
-        // Inventory duration wins when present; otherwise keep the cue's own
-        // (a null/blank inventory duration must not zero out a .fin duration).
-        const invDuration =
-          inv.duration != null ? Number(inv.duration) : NaN;
+        // A single shot without an explicit duration gets one second on the timeline.
+        const invDuration = inv.duration != null && inv.duration !== "" ? Number(inv.duration) : NaN;
+        const sourceDuration = Number.isFinite(c.duration) ? c.duration : 0;
+        const duration = isSingleShot(inv.type) && !(invDuration > 0)
+          ? (sourceDuration > 0 ? sourceDuration : 1)
+          : Number.isFinite(invDuration) ? invDuration : sourceDuration;
         return {
           id: i,
           type: inv.type || "GENERIC",
           itemId: inv.id,
           name: c.label || inv.name || "Imported cue",
-          duration: Number.isFinite(invDuration)
-            ? invDuration
-            : Number.isFinite(c.duration)
-              ? c.duration
-              : 0,
+          duration,
           startTime,
-          delay: fuseDelay + liftDelay,
+          delay: inventoryDelay(inv),
           zone,
           target: c.target,
           importSource,

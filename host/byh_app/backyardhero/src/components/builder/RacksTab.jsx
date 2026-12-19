@@ -147,10 +147,12 @@ export default function RacksTab({
     try {
       await axios.patch(`/api/racks/${rackId}`, updatedRack);
       await fetchRacks();
+      return true;
     } catch (error) {
       console.error("Failed to update rack:", error);
       await fetchRacks();
       await asyncAlert("Failed to update rack");
+      return false;
     }
   };
 
@@ -222,6 +224,7 @@ export default function RacksTab({
         x_spacing: rackToClone.x_spacing,
         y_rows: rackToClone.y_rows,
         y_spacing: rackToClone.y_spacing,
+        sweep: rackToClone.sweep,
         cells: rackToClone.cells,
         fuses: rackToClone.fuses,
       });

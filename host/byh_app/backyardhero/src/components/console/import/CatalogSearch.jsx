@@ -1,3 +1,4 @@
+import { LibraryCounts, useLibraryStats } from "@/components/inventory/LibraryFeedback";
 import React, { useMemo, useState } from "react";
 import { FaDownload, FaSearch } from "react-icons/fa";
 import { Button, inputClass, selectClass, cn } from "@/design";
@@ -37,7 +38,7 @@ export default function CatalogSearch({ label, records, onImport, className }) {
     for (const r of records || []) {
       const name = (r?.fw_name || "").toLowerCase();
       const brand = (r?.brand || "").toLowerCase();
-      if (q && !(name.includes(q) || brand.includes(q))) continue;
+      if (q && !(name.includes(q) || brand.includes(q) || getTypeLabel(r.type).toLowerCase().includes(q))) continue;
       if (typeFilter && r?.type !== typeFilter) continue;
       if (brandFilter && r?.brand !== brandFilter) continue;
       matched.push(r);
@@ -48,6 +49,7 @@ export default function CatalogSearch({ label, records, onImport, className }) {
     return { results: matched.slice(0, RESULT_LIMIT), total: matched.length };
   }, [records, query, typeFilter, brandFilter]);
 
+  const stats = useLibraryStats(results, importingKey);
   const handleImport = async (rec, key) => {
     setImportingKey(key);
     try {
@@ -66,7 +68,7 @@ export default function CatalogSearch({ label, records, onImport, className }) {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search the catalog by name or brand…"
+            placeholder="Search the catalog by name, type or manufacturer…"
             className={cn(inputClass, "pl-8")}
           />
         </div>
@@ -89,7 +91,7 @@ export default function CatalogSearch({ label, records, onImport, className }) {
           className={cn(selectClass, "w-auto max-w-[12rem]")}
           aria-label="Filter by brand"
         >
-          <option value="">All brands</option>
+          <option value="">All manufacturers</option>
           {brands.map((b) => (
             <option key={b} value={b}>
               {b}
@@ -133,8 +135,9 @@ export default function CatalogSearch({ label, records, onImport, className }) {
                     <div className="truncate text-2xs text-fg-muted">
                       {getTypeLabel(rec.type)}
                       {rec.brand ? ` · ${rec.brand}` : ""}
-                      {rec.duration ? ` · ${rec.duration}s` : ""}
+                      {rec.has3d && " · 3D"}{rec.hasVideo && " · YouTube"}
                     </div>
+                    <LibraryCounts stats={stats[rec.id]} />
                   </div>
                   <Button
                     size="xs"

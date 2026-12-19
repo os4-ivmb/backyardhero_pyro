@@ -1,10 +1,8 @@
 import { getSegments, parseMetadata } from "../segments.js";
 import { BaseShowConverter } from "../showImport/BaseShowConverter.js";
+import { aliases, FINISHES, FOUNTAIN_TYPES, goldStyles, hasFinish, hasSparks, isBreak, STYLES } from "./catalog.js";
 
-export const STYLES = [
-  "peony", "chrysanthemum", "willow", "nishiki willow", "brocade", "palm", "horsetail",
-  "ring", "ghost ring", "crackle", "fish", "strobe", "salute", "mine", "comet", "crossette", "fountain",
-];
+export { FINISHES, FOUNTAIN_TYPES, isBreak, STYLES };
 export const MAX_STAGES = 16;
 export const FAN_DIRECTIONS = {
   ltr: "Left to right",
@@ -15,9 +13,9 @@ export const FAN_DIRECTIONS = {
   outward: "Center to edges",
 };
 export const MAX_SWEEP_SECONDS = 30;
-export const FOUNTAIN_TYPES = ["cone", "gerb", "fan", "spinner", "pulsing", "waterfall"];
-export const TAILS = ["none", "gold", "silver", "color", "glitter", "crackle"];
-export const isBreak = (style) => !["mine", "comet", "crossette", "fountain"].includes(style);
+// V1 represents spark effects as tails. V2 keeps them in tailEffect.
+export const TIMELINE_TAILS = ["none", "gold", "silver", "color"];
+export const FOUNTAIN_FINISHES = [...FINISHES, "fish"];
 export const MAX_FILE_SIZE = 512 * 1024;
 export const isColor = (s) => typeof s === "string" && /^#[\da-f]{6}$/i.test(s);
 
@@ -26,8 +24,11 @@ export const isColor = (s) => typeof s === "string" && /^#[\da-f]{6}$/i.test(s);
 export const BREAK_HEIGHTS = { 0.5: 15, 1: 30, 1.25: 39, 1.75: 54, 2: 66, 3: 90 };
 export const BREAK_DIAMETERS = Object.keys(BREAK_HEIGHTS).map(Number).sort((a, b) => a - b);
 const canonicalStyle = style => style === "crosette" ? "crossette" : style;
-export const TAIL_EFFECTS = ["none", "glitter", "crackle", "strobe"];
+export const TAIL_EFFECTS = ["none", "glitter", "crackle", "strobe", "tiger", "spinning"];
+export const TAILS = [...TIMELINE_TAILS, ...TAIL_EFFECTS.filter(tail => tail !== "none")];
 export const DEFAULT_LIFT = 1.4;
+export const MIN_DECAY = 0.01;
+export const MAX_DECAY = 100;
 export const MAX_TIMELINE_SECONDS = 3600;
 
 function numberIn(value, min, max, name) {
@@ -59,7 +60,7 @@ function coloredTail(raw, fallback) {
 
 function sparkFinish(raw, fountain = false) {
   const finish = raw.finish ?? "none";
-  if (!["none", "crackle", "strobe"].includes(finish) && !(fountain && finish === "fish")) {
+  if (!(fountain ? FOUNTAIN_FINISHES : FINISHES).includes(finish)) {
     throw new Error("Unsupported spark effect.");
   }
   return finish;
@@ -73,7 +74,8 @@ function breakAppearance(raw, allowOriginal = false) {
   if (!(allowOriginal && diameter === "original") && !BREAK_DIAMETERS.includes(diameter)) {
     throw new Error("Choose a supported break diameter.");
   }
-  return { style, diameter, finish: style === "salute" ? "none" : sparkFinish(raw) };
+  const decay = numberIn(raw.decay ?? 1, MIN_DECAY, MAX_DECAY, "Decay");
+  return { style, diameter, decay, finish: hasFinish(style) ? sparkFinish(raw) : "none" };
 }
 
 // Timeline entries have absolute offsets in seconds from the start of
@@ -93,7 +95,7 @@ export function validateEntry(raw) {
   if (style === "fountain") {
     const fountainType = raw.fountainType ?? "cone";
     if (!FOUNTAIN_TYPES.includes(fountainType)) throw new Error("Unsupported fountain type.");
-    return { ...entry, fountainType, finish: sparkFinish(raw, true),
+    return { ...entry, fountainType, finish: hasSparks(fountainType) ? sparkFinish(raw, true) : "none",
       duration: numberIn(raw.duration, 0.01, MAX_TIMELINE_SECONDS, "Fountain duration") };
   }
   entry.angle = numberIn(raw.angle ?? 90, 0, 180, "Firing angle");
@@ -114,6 +116,7 @@ export function validateEntry(raw) {
     };
   }
   if (style === "mine") return { ...entry, finish: sparkFinish(raw) };
+  if (style === "pearl" || style === "girandola") return entry;
   entry.tailEffect = raw.tailEffect ?? "none";
   if (!TAIL_EFFECTS.includes(entry.tailEffect)) throw new Error("Unsupported tail effect.");
   if (style === "comet") {
@@ -135,7 +138,7 @@ export function validateEntry(raw) {
     entry.height = BREAK_HEIGHTS[entry.diameter];
   }
   entry.tail = raw.tail ?? "none";
-  if (!["none", "color", "gold", "silver"].includes(entry.tail)) throw new Error("Unsupported rising tail.");
+  if (!TIMELINE_TAILS.includes(entry.tail)) throw new Error("Unsupported rising tail.");
   if (entry.tail === "color") Object.assign(entry, coloredTail(raw, entry.colors[0]));
   if (raw.liftMine != null) {
     entry.liftMine = {
@@ -164,37 +167,43 @@ const palette = {
   magenta: "#ff47be", cyan: "#44efff", emerald: "#39e879", crimson: "#ff2149",
   yellow: "#ffed60", lemon: "#ffed60", aqua: "#27e9fd", lime: "#b5ff4c",
 };
-// Order matters: e.g. "nishiki willow" and "ghost ring" are distinct
-// shapes. Underscores come from the shell pack editor's stored effect tags.
-const shapes = [
-  [/\bsalutes?\b/, "salute"],
-  [/\bmines?\b/, "mine"],
-  [/\bswimming\s*snakes?\b/, "fish"],
-  [/\bcros{1,2}ettes?\b|\bsplit(?:ting)? comets?\b/, "crossette"],
-  [/\bhorsetails?\b/, "horsetail"],
-  [/comet/, "comet"],
-  [/\bfish/, "fish"],
-  [/ghost.*ring|ring.*ghost/, "ghost ring"],
-  [/nishiki|kamuro/, "nishiki willow"],
-  [/brocade|crown/, "brocade"],
-  [/willow|waterfall/, "willow"],
-  [/\bring|halo/, "ring"],
-  [/palm|coconut/, "palm"],
-  [/chrysanthemum|\bmums?\b/, "chrysanthemum"],
-  [/peon(?:y|ies)|dahlia/, "peony"],
-  [/crackl|dragon egg/, "crackle"],
-  [/strob|glitter|blink/, "strobe"],
-];
+// Specific names win over their components. Texture words can also
+// qualify another shape, e.g. "strobing willow" or "crackling mine".
+function namesFor(names) {
+  return names.flatMap(style => [style, ...(aliases[style] || [])].map(name => {
+    const stem = name.endsWith("s") && !name.endsWith("ss") && !["cycas", "octopus", "chrys"].includes(name) ? name.slice(0, -1) : name;
+    return { style, name, pattern: new RegExp("\\b" + stem + "s?\\b") };
+  })).sort((a, b) => b.name.length - a.name.length);
+}
+const shapes = namesFor(STYLES.filter(name => !FINISHES.includes(name)));
+const textures = namesFor(FINISHES.slice(1));
+const matchName = (list, text) => list.find(({ pattern }) => pattern.test(text))?.style;
+
+function shapeFor(text) {
+  if (/\bghost\b.*\brings?\b|\brings?\b.*\bghost\b/.test(text)) return "ghost ring";
+  if (/\b(swimming snakes?|fish)\b/.test(text)) return "fish";
+  if (/\bmines?\b/.test(text)) return "mine";
+  if (/\bwaterfalls?\b/.test(text)) return "horsetail";
+  if (/\b(pistil|pistill)s?\b/.test(text)) return "pistil";
+  if (/\bstars?\b/.test(text) && !/\bstar (shape|pattern|shell)\b/.test(text) && text !== "star" && !/\bmoving stars?\b/.test(text)) {
+    // "Star" is also the generic name of a point of light.
+    text = text.replace(/\bstars?\b/g, "");
+  }
+  return matchName(shapes, text);
+}
 
 const tailPattern = new RegExp(
-  "\\b(?:(?:rising|trailing|with|no|crackling|crackle|glittering|glitter|comet|sparkling|" +
+  "\\b(?:(?:rising|trailing|with|no|crackling|crackle|glittering|glitter|comet|sparkling|tiger|strobe|strobing|spinning|" +
     Object.keys(palette).join("|") + ")\\s+)*tails?\\b",
 );
 
 const isFountainItem = (item) => item.type === "CAKE_FOUNTAIN" || item.type === "FOUNTAIN";
 
+const groundNames = namesFor(["ground bloom", "wheel", "flare", "ground flash", "ground strobe", "smoke plume", "fireball"]);
 function fountainTypeFor(body) {
-  if (/\b(waterfall|curtain|cascade)s?\b/.test(body)) return "waterfall";
+  const named = matchName(groundNames, body);
+  if (named) return named;
+  if (/\b(waterfall|curtain|cascade|niagara fall)s?\b/.test(body)) return "waterfall";
   if (/\b(spin|spinner|spinning|rotary|rotating|whirl\w*|twirl\w*)\b/.test(body)) return "spinner";
   if (/\b(fan|fanned|fanning|trident|three way|3 way|v shape\w*)\b/.test(body)) return "fan";
   if (/\b(puls\w*|surging|wave)\b/.test(body)) return "pulsing";
@@ -204,12 +213,15 @@ function fountainTypeFor(body) {
 
 function describe(text, fountainItem = false) {
   const normalized = String(text || "").slice(0, 1024).toLowerCase()
-    .replace(/[_-]/g, " ").replace(/\bhorse\s+tails?\b/g, "horsetail");
+    .replace(/[_-]/g, " ").replace(/[’']/g, "").replace(/\s+/g, " ").trim().replace(/\b(?:horse|falling)\s+tails?\b/g, "horsetail");
   const tailText = normalized.match(tailPattern)?.[0] || "";
   const body = normalized.replace(tailText, "");
   // A fountain's spark texture (e.g. "crackling") isn't an aerial break.
-  const fountain = fountainItem || /\b(fountain|gerb|volcano|spark jet)s?\b/.test(body);
-  const style = fountain ? "fountain" : shapes.find(([pattern]) => pattern.test(body))?.[1];
+  const fountain = fountainItem || /\b(fountain|gerb|volcano|jet|ground waterfall|waterfall lance|niagara fall)s?\b/.test(body)
+    || (!/\bflying wheels?\b/.test(body) && matchName(groundNames, body));
+  const texture = matchName(textures, body);
+  const style = fountain ? "fountain" : shapeFor(body) || texture ||
+    (tailText && !/\bno\b/.test(tailText) ? "comet" : undefined);
   const fountainType = fountain ? fountainTypeFor(body) : undefined;
   const colors = new Set();
   for (const word of body.match(/#[a-f0-9]{6}|[a-z]+/g) || []) {
@@ -217,15 +229,19 @@ function describe(text, fountainItem = false) {
     if (Object.hasOwn(palette, word)) colors.add(palette[word]);
   }
   const tailColor = tailText.split(/\s+/).map((word) => palette[word]).find(Boolean);
-  const tail = !tailText || /\bno\b/.test(tailText) ? "none" :
+  if (style === "comet" && !colors.size && tailColor) colors.add(tailColor);
+  const tail = /\bno\b/.test(tailText) ? "none" :
+    /tiger/.test(tailText) ? "tiger" : /strob/.test(tailText) ? "strobe" :
+    /spinning/.test(tailText) || /\bspinning comets?\b/.test(body) ? "spinning" : !tailText ? "none" :
     /crackl/.test(tailText) ? "crackle" : /glitt|sparkl/.test(tailText) ? "glitter" :
     /silver|white/.test(tailText) ? "silver" :
     /gold/.test(tailText) ? "gold" : tailColor || /comet/.test(tailText) ? "color" : "gold";
-  const finish = /crackl|dragon egg/.test(body) ? "crackle" : /strob|glitter|blink/.test(body) ? "strobe" : "none";
+  const finish = fountain && /\bfish\b/.test(body) ? "fish" : texture || "none";
   const shots = Number(/\b(\d+)\s*[- ]?\s*shots?\b/i.exec(body)?.[1]);
   const match = body.match(/\b(\d+(?:\.\d+)?)\s*(m|meters?|ft|feet)\b/);
   const height = match && Number(match[1]) * (match[2].startsWith("f") ? 0.3048 : 1);
-  return { style, fountainType, colors: [...colors].slice(0, 4), tail, tailColor, finish, shots, height };
+  const scrambler = /\bscrambl(?:ing|er) comets?\b/.test(body);
+  return { style, fountainType, scrambler, colors: [...colors].slice(0, 4), tail, tailColor, finish, shots, height };
 }
 
 // The file and metadata contract is strictly visual. Never accept cue, device
@@ -253,11 +269,13 @@ function validateStyle(raw) {
   }
   const tail = raw.tail ?? "none";
   const finish = raw.finish ?? "none";
-  if (!TAILS.includes(tail) || !["none", "crackle", "strobe"].includes(finish)) {
+  if (!TAILS.includes(tail) || !(style === "fountain" ? FOUNTAIN_FINISHES : FINISHES).includes(finish)) {
     throw new Error("Unsupported tail or finish.");
   }
   if (raw.tailColor != null && !isColor(raw.tailColor)) throw new Error("Invalid tail color.");
   const effect = { version: 1, style, ...palette, height: raw.height, shots: raw.shots, tail, finish };
+  if (isBreak(style) && raw.decay != null) effect.decay = numberIn(raw.decay, MIN_DECAY, MAX_DECAY, "Decay");
+  if (style === "comet" && raw.scrambler === true) effect.scrambler = true;
   if (raw.fanSize > 1 && style !== "fountain") {
     effect.fanSize = raw.fanSize;
     if (raw.fanSweep > 0) {
@@ -269,6 +287,7 @@ function validateStyle(raw) {
     effect.fountainType = raw.fountainType ?? "cone";
     if (!FOUNTAIN_TYPES.includes(effect.fountainType)) throw new Error("Unsupported fountain type.");
     // Older effects used batches of shots to approximate a continuous spray.
+    if (!hasSparks(effect.fountainType)) effect.finish = "none";
     effect.shots = 1;
     effect.tail = "none";
   } else if (tail === "color" && (raw.tailColor || raw.tailFadeTo != null)) {
@@ -315,9 +334,9 @@ export function validateEffect(raw) {
 
 export function defaultHeight(style, type) {
   if (style === "mine") return 28;
-  if (style === "comet" || style === "crossette") return 48;
+  if (["comet", "crossette", "pearl", "girandola"].includes(style)) return 48;
   if (style === "fountain") return type === "FUSE" ? 2 : 12;
-  return type === "AERIAL_SHELL" ? 90 : 54;
+  return type === "AERIAL_SHELL" || type === "SINGLE_SHOT_ARTILLERY" ? 90 : 54;
 }
 
 export function generateEffect(item, description = item.description || item.name, shell) {
@@ -339,7 +358,10 @@ export function generateEffect(item, description = item.description || item.name
   const repeating = /^(CAKE_|COMPOUND)/.test(item.type);
   const duration = Math.max(1, Number(item.duration) || 1);
   const packColors = Array.isArray(shell?.colors) ? shell.colors.filter(isColor).slice(0, 4) : [];
-  const gold = ["willow", "nishiki willow", "brocade", "fish", "horsetail"].includes(style);
+  const gold = goldStyles.has(style);
+  const palm = style === "palm" || style === "coconut";
+  const breakTail = palm && parsed.tail === "none" && !/\bno (?:rising )?tail/i.test(shell?.description || description)
+    ? "gold" : parsed.tail;
   // The pack editor often extracts *all* colors from a description,
   // including a named tail. Keep those two palettes separate.
   const usePackColors = packColors.length && !(parsed.tailColor && parsed.colors.length && packColors.length > parsed.colors.length);
@@ -348,9 +370,11 @@ export function generateEffect(item, description = item.description || item.name
   return {
     version: 1, style, colors,
     ...(style === "fountain" ? { fountainType: parsed.fountainType || "cone" } : {}),
-    tail: isBreak(style) ? parsed.tail : "none",
+    ...(style === "comet" && parsed.scrambler ? { scrambler: true } : {}),
+    tail: isBreak(style) ? breakTail : style === "comet" && TAIL_EFFECTS.includes(parsed.tail) ? parsed.tail : "none",
     ...(isBreak(style) && parsed.tail === "color" && parsed.tailColor ? { tailColor: parsed.tailColor } : {}),
-    finish: style !== "salute" && (isBreak(style) || style === "fountain") && parsed.finish !== style ? parsed.finish : "none",
+    finish: hasFinish(style) && (isBreak(style) || style === "mine" || (style === "fountain" && hasSparks(parsed.fountainType)))
+      && parsed.finish !== style ? parsed.finish : "none",
     height: parsed.height >= 1 && parsed.height <= 500 ? parsed.height : defaultHeight(style, item.type),
     shots: repeating && style !== "fountain" ? Math.min(500, parsed.shots || Math.ceil(duration * 1.3)) : 1,
   };

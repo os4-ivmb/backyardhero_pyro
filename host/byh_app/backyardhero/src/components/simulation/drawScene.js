@@ -1,36 +1,35 @@
+import { densities, sample, starPath, starPosition } from "./starPaths.js";
 import { visibleEvents } from "../../util/simulation/scene.js";
 
 // World-space positions are evaluated analytically at the playhead. No
 // simulation history, per-particle DOM nodes, or replay from zero on seek.
 const tau = Math.PI * 2;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-const sample = (n) => {
-  const r = Math.sin(n * 73.37 + 13.17) * 43141.813;
-  return r - Math.floor(r);
-};
 
 export function cameraFor(scene, w, h, view, audienceYaw = 0) {
   const { yaw, pitch, zoom } = view;
   const cos = Math.cos(yaw), sin = Math.sin(yaw);
   const up = Math.cos(pitch), tilt = Math.sin(pitch);
-  const extent = Math.max(scene.height, scene.referenceHeight || 0);
+  const floor = scene.floor || 0;
+  const extent = Math.max(scene.height, scene.referenceHeight || 0) - floor;
   let span = 0, depth = 0;
   for (const { x, z } of scene.pins) {
     span = Math.max(span, Math.abs(x * cos - z * sin));
     depth = Math.max(depth, Math.abs(x * sin + z * cos));
   }
-  const reach = scene.reach || 0;
-  depth += reach * Math.abs(Math.sin(yaw - audienceYaw));
+  const reach = scene.reach || 0, depthReach = scene.depthReach || 0;
+  const facing = Math.abs(Math.cos(yaw - audienceYaw)), side = Math.abs(Math.sin(yaw - audienceYaw));
+  depth += reach * side + depthReach * facing;
   const focal = h * 1.48;
   const distance = depth + Math.max(
     (extent + 2 * depth * Math.abs(tilt)) * 1.23 * focal / h,
-    (span + Math.max(extent * 0.43, reach * Math.abs(Math.cos(yaw - audienceYaw)))) * 2.3 * focal / w,
+    (span + Math.max(extent * 0.43, reach * facing + depthReach * side)) * 2.3 * focal / w,
   );
   let centerX = w / 2, centerY = h * 0.48, scaleFactor = focal;
   const project = (x, y, z) => {
     const across = x * cos - z * sin;
     const toward = x * sin + z * cos;
-    const rise = y - extent * 0.47;
+    const rise = y - floor - extent * 0.47;
     const scale = scaleFactor / Math.max(distance * 0.12, distance - toward * up - rise * tilt);
     return { x: centerX + across * scale, y: centerY - (rise * up - toward * tilt) * scale, scale };
   };
@@ -114,7 +113,7 @@ function sprite(color) {
   return tile;
 }
 
-function sky(ctx, w, h, project, scene, labels) {
+function sky(ctx, w, h, project, scene, labels, compact) {
   const base = project(0, 0, 0);
   const horizon = clamp(base.y - h * 0.09, h * 0.24, h);
   const sky = ctx.createLinearGradient(0, 0, 0, horizon);
@@ -138,6 +137,7 @@ function sky(ctx, w, h, project, scene, labels) {
     ctx.lineTo(w, h);
     ctx.fill();
   }
+  if (compact) return;
   const unit = Math.max(1, 22 / base.scale);
   ctx.beginPath();
   for (let i = -Math.ceil(w / 24); i <= Math.ceil(w / 24); i++) {
@@ -189,6 +189,39 @@ function crackle(glow, p, pulse, angle, scale, opacity = 1) {
   }
 }
 
+// Smoke uses translucent, non-additive puffs. The same seeded puff
+// positions can be sampled directly in a continuous plume or one shell.
+function cloud(ctx, project, glow, event, palette, elapsed, budget, ground, flame) {
+  const { height, seed, spread, vertical = 1, depthSpread = 0 } = event;
+  const count = Math.min(48, budget);
+  if (!flame) ctx.globalCompositeOperation = "source-over";
+  for (let i = 0; i < count; i++) {
+    const key = seed * 97 + i, angle = tau * sample(key);
+    const cycle = elapsed * Math.max(1, event.life / 2);
+    const t = ground && !flame ? (cycle + i / count) % 1 : elapsed;
+    if (ground && !flame && t > cycle) continue;
+    const width = ground ? 0.19 : flame ? 0.2 : 0.33;
+    const d = width * Math.sqrt(sample(key + 49)) * Math.sqrt(t);
+    const x = Math.sin(angle) * d + (ground ? t * 0.29 : spread);
+    const y = (ground ? t * 0.89 : vertical + 0.09 * t) + Math.cos(angle) * d;
+    const z = (ground ? 0 : depthSpread) + d * (sample(key + 88) - 0.5);
+    const p = project(x * height, y * height, z * height);
+    const size = p.scale * height * (ground ? 0.4 : 0.28) * (0.35 + t);
+    const color = palette.colors[i % palette.colors.length];
+    if (flame) {
+      glow(p, t < 0.28 ? color : "#ff6123", size * 0.76, (1 - t) ** 2 * 0.34);
+    } else {
+      const puff = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, size);
+      puff.addColorStop(0, color + "af");
+      puff.addColorStop(1, color + "00");
+      ctx.globalAlpha = (1 - t) * Math.min(1, (1 - elapsed) * 5);
+      ctx.fillStyle = puff;
+      ctx.fillRect(p.x - size, p.y - size, size * 2, size * 2);
+    }
+  }
+  ctx.globalCompositeOperation = "lighter";
+}
+
 // Each slot emits a stream of sparks. Derive a spark's birth time and
 // trajectory directly from the cursor so a seek needs no warm-up.
 function drawFountain(ctx, project, glow, event, palette, age, budget) {
@@ -201,7 +234,20 @@ function drawFountain(ctx, project, glow, event, palette, age, budget) {
   const fade = Math.min(1, (life - age) / (cycle * 0.35));
   const source = project(0, 0, 0);
   const scale = clamp(height * source.scale / 135, 0.55, 1.6);
-  if (!waterfall) {
+  if (type === "smoke plume" || type === "fireball") {
+    // A small colored source remains visible below the smoke.
+    glow(source, color, 8 * scale, fade);
+    return cloud(ctx, project, glow, event, palette, age / life, budget, true, type === "fireball");
+  }
+  if (type === "flare" || type === "ground strobe" || type === "ground flash") {
+    const pulse = type === "ground flash" ? Math.max(0, 1 - age / 0.32) ** 2 : type === "flare" ? 0.92 + 0.08 * Math.cos(age * 37) : 0.035 + 0.965 * Math.cos(age * 7) ** 12;
+    const tip = project(0, height * (type === "flare" ? 0.18 : 0.025), 0);
+    glow(tip, color, (type === "ground flash" ? 125 : 75) * scale, fade * pulse);
+    glow(tip, color, 23 * scale, fade * pulse);
+    return;
+  }
+  const wheel = type === "wheel", bloom = type === "ground bloom";
+  if (!waterfall && !wheel) {
     const flicker = 0.9 + 0.1 * Math.sin(age * 44 + seed);
     glow(source, color, 42 * scale, 0.8 * fade * flicker);
     glow(source, "#fff3ce", 13 * scale, fade);
@@ -219,7 +265,7 @@ function drawFountain(ctx, project, glow, event, palette, age, budget) {
     const angle = sample(key + 461) * tau;
     const width = jet ? 0.16 : type === "fan" || type === "spinner" ? 0.14 : 0.78;
     const scatter = width * Math.sqrt(sample(key + 802));
-    let dx = Math.cos(angle) * scatter + spread;
+    let dx = Math.cos(angle) * scatter + (event.angle == null ? spread : 0);
     let dz = Math.sin(angle) * scatter;
     let peak = jet ? 0.57 + 0.43 * r : 0.36 + 0.64 * r;
     if (type === "fan") {
@@ -234,11 +280,22 @@ function drawFountain(ctx, project, glow, event, palette, age, budget) {
     } else if (type === "pulsing") {
       peak *= 0.25 + 0.75 * (0.5 + 0.5 * Math.cos(born * 4.8)) ** 2;
     }
+    const spinAngle = born * (wheel ? 8 : 13) + seed + (wheel && i % 2 ? Math.PI : 0);
     const fish = finish === "fish";
     const position = (t) => {
-      const x = waterfall ? (r - 0.5) * 1.15 + dx * t * 0.12 : dx * t;
-      const y = waterfall ? 1 - t * t : peak * 4 * t * (1 - t);
-      const z = dz * t * (waterfall ? 0.13 : 1);
+      if (wheel || bloom) {
+        const cos = Math.cos(spinAngle), sin = Math.sin(spinAngle);
+        const reach = 0.58 * t + scatter * t * 0.2;
+        const x = wheel ? cos * 0.17 - sin * reach : cos * reach;
+        const y = wheel ? 0.53 + sin * 0.17 + cos * reach - 0.3 * t * t : 0.38 * peak * t * (1 - t);
+        const z = wheel ? dz * t * 0.12 : sin * reach;
+        const bend = fish ? 0.045 * Math.sin(24 * t + angle) : 0;
+        return project(height * (x + bend), height * y, height * z);
+      }
+      const drift = event.angle == null ? 0 : (waterfall ? 1 : peak * 4 * t * (1 - 0.6 * t)) / 1.56;
+      const x = (waterfall ? (r - 0.5) * 1.15 + dx * t * 0.12 : dx * t) + spread * drift;
+      const y = waterfall ? (event.vertical ?? 1) - t * t : peak * 4 * t * (1 - t) * (event.vertical ?? 1);
+      const z = dz * t * (waterfall ? 0.13 : 1) + (event.depthSpread || 0) * drift;
       if (!fish) return project(height * x, height * y, height * z);
       // Each swimming spark turns independently, following the same
       // continuous path for its head and its fading trail.
@@ -247,7 +304,8 @@ function drawFountain(ctx, project, glow, event, palette, age, budget) {
       return project(height * (x + bend * Math.sin(turn)), height * y, height * (z + bend * Math.cos(turn)));
     };
     const head = position(u);
-    const shade = colors[Math.floor(sample(key + 910) * colors.length)];
+    const shade = bloom ? colors[Math.min(colors.length - 1, Math.floor(age / life * colors.length))] :
+      colors[Math.floor(sample(key + 910) * colors.length)];
     const twinkle = finish === "strobe" ? 0.1 + 0.9 * Math.cos(angle + u * 22) ** 6 :
       0.82 + 0.18 * Math.cos(angle + u * 31);
     const alpha = fade * twinkle * Math.min(1, (1 - u) * (waterfall ? 5 : 2.2));
@@ -263,6 +321,7 @@ function drawFountain(ctx, project, glow, event, palette, age, budget) {
     }
     ctx.stroke();
     glow(head, shade, (3.2 + r * 2) * scale, alpha);
+    if (finish === "glitter") glow(head, "#fff5ca", 8 * scale, fade * glint(u, r));
     if (finish === "crackle") crackle(glow, head, (u - 0.35 - 0.37 * r) * 10, angle, scale, fade);
   }
 }
@@ -325,14 +384,19 @@ export function scramblerPath(event) {
     return t => 0.05 * Math.sin(turns * t + phase) + 0.022 * Math.sin(ripple * t + offset);
   };
   const across = wave(event.seed * 101), depth = wave(event.seed * 101 + 4);
+  const pitch = (90 - (event.depthAngle ?? 90)) * Math.PI / 180;
+  const cos = Math.cos(pitch), sin = Math.sin(pitch);
+  const up = Math.cos((90 - (event.angle ?? 90)) * Math.PI / 180);
   const path = t => {
     // Both endpoints stay fixed, including for tilted multi-fire shots.
     const envelope = 4 * t * (1 - t);
     const side = across(t) * envelope;
+    const back = depth(t) * envelope;
+    const drop = event.spread / 1.56 * side;
     return {
-      x: event.spread * t + event.vertical * side,
-      y: event.vertical * t * (1.56 - 0.56 * t) - event.spread / 1.56 * side,
-      z: depth(t) * envelope,
+      x: event.spread * t + up * side,
+      y: (event.vertical ?? 1) * t * (1.56 - 0.56 * t) - drop * cos - back * sin,
+      z: (event.depthSpread || 0) * t - drop * sin + back * cos,
     };
   };
   scramblers.set(event, path);
@@ -349,9 +413,10 @@ export function crossettePaths(event) {
   // can otherwise make a later light split before the first one.
   const split = event.liftDelay != null ? event.liftDelay / event.life :
     event.sweeping ? 0.32 : 0.45 + sample(seed * 23) * 0.13;
-  const depth = event.angle == null ? (sample(seed * 97) - 0.5) * 0.17 : 0;
+  const depth = event.angle == null ? (sample(seed * 97) - 0.5) * 0.17 : event.depthSpread || 0;
   const top = event.vertical ?? (0.92 + sample(seed * 127) * 0.08);
-  const stem = (t) => ({ x: spread * t, y: top * t * (1 + 0.65 * (1 - t)), z: depth * t });
+  const curve = event.angle == null ? 0.65 : 0.56;
+  const stem = (t) => ({ x: spread * t, y: top * t * (1 + curve * (1 - t)), z: depth * t });
   const rotation = sample(seed + 97) * tau;
   const tilt = (sample(seed + 381) - 0.5) * 1.75;
   const branches = Array.from({ length: 4 }, (_, i) => {
@@ -386,7 +451,8 @@ export function horsetailPath(event, strand) {
   const drop = 0.5 + 0.12 * sample(key + strand * 7 + 5);
   return (t) => {
     const drift = 1 - Math.exp(-3.4 * t);
-    return { x: event.spread + drift * dx, y: (event.vertical ?? 1) + drift * dy - drop * t * t, z: drift * dz };
+    return { x: event.spread + drift * dx, y: (event.vertical ?? 1) + drift * dy - drop * t * t,
+      z: (event.depthSpread || 0) + drift * dz };
   };
 }
 
@@ -448,8 +514,38 @@ function drawTrails(ctx, project, glow, event, palette, height, u, budget) {
       0.58 + 0.42 * Math.sin(27 * t + key) ** 2;
     const alpha = Math.min(0.54, t * 2.8, (1 - t) * 1.35) * flicker;
     const tip = trace(horsetailPath(event, i), t, 0.34, shade, 0.59, alpha, steps, key);
+    if (finish === "glitter") glow(tip, "#fff4bc", 8 * scale, glint(t, sample(key)));
     if (finish === "crackle") crackle(glow, tip, (t - 0.53 - 0.22 * sample(key + 39)) * 6, key, scale, alpha);
   }
+}
+
+// A glitter particle brightens once. A strobe star keeps relighting.
+function glint(t, r) {
+  return Math.max(0, 1 - Math.abs(t - (0.21 + 0.62 * r)) * 23);
+}
+
+function drawRising(project, glow, event, color, t, budget) {
+  const { height, vertical = 1, spread, depthSpread = 0, seed } = event;
+  const wheel = event.style === "girandola";
+  const opacity = Math.min(1, (1 - t) * 5);
+  const count = wheel ? Math.min(144, budget) : 1;
+  for (let i = 0; i < count; i++) {
+    const past = i / count;
+    const u = t - past * 0.32;
+    if (u < 0) break;
+    const angle = seed + 25 * u + (i % 2) * Math.PI;
+    const radius = wheel ? 0.065 + past * 0.23 : 0;
+    const p = project(height * (spread * u + radius * Math.cos(angle)),
+      height * (vertical * u * (1.56 - 0.56 * u) - past * past * 0.14),
+      height * (depthSpread * u + radius * Math.sin(angle)));
+    glow(p, color, i < 2 ? 11 : 4, opacity * (1 - past));
+  }
+}
+
+const paths = new WeakMap();
+function pathsFor(event) {
+  if (!paths.has(event)) paths.set(event, []);
+  return paths.get(event);
 }
 
 function drawEvent(ctx, project, event, time, budget) {
@@ -475,23 +571,23 @@ function drawEvent(ctx, project, event, time, budget) {
   const { colors, color, accent } = palette;
   const comet = style === "comet" || !!crossette;
   const nishiki = style === "nishiki willow";
-  const willow = style === "willow" || nishiki;
+  const willow = style === "willow";
   const brocade = style === "brocade";
-  const ghost = style === "ghost ring";
-  const ring = style === "ring" || ghost;
-  const palm = style === "palm";
+  const ghost = style === "ghost ring" || style === "ghost";
+  const palm = style === "palm" || style === "coconut";
   const fish = style === "fish";
   const glow = (p, shade, size, alpha) => {
     ctx.globalAlpha = clamp(alpha, 0, 1);
     ctx.drawImage(sprite(shade), p.x - size, p.y - size, size * 2, size * 2);
   };
+  if (style === "pearl" || style === "girandola") return drawRising(project, glow, event, color, elapsed, budget);
   if (style === "fountain") return drawFountain(ctx, project, glow, event, palette, age, budget);
   if (crossette?.split === 0 || (style === "horsetail" && age >= 0)) {
     return drawTrails(ctx, project, glow, event, palette, height, elapsed, budget);
   }
   const centerX = height * spread;
   const centerY = height * (event.vertical ?? 1);
-  const centerZ = event.angle == null ? (sample(seed) - 0.5) * height * 0.15 : 0;
+  const centerZ = event.angle == null ? (sample(seed) - 0.5) * height * 0.15 : height * (event.depthSpread || 0);
   const apex = project(centerX, centerY, centerZ);
   const radius = height * 0.39;
 
@@ -504,7 +600,8 @@ function drawEvent(ctx, project, event, time, budget) {
     const progress = crossette ? elapsed / crossette.split :
       Math.min(1, comet ? age / (event.liftDuration ?? life * 0.72) : 1 + age / event.rise);
     const path = event.scrambler ? scramblerPath(event) : crossette?.stem;
-    const history = crossette ? Math.min(0.64, 1 / (life * crossette.split)) : comet ? 0.64 : 0.35;
+    const texture = event.tailEffect ?? tail;
+    const history = texture === "tiger" && !crossette ? 0.85 : crossette ? Math.min(0.64, 1 / (life * crossette.split)) : comet ? 0.64 : 0.35;
     let shade = tail === "silver" ? "#e4f1ff" : "#ffc670";
     if (tail === "color") {
       shade = color;
@@ -515,8 +612,7 @@ function drawEvent(ctx, project, event, time, budget) {
     }
     const fade = event.liftDuration ? Math.min(1, (life - age) / (life - event.liftDuration)) :
       crossette ? 1 : Math.min(1, (1 - elapsed) * 3.5);
-    const texture = event.tailEffect ?? tail;
-    const sparks = texture === "glitter" || texture === "crackle";
+    const sparks = texture === "glitter" || texture === "crackle" || texture === "tiger";
     const count = tail === "none" ? 0 : Math.min(comet || sparks ? 62 : 32, budget);
     for (let i = count; i >= 0; i--) {
       const fraction = i / (count || 1);
@@ -526,12 +622,15 @@ function drawEvent(ctx, project, event, time, budget) {
       const r = sample(i + seed);
       const jitter = (r - 0.5) * height * (sparks ? 0.11 : 0.018) * fraction;
       const stem = path?.(t);
-      const p = stem ? project(stem.x * height + jitter, stem.y * height, stem.z * height) :
-        project(centerX * t + jitter, centerY * t * (1.56 - 0.56 * t), centerZ * t);
+      const turn = t * tau * 7;
+      const width = texture === "spinning" ? height * 0.09 * fraction : 0;
+      const dx = width ? Math.cos(turn) * width + jitter : jitter, dz = width ? Math.sin(turn) * width : 0;
+      const p = stem ? project(stem.x * height + dx, stem.y * height, stem.z * height + dz) :
+        project(centerX * t + dx, centerY * t * (1.56 - 0.56 * t), centerZ * t + dz);
       const sparkle = texture === "strobe" ? 0.12 + 0.88 * Math.cos(t * 32 + age * 15) ** 6 :
         sparks && i ? Math.sin(r * 85 + age * 25) ** 4 : 1;
       const alpha = tail === "none" ? 0.42 : (1 - fraction) * sparkle;
-      glow(p, shade, tail === "none" ? 3 : i ? 4 : 10, alpha * fade);
+      glow(p, texture === "tiger" && i ? "#ff883d" : shade, tail === "none" ? 3 : i ? (palm ? 6 : 4) : 10, alpha * fade);
       if (texture === "crackle" && tail !== "none" && i && sparkle > 0.55) {
         const d = 8 * fraction;
         glow({ x: p.x + d * Math.cos(i), y: p.y + d * Math.sin(i) }, "#fff7da", 6, alpha);
@@ -543,91 +642,165 @@ function drawEvent(ctx, project, event, time, budget) {
   }
 
   const flash = 1 - elapsed;
-  if (style === "salute") {
+  const flashAge = age * (event.decay ?? 1);
+  if (style === "smoke" || style === "lampare") {
+    glow(apex, color, 32, Math.max(0, 1 - elapsed * 4));
+    return cloud(ctx, project, glow, event, palette, elapsed, budget, false, style === "lampare");
+  }
+  if (style === "salute" || style === "titanium salute") {
     // A single white-hot pulse with a tinted halo. Project the shell's
     // radius at the break so both the diameter and camera affect its size.
     const size = radius * apex.scale * (1.45 + 0.65 * elapsed);
-    const intensity = flash ** 2;
+    const intensity = Math.max(0, 1 - flashAge / 0.32) ** 2;
     glow(apex, color, size * 1.55, intensity);
     glow(apex, "#ffffff", size, intensity);
     glow(apex, "#ffffff", size * 0.52, Math.min(1, intensity * 2));
-    return;
+    if (style === "salute") return;
   }
   glow(mine ? project(0, 0, 0) : apex, color,
     Math.max(5, radius * apex.scale * 1.55), (mine ? 0.42 : 0.24) * flash * flash);
-  if (!mine) glow(apex, "#fff3d8", 30, Math.max(0, 1 - age * 5));
-  const longTrails = willow || brocade || palm || style === "chrysanthemum";
-  const density = mine ? 95 : palm ? 16 : ring ? 65 : fish ? 54 : nishiki ? 175 : 135;
+  if (!mine) glow(apex, "#fff3d8", 30, Math.max(0, 1 - flashAge * 5));
+  const density = mine ? 95 : densities[style] ?? 135;
   const count = Math.min(budget, density);
-  const rotation = seed * 1.94;
+  const stars = pathsFor(event);
+  const peony = style === "peony";
+  const wave = style === "wave" || style === "cycas";
+  const spin = style === "farfalle" || style === "whirls";
+  const rain = style === "time rain";
+  const glitter = style === "glitter" || event.finish === "glitter";
+  const thick = palm || style === "cycas" || rain;
+  // Trail lengths are fractions of the individual star's burn. A long
+  // history needs intermediate samples to preserve the bend under gravity.
+  const history = peony ? 0.23 : fish ? 0.18 : willow ? 0.38 : brocade ? 0.29 :
+    style === "crown" ? 0.2 : style === "palm" ? 0.52 : style === "coconut" ? 0.15 :
+    style === "spider" ? 0.62 : rain ? 0.34 : style === "sunflower" ? 0.42 :
+    style === "chrysanthemum" || style === "aniseed" || style === "diadem" || wave || glitter ? 0.16 :
+    style === "serpents" || style === "crossette shell" ? 0.13 : mine ? 0.065 : 0;
   for (let i = 0; i < count; i++) {
-    // Low-discrepancy sequence independent of particle budget. When more
-    // effects appear, thinning the set leaves surviving trails in place.
     const r = sample(seed * 159 + i);
-    const a = rotation + i * 2.399963;
-    const v = ring ? Math.sin(a) : palm ? r * 0.85 : 1 - 2 * ((i * 0.414214 + 0.05) % 1);
-    const radial = Math.sqrt(1 - v * v);
-    const dx = ring ? Math.cos(a) * 0.97 : Math.cos(a) * radial;
-    const dz = ring ? Math.cos(a) * 0.24 : Math.sin(a) * radial;
-    const size = radius * (ring ? 1 : 0.72 + r * 0.42);
-    const u = elapsed / (ring ? 1 : 0.66 + r * 0.34);
+    const a = seed * 1.94 + i * 2.399963;
+    const path = stars[i] ??= starPath(style, i, seed);
+    const { direction } = path;
+    const u = (elapsed - (path.delay || 0)) / path.duration;
     if (u < 0 || u >= 1) continue;
     const position = (t) => {
       if (mine) {
         const phase = t * 0.83;
         const rise = 4 * phase * (1 - phase) * (0.42 + 0.58 * r);
-        const drift = event.angle == null ? spread * t :
-          spread / 1.56 * 4 * phase * (1 - 0.6 * phase) * (0.42 + 0.58 * r);
-        return project((drift + dx * t * 0.68) * height, centerY * rise, dz * height * t * 0.4);
+        const drift = event.angle == null ? t : 4 * phase * (1 - 0.6 * phase) * (0.42 + 0.58 * r) / 1.56;
+        return project((spread * drift + direction.x * t * 0.68) * height, centerY * rise,
+          ((event.depthSpread || 0) * drift + direction.z * t * 0.4) * height);
       }
-      const d = size * (1 - Math.exp(-4.1 * t));
-      const fall = radius * t * t * (nishiki ? 2 : willow ? 1.5 : brocade || fish ? 1.1 : 0.62);
-      const x = centerX + dx * d, y = centerY + v * d - fall, z = centerZ + dz * d;
-      if (!fish) return project(x, y, z);
-      const offset = fishOffset(event, i, t);
-      return project(x + offset.x * radius, y + offset.y * radius, z + offset.z * radius);
+      const { x, y, z } = starPosition(path, t);
+      const offset = fish ? fishOffset(event, i, t) : null;
+      return project(centerX + (x + (offset?.x || 0)) * radius, centerY + (y + (offset?.y || 0)) * radius,
+        centerZ + (z + (offset?.z || 0)) * radius);
     };
     const p = position(u);
-    let shade = colors[i % colors.length];
-    let twinkle = 0.84 + 0.16 * Math.sin(i * 11 + u * 38);
-    if (ghost) {
-      // A dark interval separates the two colored rings.
-      twinkle = clamp(Math.abs(u - 0.43) * 16 - 1.5, 0, 1);
-      shade = u < 0.43 ? color : !event.fadeTo && color === accent ? "#ebf5ff" : accent;
+    const scale = clamp(p.scale * radius / 65, 0.65, 1.65);
+    const contrast = color === accent && !event.fadeTo ? (color === "#ebf5ff" ? "#ff5968" : "#ebf5ff") : accent;
+    let shade = path.secondary == null ? colors[(path.colorIndex ?? i) % colors.length] : path.secondary ? contrast : color;
+    let twinkle = 0.9 + 0.1 * Math.sin(i * 11 + u * 38);
+    if (style === "stained glass" && colors.length === 1 && path.colorIndex % 2) shade = contrast;
+    if (ghost || style === "color change") {
+      const sweep = style === "ghost ring" ? Math.atan2(direction.y, direction.x) / Math.PI : direction.x;
+      const change = 0.44 + (ghost ? sweep * 0.22 : 0);
+      if (ghost) twinkle *= clamp((Math.abs(u - change) - 0.034) * 36, 0, 1);
+      shade = u < change ? color : contrast;
     }
     if (style === "strobe" || (event.finish === "strobe" && u > 0.38)) {
-      twinkle = 0.05 + 0.95 * Math.max(0, Math.cos(42 * u + 11 * i)) ** 4;
+      twinkle *= 0.04 + 0.96 * Math.max(0, Math.cos(42 * u + 11 * i)) ** 4;
     }
-    const alpha = Math.min(1, (1 - u) * 2) * twinkle;
-    const tail = fish ? 0.24 : nishiki ? 0.23 : longTrails ? 0.15 : mine ? 0.065 : 0.022;
-    const scale = clamp(p.scale * radius / 65, 0.65, 1.65);
-    ctx.strokeStyle = shade;
-    ctx.lineWidth = palm ? 2 : 0.9;
-    // Trace the actual bends instead of drawing a chord across a turn.
-    const steps = fish ? (budget >= 55 ? 10 : 4) : 1;
+    if (style === "multi salute" || style === "popcorn crackle" || style === "lace") {
+      const pulse = style === "multi salute" && i === 0 ? Math.max(0, 1 - Math.abs(elapsed - 0.36) * 16) : glint(u, r);
+      if (pulse > 0) {
+        glow(p, style === "multi salute" ? "#ffffff" : shade, (style === "multi salute" ? 32 : 10) * scale, pulse);
+        if (style !== "multi salute") crackle(glow, p, 1 - pulse, a, scale * (style === "lace" ? 0.5 : 1.5));
+      }
+      continue;
+    }
+    if (style === "scattering" && u < 0.36) continue;
+    if (style === "crossette shell" && u < 0.36 && i % 4) continue;
+    if (style === "titanium salute") shade = "#e9f4ff";
+    if (wave && u < 0.38) shade = "#ffd083";
+    if (nishiki) {
+      // Sample fixed emission times so the glitter hangs where it was shed.
+      // Thin the same strand when other bursts compete for the frame budget.
+      const steps = 16;
+      const stride = budget >= density ? 1 : budget >= 55 ? 2 : 4;
+      const fade = twinkle * Math.min(1, (1 - u) * 4.5);
+      ctx.strokeStyle = shade;
+      ctx.lineWidth = 0.72 * scale;
+      let last = p;
+      for (let k = Math.floor(u * steps); k >= 0; k--) {
+        if ((k + i) % stride) continue;
+        const phase = sample(i * 43 + k + seed * 197);
+        const birth = (k + 0.15 + 0.7 * phase) / steps;
+        const sparkAge = u - birth;
+        if (sparkAge < 0) continue;
+        // Lose the radial spokes first and hold the vertical part longer.
+        const burn = Math.min(0.65, 0.2 + birth * 1.5);
+        if (sparkAge >= burn) break;
+        const spark = position(birth);
+        const alpha = fade * (1 - sparkAge / burn);
+        ctx.globalAlpha = 0.17 * alpha;
+        ctx.beginPath();
+        ctx.moveTo(last.x, last.y);
+        ctx.lineTo(spark.x, spark.y);
+        ctx.stroke();
+        const sparkle = 0.15 + 0.85 * Math.sin(u * (24 + 14 * r) + phase * tau) ** 4;
+        glow(spark, shade, 3.5 * scale, alpha * sparkle * Math.min(1, sparkAge * 45));
+        const pulse = glitter && glint(u, phase);
+        if (pulse) glow(spark, shade, 8 * scale, alpha * pulse);
+        last = spark;
+      }
+      if (u < 0.4) glow(p, shade, 4.5 * scale, fade * (1 - u / 0.4));
+      if (event.finish === "crackle") crackle(glow, p, (u - 0.32 - r * 0.47) * 7, a, scale);
+      continue;
+    }
+    const alpha = Math.min(1, (1 - u) * 2.5) * twinkle;
+    // Peony streaks pull away from the center as soon as the shell opens.
+    const tail = peony ? Math.min(history, u * 0.7) :
+      wave && u >= 0.38 ? 0 : style === "jellyfish" && path.secondary ? 0.42 : history;
+    const steps = !tail ? 0 : fish ? (budget >= 55 ? 10 : 4) : budget < 55 ? 2 : thick || willow ? 9 : 5;
+    ctx.strokeStyle = style === "aniseed" ? "#ffc45a" : shade;
+    ctx.lineWidth = (thick ? 2.1 : 0.95) * scale;
+    if (!steps && !peony) {
+      // Solid point with no radial streak.
+      ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 0.65 * scale, 0, tau);
+      ctx.stroke();
+    }
     let last = p;
     for (let k = 1; k <= steps; k++) {
       const t = Math.max(0, u - tail * k / steps);
       const before = position(t);
       const taper = 1 - (k - 1) / steps;
-      ctx.globalAlpha = alpha * taper * (longTrails || fish ? 0.65 : 0.42);
+      if (peony) ctx.lineWidth = 1.45 * scale * taper;
+      ctx.globalAlpha = alpha * taper * (peony ? 0.95 : glitter ? 0.16 : 0.65);
       ctx.beginPath();
       ctx.moveTo(last.x, last.y);
       ctx.lineTo(before.x, before.y);
       ctx.stroke();
-      if (fish) {
-        const glitter = Math.sin(52 * u + i * 13 + k * 2) ** 2;
-        glow(before, shade, 4 * scale, alpha * taper * glitter);
+      if (fish || brocade || glitter || rain || palm) {
+        const sparkle = glitter ? glint(u, sample(i * 43 + k)) : Math.sin(52 * u + i * 13 + k * 2) ** 2;
+        glow(before, shade, (glitter ? 9 : rain ? 4.5 : 4) * scale, alpha * taper * sparkle);
+        if (rain && sparkle > 0.965) crackle(glow, before, (k + r) / (steps + 1), a, scale * 0.65, alpha);
       }
       if (t === 0) break;
       last = before;
     }
-    glow(p, shade, (palm || fish ? 8 : 5.5) * scale, alpha);
-    if (longTrails && budget >= 55) {
-      for (let k = 1; k <= 4; k++) {
-        const spark = position(Math.max(0, u - tail * (k + r) * 0.33));
-        const glitter = brocade || nishiki ? Math.sin(52 * u + i * k) ** 2 : 0.75;
-        glow(spark, shade, (brocade ? 4 : 2.9) * scale, alpha * (1 - k / 6) * glitter);
+    const size = peony ? 3 : style === "dahlia" || style === "cycas" ? 11 : thick || fish || style === "parachute" ? 8 : 5.5;
+    glow(p, shade, size * scale, alpha);
+    if (spin) {
+      const pos = starPosition(path, u);
+      for (let j = 0; j < 12; j++) {
+        const d = (j % 2 ? 1 : -1) * (0.03 + j * 0.012);
+        const turn = a + 48 * u - j * 0.14;
+        glow(project(centerX + radius * (pos.x + d * Math.cos(turn)),
+          centerY + radius * (pos.y + d * Math.sin(turn)), centerZ + radius * (pos.z + d * 0.25)),
+          shade, 4 * scale, alpha * (1 - j / 13));
       }
     }
     if (style === "crackle" || event.finish === "crackle") {
@@ -638,7 +811,7 @@ function drawEvent(ctx, project, event, time, budget) {
 
 // The background changes only on camera/scene/size changes. Make one
 // backing canvas per view and blit it before each additive particle pass.
-export function makeRenderer(canvas, scene, view, labels, audienceYaw = 0) {
+export function makeRenderer(canvas, scene, view, labels, audienceYaw = 0, compact = false) {
   const w = canvas.clientWidth, h = canvas.clientHeight;
   if (!w || !h) return () => {};
   const ratio = Math.min(2, window.devicePixelRatio || 1, 2000 / w);
@@ -658,7 +831,7 @@ export function makeRenderer(canvas, scene, view, labels, audienceYaw = 0) {
     ));
   }
   back.scale(ratio, ratio);
-  sky(back, w, h, project, scene, labels);
+  sky(back, w, h, project, scene, labels, compact);
   ctx.scale(ratio, ratio);
   return (time) => {
     ctx.globalAlpha = 1;
@@ -673,7 +846,8 @@ export function makeRenderer(canvas, scene, view, labels, audienceYaw = 0) {
       const burst = event.endBreak;
       if (burst && time >= burst.time && time < burst.time + burst.life) {
         const x = event.height * event.spread, y = event.elevation + event.height * event.vertical;
-        drawEvent(ctx, (dx, dy, dz) => local(x + dx, y + dy, dz), burst, time, budget);
+        const z = event.height * event.depthSpread;
+        drawEvent(ctx, (dx, dy, dz) => local(x + dx, y + dy, z + dz), burst, time, budget);
       }
     }
   };

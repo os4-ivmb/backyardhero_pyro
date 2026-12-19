@@ -1,5 +1,7 @@
 import React from "react";
 import Image from "next/image";
+import { BASE_PATH, HARDWARE } from "@/util/clientEnv";
+import CloudSyncButton from "../shell/CloudSyncButton";
 import ModeBadge from "../shell/ModeBadge";
 
 // Compact top strip for mobile. Logo on the left (small), mode badge
@@ -16,7 +18,7 @@ export default function MobileTopBar({ mode }) {
       >
         <span className="relative h-10 w-20 overflow-hidden flex items-center justify-center">
           <Image
-            src="/BYHLOGOv1.png"
+            src={BASE_PATH + "/BYHLOGOv1.png"}
             alt=""
             width={120}
             height={60}
@@ -28,6 +30,7 @@ export default function MobileTopBar({ mode }) {
       <div className="ml-auto">
         <ModeBadge mode={mode} size="sm" />
       </div>
+      {HARDWARE && <CloudSyncButton />}
     </div>
   );
 }

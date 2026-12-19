@@ -1,9 +1,12 @@
+import { singleShotLabels, singleShotTypes } from "./util/singleShot.js";
+
 export const INV_TYPES = {
     CAKE_FOUNTAIN: 'Fountain Cake',
     CAKE_200G: '200G Cake',
     CAKE_350G: '350G Cake',
     CAKE_500G: '500G Cake',
     COMPOUND_CAKE: 'Compound',
+    ...singleShotLabels,
     AERIAL_SHELL: 'AERIAL SHELL',
     GENERIC: 'Generic',
     FUSE: 'Fuse'
@@ -14,6 +17,28 @@ export const SPECIAL_TYPES = {
     FUSED_LINE: "Fused Item Line"
 }
 
+export const inventoryTabs = {
+    multishot: {
+        label: "Multishot",
+        types: ["CAKE_FOUNTAIN", "CAKE_200G", "CAKE_350G", "CAKE_500G", "COMPOUND_CAKE", "GENERIC"],
+        columns: ["name", "type", "duration", "delay", "qty", "unitCost", "tags", "source"],
+    },
+    singleShot: {
+        label: "Single Shot", types: singleShotTypes,
+        columns: ["name", "type", "liftDelay", "qty", "unitCost", "tags", "source"],
+    },
+    artillery: {
+        label: "Artillery", types: ["AERIAL_SHELL"],
+        columns: ["name", "fuseDelay", "liftDelay", "qty", "unitCost", "tags", "source", "shells"],
+    },
+    fuse: {
+        label: "Fuse", types: ["FUSE"],
+        columns: ["name", "color", "burnRate", "qty", "unitCost", "tags", "source"],
+    },
+};
+
+export const inventoryTabFor = type => Object.keys(inventoryTabs).find(key => inventoryTabs[key].types.includes(type));
+
 // Display labels for every item type the show builder/loadout knows about.
 // Use `getTypeLabel(type)` rather than reading this map directly — the helper
 // falls back to a sensible Title-Cased form for unknown types.
@@ -23,6 +48,7 @@ export const TYPE_LABELS = {
     CAKE_350G: '350g Cake',
     CAKE_500G: '500g Cake',
     COMPOUND_CAKE: 'Compound Cake',
+    ...singleShotLabels,
     AERIAL_SHELL: 'Aerial Shell',
     GENERIC: 'Generic',
     FUSE: 'Fuse',
@@ -49,6 +75,10 @@ export const INV_COLOR_CODE = {
     CAKE_350G: '#33CCAA',
     CAKE_500G: '#26b0ff',
     COMPOUND_CAKE: '#c026d3',
+    SINGLE_SHOT: '#fbbf24',
+    SINGLE_SHOT_ARTILLERY: '#fb7185',
+    COMET: '#38bdf8',
+    MINE: '#f97316',
     AERIAL_SHELL: '#FF0000',
     GENERIC: '#FFFFFF',
     FUSE: '#00FF00',

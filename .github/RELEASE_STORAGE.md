@@ -6,7 +6,7 @@ the S3 API. A Cloud Connector rule serves those same paths from R2. Clients neve
 follow a redirect. The website, wiki, Electron updater and Pi verifier use the
 same URLs as before.
 
-| Actions variable `DOWNLOAD_STORAGE` | Versioned binaries | Signed snapshots, JSON indexes, latest feeds and updater YAML |
+| Actions secret `DOWNLOAD_STORAGE` | Versioned binaries | Signed snapshots, JSON indexes, latest feeds and updater YAML |
 | --- | --- | --- |
 | Unset or `ssh` | Existing SSH origin | Existing SSH origin |
 | `mirror` | R2 and SSH origin | Existing SSH origin |
@@ -28,12 +28,12 @@ and the current signing key in all modes. Manual builds do not publish.
 2. Create [R2 S3 credentials](https://developers.cloudflare.com/r2/api/tokens/)
    with Object Read & Write limited to that bucket. Use a separate temporary
    credential for the migration if possible. Keep both outside source control.
-3. In the repository's **Settings → Secrets and variables → Actions**, set
-   variables `R2_ACCOUNT_ID` (32-character Cloudflare account ID) and
-   `R2_BUCKET` (bucket name). Set secrets `R2_ACCESS_KEY_ID` and
-   `R2_SECRET_ACCESS_KEY` from the S3 credentials. Leave the download base URLs
-   unchanged. Release tags must include the updated workflows.
-4. When the bucket is ready, set the repository variable `DOWNLOAD_STORAGE` to
+3. In **Settings → Secrets and variables → Actions → Secrets**, create repository
+   secrets for `R2_ACCOUNT_ID` (32-character Cloudflare account ID), `R2_BUCKET`
+   (bucket name), `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. Use the S3
+   credentials for the last two. Leave the download base URLs unchanged.
+   Release tags must include the updated workflows.
+4. When the bucket is ready, set the repository secret `DOWNLOAD_STORAGE` to
    `mirror`. In both R2 modes any upload or verification failure stops promotion.
    There is no automatic fallback. Wait for any old SSH-only publishing job
    to finish before taking the inventory. Avoid overlapping the migration job
@@ -118,9 +118,9 @@ installer="$(curl -fsS https://backyard-hero.com/download/desktop/manifest.json 
 curl -fsS -D - -o /dev/null --range 0-1023 --max-filesize 1024 "$installer"
 ```
 
-Test a real updater and a firmware download before switching the repository
-variable to `r2`. Confirm the next
-tagged release succeeds and its new binaries are absent from the SSH origin.
+Test a real updater and a firmware download before setting the `DOWNLOAD_STORAGE`
+secret to `r2`. Confirm the next tagged release succeeds and its new binaries
+are absent from the SSH origin.
 Retain the old files until the cutover has been verified. No workflow prunes
 the origin.
 
@@ -128,7 +128,7 @@ the origin.
 
 While mirroring, disable the rule and switch back to `ssh` if needed. After
 R2-only releases, first restore any missing binaries from R2 to the origin and
-check their signed digests before disabling the rule. Switching the variable
+check their signed digests before disabling the rule. Changing the secret
 alone only changes future writes. For a failed promotion, fix routing or
 credentials and rerun the failed job with the original artifacts. Never replace
 a versioned file with different bytes or reuse an old release tag.

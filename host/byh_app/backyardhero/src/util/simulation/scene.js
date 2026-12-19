@@ -1,8 +1,11 @@
+import { lifetimes } from "./catalog.js";
 import { computeShots } from "../timelineShots.js";
+import { isSingleShot } from "../singleShot.js";
+import { cueLaunch, tubeLaunch, launchDirection } from "./launch.js";
 import { applySegmentToCue, findCueSegment, getSegments } from "../segments.js";
 import {
   generateEffect, generateSectionEffect, savedEffect, isBreak, isColor, shellEntries, firePeriod, fanAngles,
-  BREAK_HEIGHTS, MAX_TIMELINE_SECONDS, validateEntry, withSectionStarts,
+  BREAK_HEIGHTS, MAX_TIMELINE_SECONDS, TAIL_EFFECTS, validateEntry, withSectionStarts,
 } from "./effects.js";
 
 const metersPerDegree = 6371000 * Math.PI / 180;
@@ -50,27 +53,30 @@ export function layoutOrigins(items, receivers, locations) {
   return { pins: [...origins.values()], missing: missing.length, originOf: (cue) => origins.get(key(cue)) };
 }
 
-const lifetimes = {
-  salute: 0.32,
-  willow: 3.6, "nishiki willow": 4.6, brocade: 3.3, fish: 3.3,
-  fountain: 1.4, comet: 1.9, crossette: 3.65, horsetail: 2.6, mine: 1.65, crackle: 1.85,
-};
 const crossetteBranchLife = 1.8;
 const cometAfterglow = 0.5;
 
+// Only breaks have a decay rate. The lift and spacing between launches
+// stay on the timeline clock, even when a burst lingers into the next one.
+const lifetime = ({ style, decay = 1 }) => (lifetimes[style] ?? 2.3) / decay;
+
 // Pause on the characteristic motion when inspecting a visual in isolation.
-export function previewOffset({ style, life, duration, liftDelay, liftDuration, endBreak }, period = 0) {
-  const seconds = life ?? duration ?? lifetimes[style] ?? 2.3;
+export function previewOffset(visual, period = 0) {
+  const { style, life, duration, fountainType, liftDelay, liftDuration, endBreak, decay = 1 } = visual;
+  const seconds = life ?? duration ?? lifetime(visual);
   // A pause between salutes in a slow sweep would show an empty sky.
-  if (style === "salute") return 0.035;
-  const sweep = Math.min(0.65, period / 2);
+  if (style === "salute" || style === "titanium salute") return 0.035 / decay;
+  if (style === "multi salute") return seconds * 0.36;
+  if (style === "fountain" && ["ground strobe", "ground flash"].includes(fountainType)) return Math.min(seconds * 0.1, 0.01);
+  const sweep = Math.min(0.65 / decay, period / 2);
   if (style === "comet" && liftDuration != null) {
     if (endBreak) return liftDuration + previewOffset(endBreak, period);
     return Math.min(sweep, liftDuration * 0.25) + liftDuration * 0.65;
   }
   if (style === "crossette") return sweep + (liftDelay == null ? seconds * 0.69 : liftDelay + crossetteBranchLife * 0.4);
-  if (style === "horsetail" || style === "fish") return sweep + seconds * 0.47;
-  return sweep + Math.min(1, seconds * 0.32);
+  if (["crossette shell", "popcorn crackle", "lace", "scattering", "shell of shells", "triple break", "double break"].includes(style)) return sweep + seconds * 0.56;
+  if (["horsetail", "fish", "time rain", "ghost", "ghost ring", "girandola", "pearl"].includes(style)) return sweep + seconds * 0.47;
+  return sweep + Math.min(1 / decay, seconds * 0.32);
 }
 
 export function effectFor(cue, inventory) {
@@ -95,7 +101,9 @@ export function effectFor(cue, inventory) {
     ...visual,
     colors: orphanColor ? [orphanColor] : visual.colors,
     rise: !isBreak(visual.style) ? 0 :
-      item.type === "AERIAL_SHELL" ? (lift == null || lift === "" ? 1.6 : seconds(lift)) : 1.2,
+      isSingleShot(item.type) && lift != null && lift !== "" ? seconds(lift) :
+      item.type === "AERIAL_SHELL" || item.type === "SINGLE_SHOT_ARTILLERY" ?
+        (lift == null || lift === "" ? 1.6 : seconds(lift)) : 1.2,
   });
   return { ...decorate(effect), stages: effect.stages?.map(decorate) };
 }
@@ -114,17 +122,17 @@ export function timelineEntries(item, effect, hasSections) {
   const repeated = !hasSections && !effect.stages && !effect.fanSize && scene.events.length > 1;
   const events = repeated ? scene.events.slice(0, 1) : scene.events;
   return events.map(event => {
-    const tailTexture = ["crackle", "glitter"].includes(event.tail);
+    const tailTexture = event.tail !== "none" && TAIL_EFFECTS.includes(event.tail);
     const diameter = Object.keys(BREAK_HEIGHTS).find(key => BREAK_HEIGHTS[key] === event.height);
     const entry = {
       at: Math.min(MAX_TIMELINE_SECONDS, Math.max(0, round(event.time - event.rise))),
       style: event.style, colors: event.colors, fadeTo: event.fadeTo,
-      height: event.height, fountainType: event.fountainType,
+      height: event.height, fountainType: event.fountainType, decay: event.decay,
       duration: Math.min(MAX_TIMELINE_SECONDS, Math.max(0.01, event.life)),
       liftDelay: event.style === "crossette" ? event.liftDelay : Math.min(60, event.rise),
       diameter: diameter ? Number(diameter) : "original",
       tail: tailTexture ? "gold" : event.tail, tailColor: event.tailColor, tailFadeTo: event.tailFadeTo,
-      tailEffect: tailTexture ? event.tail : "none", finish: event.finish,
+      scrambler: event.scrambler, tailEffect: tailTexture ? event.tail : "none", finish: event.finish,
       angle: round(90 - Math.asin(event.spread / 1.56) * 180 / Math.PI),
     };
     if (repeated) {
@@ -157,14 +165,28 @@ function eventPalette({ colors, fadeTo }, index) {
 
 // Compile once per edit, never per frame. Event time is the visible effect
 // on the timeline. The rising spark is a short visual lead-in only.
-export function buildScene({ items, receivers, locations, inventory = [], profiles = {} }) {
+export function buildScene({ items, receivers, locations, inventory = [], profiles = {}, racks = [] }) {
   const { pins, missing, originOf } = layoutOrigins(items, receivers, locations);
   const byId = Object.fromEntries(inventory.map((item) => [item.id, item]));
+  const rackById = new Map(racks.map(rack => [String(rack.id), rack]));
+  let missingRack = false;
   const events = [];
-  let duration = 0, height = 1, maxRise = 0, reach = 0;
+  let duration = 0, height = 1, floor = 0, maxRise = 0, reach = 0, depthReach = 0;
 
-  function addTimeline(timeline, pin, start, copies) {
-    function emit(visual, launch, angle, elevation, index, seed) {
+  function fitLaunch(visual, direction, burst) {
+    const { vertical, spread, depthSpread, elevation } = direction;
+    const { style, height: size } = visual;
+    const margin = isBreak(style) || style === "crossette" ? size * 0.48 : (burst?.height ?? 0) * 0.48;
+    const scatter = style === "mine" ? 0.68 : visual.scrambler ? 0.08 : 0;
+    const top = elevation + size * vertical;
+    height = Math.max(height, elevation, top + Math.max(margin, size * 0.08));
+    floor = Math.min(floor, elevation, top < 0 ? top - margin : 0);
+    reach = Math.max(reach, size * Math.abs(spread) + Math.max(margin, size * scatter));
+    if (depthSpread) depthReach = Math.max(depthReach, size * Math.abs(depthSpread) + margin);
+  }
+
+  function addTimeline(timeline, pin, start, copies, base) {
+    function emit(visual, launch, direction, index, seed) {
       const { style, liftDuration, endBreak } = visual;
       // The crossette event starts with its comet. Changing the split time
       // must not move the launch or stretch the four branches' animation.
@@ -175,25 +197,17 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
       // The break is a second phase of the same shot, drawn around the tip
       // of the comet. Diameter sets only the size of this local burst.
       const burst = endBreak && {
-        ...endBreak, ...eventPalette(endBreak, index), seed, angle, spread: 0, vertical: 0,
-        height: BREAK_HEIGHTS[endBreak.diameter], time: time + liftDuration, life: lifetimes[endBreak.style] ?? 2.3,
+        ...endBreak, ...eventPalette(endBreak, index), seed, angle: direction.angle, spread: 0, vertical: 0,
+        height: BREAK_HEIGHTS[endBreak.diameter], time: time + liftDuration, life: lifetime(endBreak),
       };
-      let life = cometLife ?? visual.duration ?? lifetimes[style] ?? 2.3;
+      let life = cometLife ?? visual.duration ?? lifetime(visual);
       if (crossette) life = visual.liftDelay + crossetteBranchLife;
       if (burst) life = Math.max(life, liftDuration + burst.life);
-      // 90° is vertical. Resolve the direction in the audience's plane.
-      // The rising trail's initial vertical speed is 1.56 times its mean.
-      const tilt = (90 - angle) * Math.PI / 180;
-      const vertical = Math.cos(tilt);
-      const spread = Math.sin(tilt) * 1.56;
-      const margin = isBreak(style) || crossette ? visual.height * 0.48 : (burst?.height ?? 0) * 0.48;
-      height = Math.max(height, elevation + visual.height * vertical + Math.max(margin, visual.height * 0.08));
-      const scatter = style === "mine" ? 0.68 : visual.scrambler ? 0.08 : 0;
-      reach = Math.max(reach, visual.height * Math.abs(spread) + Math.max(margin, visual.height * scatter));
+      fitLaunch(visual, direction, burst);
       duration = Math.max(duration, time + life);
       maxRise = Math.max(maxRise, rise);
       events.push({
-        pin, time, rise, life, style, angle, elevation, vertical, spread, seed,
+        pin, time, rise, life, style, decay: visual.decay, ...direction, seed,
         height: visual.height, fountainType: visual.fountainType, finish: visual.finish, liftDelay: visual.liftDelay,
         tail: visual.tail, tailColor: visual.tailColor, tailFadeTo: visual.tailFadeTo, tailEffect: visual.tailEffect,
         ...eventPalette(visual, index),
@@ -215,15 +229,16 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
       for (let i = 0; i < count; i++) {
         const fraction = count === 1 ? 0 : i / (count - 1);
         const angle = first + fraction * (last - first);
+        const direction = launchDirection(base, angle, entry.elevation);
         const launch = start + entry.at + fraction * firePeriod(entry);
         for (let j = 0; j < copies; j++) {
-          if (entry.liftMine) emit({ ...entry.liftMine, style: "mine" }, launch, angle, entry.elevation, i + j, seed++);
-          emit(entry, launch, angle, entry.elevation ?? 0, i + j, seed++);
+          if (entry.liftMine) emit({ ...entry.liftMine, style: "mine" }, launch, direction, i + j, seed++);
+          emit(entry, launch, direction, i + j, seed++);
         }
       }
     }
   }
-  function add(cue, pin, start, copies = 1, stage = null) {
+  function add(cue, pin, start, copies = 1, stage = null, base = cueLaunch(cue)) {
     // Only the outer visual uses the full section length. Recursive stages
     // already have their own relative durations.
     if (!stage && cue.segmentId != null) cue = applySegmentToCue(cue, byId[cue.itemId] || cue);
@@ -233,17 +248,24 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
     if (cue.type === "FUSED_LINE" && cue.steps?.length) {
       const { fusedLineStepBoundariesSec } = computeShots(cue, profiles, inventory);
       const offsets = [0, ...fusedLineStepBoundariesSec];
-      cue.steps.forEach((step, i) => add(step.fusedShellLine || step, pin, start + seconds(offsets[i]), multiple));
+      cue.steps.forEach((step, i) => add(step.fusedShellLine || step, pin, start + seconds(offsets[i]), multiple, null, base));
       return;
     }
-    const rack = cue.type === "RACK_SHELLS";
+    const isRack = cue.type === "RACK_SHELLS";
+    const rack = isRack && rackById.get(String(cue.rackId));
+    if (isRack && !rack) missingRack = true;
     const line = ["FUSED_AERIAL_LINE", "FUSED_SHELL_LINE"].includes(cue.type);
-    const parts = rack ? cue.fireableItem?.cellData?.filter((cell) => cell?.shellId) :
+    // The single-shell picker saves an object. Fuses and some older single
+    // shells use arrays. Pair each shell with its key before filtering.
+    const cells = cue.fireableItem?.cellData;
+    const keys = cue.fireableItem?.cells ?? cue.rackCells;
+    const parts = isRack ? (Array.isArray(cells) ? cells : [cells])
+      .map((cell, i) => cell?.shellId ? { ...cell, cellKey: keys?.[i] } : null).filter(Boolean) :
       line ? cue.shells?.filter(Boolean) : null;
     const effect = stage || effectFor(cue, byId);
     // Authored offsets already define every visual launch. Applying a shot
     // profile as well would repeat the entire sequence for each timestamp.
-    if (effect.timeline && !parts?.length) return addTimeline(effect.timeline, pin, start, multiple);
+    if (effect.timeline && !parts?.length) return addTimeline(effect.timeline, pin, start, multiple, base);
     const { shots } = stage ? { shots: [] } : computeShots(cue, profiles, inventory);
     const visualSpan = span || seconds(byId[cue.itemId]?.duration) || effect.previewSeconds || 2;
     const stages = !stage && !parts?.length && effect.stages;
@@ -253,7 +275,7 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
         const from = visual.at || 0;
         const until = stages[pos++]?.at ?? 100;
         add({ ...cue, duration: visualSpan * (until - from) / 100, multiple: 1 },
-          pin, start + visualSpan * from / 100, multiple, visual);
+          pin, start + visualSpan * from / 100, multiple, visual, base);
       }
       return;
     }
@@ -284,8 +306,9 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
       // artwork for the phase containing this shot.
       const phase = stages && stages.findLast((s) => s.at * visualSpan <= offset * 100);
       const visual = part ? effectFor({ ...part, itemId: part.shellId ?? part.id, type: "AERIAL_SHELL" }, byId) : phase || effect;
+      const launch = rack ? tubeLaunch(base, rack, part?.cellKey) : base;
       if (visual.timeline) {
-        addTimeline(visual.timeline, pin, start + offset, multiple);
+        addTimeline(visual.timeline, pin, start + offset, multiple, launch);
         continue;
       }
       const { style, colors, rise, tail, finish } = visual;
@@ -299,16 +322,26 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
       const fan = width > 1 ? (lane / (width - 1) - 0.5) * 1.1 : 0;
       const time = start + offset;
       const sweeping = width > 1 && !!visual.fanSweep;
-      const life = fountain ? visualSpan : sweeping && style === "crossette" ? 2.95 : lifetimes[style] ?? 2.3;
+      const life = fountain ? visualSpan : sweeping && style === "crossette" ? 2.95 : lifetime(visual);
       maxRise = Math.max(maxRise, rise);
-      height = Math.max(height, visual.height * (isBreak(style) || style === "crossette" ? 1.48 : 1.08));
+      // Unpositioned automatic effects retain their original variation.
+      // A specified tube direction replaces random aim, preserving the
+      // artwork's fan and the spacing between simultaneous copies.
+      const aimed = isRack || launch.angle !== 90 || launch.depthAngle !== 90;
+      if (!aimed) height = Math.max(height, launch.elevation + visual.height * (isBreak(style) || style === "crossette" ? 1.48 : 1.08));
+      floor = Math.min(floor, launch.elevation);
       duration = Math.max(duration, time + life);
       for (let j = 0; j < multiple; j++) {
         const seed = events.length + 1;
         const spread = fan + (multiple > 1 ? (j / (multiple - 1) - 0.5) * 0.68 :
-          lanes === 1 && count > 1 ? Math.sin(seed * 32.17) * 0.14 : 0);
+          !aimed && lanes === 1 && count > 1 ? Math.sin(seed * 32.17) * 0.14 : 0);
+        const direction = aimed
+          ? launchDirection(launch, 90 - Math.asin(spread / 1.56) * 180 / Math.PI)
+          : { spread, elevation: launch.elevation };
+        if (aimed) fitLaunch(visual, direction);
         events.push({
-          pin, time, life, style, seed, spread, sweeping, rise, tail, finish, height: visual.height,
+          pin, time, life, style, seed, ...direction, sweeping, rise, tail, finish, height: visual.height, decay: visual.decay,
+          ...(style === "comet" && { tailEffect: visual.tail, scrambler: visual.scrambler }),
           fountainType: visual.fountainType, tailColor: visual.tailColor, tailFadeTo: visual.tailFadeTo,
           colors: palette, fadeTo: visual.fadeTo,
           color: palette[(i + j) % palette.length],
@@ -327,7 +360,7 @@ export function buildScene({ items, receivers, locations, inventory = [], profil
     if (!windows.has(width)) windows.set(width, []);
     windows.get(width).push(event);
   }
-  return { events, pins, missing, duration, height, reach, maxRise, windows };
+  return { events, pins, missing, missingRack, duration, height, floor, reach, depthReach, maxRise, windows };
 }
 
 // Binary search handles scrubbing, replay and out-of-order cues equally.

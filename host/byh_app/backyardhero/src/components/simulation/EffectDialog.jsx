@@ -3,14 +3,15 @@ import { createPortal } from "react-dom";
 import { FiCopy, FiPlus, FiTrash2, FiX } from "react-icons/fi";
 import { Button, cn, fieldLabelClass, inputClass } from "@/design";
 import {
-  BREAK_DIAMETERS, BREAK_HEIGHTS, DEFAULT_LIFT, FOUNTAIN_TYPES, MAX_TIMELINE_SECONDS,
-  FAN_DIRECTIONS, STYLES, TAIL_EFFECTS, defaultHeight, fanAngles, firePeriod, isBreak, validateEntry,
+  BREAK_DIAMETERS, BREAK_HEIGHTS, DEFAULT_LIFT, FOUNTAIN_TYPES, MAX_TIMELINE_SECONDS, MIN_DECAY, MAX_DECAY,
+  FAN_DIRECTIONS, FINISHES, FOUNTAIN_FINISHES, TAIL_EFFECTS, TIMELINE_TAILS,
+  defaultHeight, fanAngles, firePeriod, isBreak, validateEntry,
 } from "@/util/simulation/effects";
 import { buildScene, previewOffset } from "@/util/simulation/scene";
+import { BREAK_GROUPS, GROUND, RISING, hasFinish, hasSparks } from "@/util/simulation/catalog";
 import { Preview, usePreviewClock } from "./Simulation";
+import EffectLegend from "./EffectLegend";
 
-const finishes = ["none", "strobe", "crackle"];
-const breaks = STYLES.filter(isBreak);
 const title = (word) => word[0].toUpperCase() + word.slice(1);
 const seconds = (value) => Number(value.toFixed(3)) + "s";
 
@@ -25,11 +26,13 @@ function Numeric({ label, value, onChange, min = 0, max = MAX_TIMELINE_SECONDS, 
 }
 
 function Choice({ label, value, options, onChange }) {
+  const option = key => <option key={key} value={key}>{title(key)}</option>;
   return (
     <label className="block min-w-0">
       <span className={fieldLabelClass}>{label}</span>
       <select className={inputClass} value={value} onChange={e => onChange(e.target.value)}>
-        {options.map(option => <option key={option} value={option}>{title(option)}</option>)}
+        {Array.isArray(options) ? options.map(option) : Object.entries(options).map(([group, keys]) =>
+          <optgroup key={group} label={group}>{keys.map(option)}</optgroup>)}
       </select>
     </label>
   );
@@ -82,7 +85,7 @@ function MineFields({ mine, patch, lift = false }) {
     <>
       <Numeric label={prefix + " height (m)"} min={1} max={500} value={mine.height}
         onChange={height => patch({ height })} />
-      <Choice label={prefix + " effect"} value={mine.finish} options={finishes}
+      <Choice label={prefix + " effect"} value={mine.finish} options={FINISHES}
         onChange={finish => patch({ finish })} />
       <Colors label={prefix + " colors"} effect={mine} patch={patch} />
     </>
@@ -99,8 +102,8 @@ function Switch({ label, checked, onChange }) {
 function BreakFields({ effect, patch, originalHeight, atTip = false }) {
   return (
     <>
-      <Choice label="Break effect" options={breaks} value={effect.style} onChange={style => patch({ style })} />
-      {effect.style !== "salute" && <Choice label="Finish" options={finishes} value={effect.finish}
+      <Choice label="Break effect" options={BREAK_GROUPS} value={effect.style} onChange={style => patch({ style })} />
+      {hasFinish(effect.style) && <Choice label="Finish" options={FINISHES} value={effect.finish}
         onChange={finish => patch({ finish })} />}
       <label>
         <span className={fieldLabelClass}>{atTip ? "Break size" : "Tube diameter"}</span>
@@ -112,6 +115,11 @@ function BreakFields({ effect, patch, originalHeight, atTip = false }) {
           </option>)}
         </select>
       </label>
+      <Numeric label="Decay" min={MIN_DECAY} max={MAX_DECAY} value={effect.decay ?? 1}
+        onChange={decay => patch({ decay })} />
+      <p className="col-span-2 text-xs text-fg-secondary">
+        Use 1 for normal decay, 0.5 for twice the duration, or 2 for half.
+      </p>
     </>
   );
 }
@@ -128,7 +136,10 @@ function CometBreak({ entry, patch }) {
   const update = change => patch({ endBreak: { ...burst, ...change } });
   return (
     <div className="border-t border-border-subtle pt-3">
-      <Switch label="End break" checked={!!burst} onChange={toggle} />
+      <div className="flex justify-between items-center">
+        <Switch label="End break" checked={!!burst} onChange={toggle} />
+        {burst && <EffectLegend effect={burst} breaksOnly label="Break legend" onChoose={style => update({ style })} />}
+      </div>
       {burst && <div className="grid grid-cols-2 gap-3 mt-3">
         <BreakFields effect={burst} patch={update} atTip />
         <Colors label={burst.style === "salute" ? "Flash colors" : "Break colors"} effect={burst} patch={update} />
@@ -192,6 +203,11 @@ function EntryPreview({ entry }) {
   const [time, setTime] = useState(null);
   const [playing, setPlaying] = useState(false);
   const first = scene.events.find(event => event.style === entry.style);
+  const burst = isBreak(first.style) ? first : first.endBreak;
+  // A faster decay can move the end behind a manually scrubbed playhead.
+  useEffect(() => {
+    setTime(t => t >= scene.duration ? null : t);
+  }, [scene.duration]);
   const cursor = Math.min(time ?? first.time + previewOffset(first, firePeriod(entry)), scene.duration);
   usePreviewClock(playing, cursor, scene.duration, setTime, setPlaying);
   const last = entry.at + firePeriod(entry);
@@ -215,7 +231,8 @@ function EntryPreview({ entry }) {
             </>}
             {entry.liftDelay != null && <>
               <dt>{entry.style === "crossette" ? "Split time" : "Break time"}</dt><dd>{range(entry.liftDelay)}</dd>
-            </>}</>}
+            </>}
+            {burst && <><dt>Break duration</dt><dd>{seconds(burst.life)}</dd></>}</>}
       </dl>
       {entry.multiFire && <p className="text-xs text-fg-muted">The fire period runs from first lift to last lift. Set it to zero for simultaneous launches.</p>}
     </div>
@@ -231,13 +248,27 @@ export default function EffectDialog({ initial, editing, onClose, onApply, onDel
   const burst = isBreak(draft.style);
   const kind = burst ? "break" : draft.style;
   const comet = kind === "comet" || kind === "crossette";
+  const selectStyle = style => {
+    const tail = draft.tail === "none" && (style === "palm" || style === "coconut") ? "gold" : draft.tail;
+    patch({ style, tail, finish: hasFinish(style) ? draft.finish : "none" });
+  };
   const selectKind = choice => {
     if (choice === kind) return;
     if (comet && (choice === "comet" || choice === "crossette")) return patch({ style: choice });
     const style = choice === "break" ? "peony" : choice;
+    if (burst && isBreak(style)) return selectStyle(style);
     patch({ style, height: defaultHeight(style), finish: "none", angle: draft.angle ?? 90,
       elevation: draft.elevation ?? 0, fountainType: "cone", duration: 5,
-      liftDelay: DEFAULT_LIFT, diameter: 1.75, tail: "none", tailEffect: "none" });
+      liftDelay: DEFAULT_LIFT, diameter: 1.75, tail: ["palm", "coconut"].includes(style) ? "gold" : "none", tailEffect: "none" });
+  };
+  const choose = (name, variation) => {
+    if (name === "comet") {
+      return patch({ style: "comet", angle: draft.angle ?? 90, elevation: draft.elevation ?? 0,
+        height: comet ? draft.height : defaultHeight("comet"), scrambler: false, tailEffect: "none", ...variation });
+    }
+    if (!Object.hasOwn(GROUND, name)) return selectKind(name);
+    if (!ground) return patch({ style: "fountain", height: defaultHeight("fountain"), duration: 5, fountainType: name, finish: "none" });
+    patch({ fountainType: name, finish: hasSparks(name) ? draft.finish : "none" });
   };
   const { entry, issue } = useMemo(() => {
     try { return { entry: validateEntry(draft) }; }
@@ -266,7 +297,8 @@ export default function EffectDialog({ initial, editing, onClose, onApply, onDel
       className="m-auto max-w-[min(1080px,95vw)] w-full rounded-lg border border-border bg-surface-1 text-fg-primary shadow-e3 backdrop:bg-black/70">
       <form className="flex max-h-[90dvh] flex-col" onSubmit={e => { e.preventDefault(); e.stopPropagation(); apply(false); }}>
         <header className="flex items-center justify-between px-5 py-3 border-b border-border-subtle">
-          <h3 className="font-semibold">{heading}</h3>
+          <h3 className="font-semibold mr-auto">{heading}</h3>
+          <div className="mr-3 text-sky-300"><EffectLegend effect={draft} onChoose={choose} /></div>
           <button type="button" aria-label="Close effect editor" className="p-1 text-fg-secondary hover:text-fg-primary" onClick={onClose}><FiX /></button>
         </header>
         <div className="grid items-start md:grid-cols-[1fr_46%] gap-5 p-4 sm:p-5 overflow-y-auto overscroll-contain">
@@ -282,8 +314,8 @@ export default function EffectDialog({ initial, editing, onClose, onApply, onDel
               <Numeric label="Start (s)" value={draft.at} onChange={at => patch({ at })} />
             </div>
             {!ground && (
-              <div className="grid grid-cols-2 sm:grid-cols-4 p-0.5 bg-surface-inset border border-border rounded">
-                {["break", "mine", "comet", "crossette"].map(value => <React.Fragment key={value}>
+              <div className="grid grid-cols-2 sm:grid-cols-3 p-0.5 bg-surface-inset border border-border rounded">
+                {["break", ...Object.keys(RISING)].map(value => <React.Fragment key={value}>
                   {option(title(value), kind === value, () => selectKind(value))}
                 </React.Fragment>)}
               </div>
@@ -291,23 +323,23 @@ export default function EffectDialog({ initial, editing, onClose, onApply, onDel
             <div className="grid grid-cols-2 gap-3">
               {ground && (
                 <>
-                  <Choice label="Fountain type" options={FOUNTAIN_TYPES} value={draft.fountainType}
-                    onChange={fountainType => patch({ fountainType })} />
-                  <Choice label="Spark effect" options={[...finishes, "fish"]} value={draft.finish} onChange={finish => patch({ finish })} />
+                  <Choice label="Ground effect" options={FOUNTAIN_TYPES} value={draft.fountainType}
+                    onChange={choose} />
+                  {hasSparks(draft.fountainType) && <Choice label="Spark effect" options={FOUNTAIN_FINISHES} value={draft.finish} onChange={finish => patch({ finish })} />}
                   <Numeric label="Height (m)" min={1} max={500} value={draft.height} onChange={height => patch({ height })} />
                   <Numeric label="Duration (s)" min={0.01} value={draft.duration} onChange={duration => patch({ duration })} />
                 </>
               )}
               {kind === "mine" && <MineFields mine={draft} patch={patch} />}
-              {comet && <Numeric label={title(kind) + " height (m)"} min={1} max={500} value={draft.height}
+              {(comet || kind === "pearl" || kind === "girandola") && <Numeric label={title(kind) + " height (m)"} min={1} max={500} value={draft.height}
                 onChange={height => patch({ height })} />}
               {kind === "comet" && <Numeric label="Lift duration (s)" min={0.01} max={60}
                 value={draft.liftDuration ?? DEFAULT_LIFT} onChange={liftDuration => patch({ liftDuration })} />}
-              {burst && <BreakFields effect={draft} patch={patch}
+              {burst && <BreakFields effect={draft} patch={change => change.style ? selectStyle(change.style) : patch(change)}
                 originalHeight={initial.diameter === "original" ? initial.height : undefined} />}
               {(burst || kind === "crossette") && <Numeric label="Lift delay (s)" max={60}
                 value={draft.liftDelay ?? DEFAULT_LIFT} onChange={liftDelay => patch({ liftDelay })} />}
-              {burst && <Choice label="Rising tail" options={["none", "color", "gold", "silver"]} value={draft.tail}
+              {burst && <Choice label="Rising tail" options={TIMELINE_TAILS} value={draft.tail}
                 onChange={tail => patch({ tail })} />}
               {(comet || (burst && draft.tail !== "none")) && (
                 <Choice label="Tail effect" value={draft.tailEffect} options={TAIL_EFFECTS}

@@ -1,5 +1,6 @@
 import React from "react";
 import Image from "next/image";
+import { BASE_PATH } from "@/util/clientEnv";
 import { FaCircleXmark } from "react-icons/fa6";
 import { cn } from "@/design";
 import ModeBadge from "./ModeBadge";
@@ -26,16 +27,16 @@ export default function TopBar({
     <div className="flex items-stretch h-12 px-2 gap-2 select-none">
       <a
         href="/"
-        className="flex items-center px-2 shrink-0"
+        className="flex items-center lg:px-2 shrink-0"
         aria-label="Backyard Hero home"
       >
-        <span className="relative h-12 w-28 overflow-hidden shrink-0 flex items-center justify-center">
+        <span className="relative h-12 w-20 lg:w-28 overflow-hidden shrink-0 flex items-center justify-center">
           <Image
-            src="/BYHLOGOv1.png"
+            src={BASE_PATH + "/BYHLOGOv1.png"}
             alt=""
             width={156}
             height={78}
-            className="h-16 w-36 max-w-none object-contain scale-125"
+            className="h-16 w-36 max-w-none object-contain lg:scale-125"
             style={{
               filter: "invert(1) brightness(1.08)",
             }}
@@ -47,7 +48,7 @@ export default function TopBar({
         <ModeBadge mode={mode} size="md" />
       </div>
 
-      <nav className="flex items-stretch flex-1 min-w-0 ml-2 [container-type:inline-size]" role="tablist">
+      <nav className="flex items-stretch flex-1 min-w-0 lg:ml-2 [container-type:inline-size]" role="tablist">
         {visibleTabs.map((tab) => {
           const active = tab.key === currentTab;
           return (
@@ -88,7 +89,7 @@ export default function TopBar({
       </nav>
 
       {rightSlot ? (
-        <div className="flex items-center gap-2 pr-2 shrink-0">{rightSlot}</div>
+        <div className="flex items-center lg:gap-2 lg:pr-2 shrink-0">{rightSlot}</div>
       ) : null}
     </div>
   );

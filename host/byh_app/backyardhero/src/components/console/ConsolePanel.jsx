@@ -207,7 +207,7 @@ export default function ConsolePanel() {
   const showConfig = showConfigOf(stagedShow);
   const simulationEnabled = showConfig.simulation3d ?? simulationDefault;
   const scene = usePreviewScene(simulationEnabled && canScrub && !manual,
-    stagedShow?.items, layoutReceivers, stagedShow?.receiverLocations, inventory, profiles);
+    stagedShow?.items, layoutReceivers, stagedShow?.receiverLocations, inventory, profiles, stagedShow?.id);
   const previewEnd = Math.max(Number(stagedShow?.duration) || 0, scene?.duration || 0,
     totalShowAudioDuration(stagedShow?.audioTracks));
 

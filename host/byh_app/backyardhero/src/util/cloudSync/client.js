@@ -111,6 +111,10 @@ export async function getAuthedClient() {
     e.status = 401;
     throw e;
   }
+  // Do not restore a signed-out or replaced account after a slow refresh.
+  if (getAccount()?.refresh_token !== acct.refresh_token) {
+    throw Object.assign(new Error("Cloud session changed. Try again."), { status: 401 });
+  }
   const { url } = getCloudConfig();
   saveAccount({
     email: data.user?.email || acct.email,
@@ -124,4 +128,22 @@ export async function getAuthedClient() {
     refresh_token: data.session.refresh_token,
   });
   return { sb, userId: data.user?.id, email: data.user?.email || acct.email };
+}
+
+// Library requests are verified by the gateway. Reuse the current access
+// token and coalesce concurrent refreshes during multi-item imports.
+let pendingRefresh;
+export async function libraryAccessToken() {
+  const account = getAccount();
+  if (!account?.refresh_token || account.url !== getCloudConfig().url) {
+    throw Object.assign(new Error("Sign in under Settings → Cloud."), { status: 401 });
+  }
+  if (account.access_token && account.expires_at > Date.now() / 1000 + 60) return account.access_token;
+  pendingRefresh ??= getAuthedClient().finally(() => { pendingRefresh = null; });
+  await pendingRefresh;
+  const next = getAccount();
+  if (!next?.access_token || next.email !== account.email) {
+    throw Object.assign(new Error("Sign in under Settings → Cloud."), { status: 401 });
+  }
+  return next.access_token;
 }

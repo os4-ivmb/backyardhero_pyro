@@ -1,3 +1,7 @@
+import { LibraryRating } from "@/components/inventory/LibraryFeedback";
+import ImportCatalogModal from "@/components/inventory/ImportCatalogModal";
+import { PROFILE } from "@/util/clientEnv";
+import { ManufacturerField, ShareItem, changeInventoryType } from "@/components/inventory/LibraryFields";
 import InventoryEffect from "@/components/simulation/InventoryEffect";
 import React, { useCallback, useMemo, useState } from "react";
 import { MdClose, MdEdit } from "react-icons/md";
@@ -5,19 +9,21 @@ import { FaImage, FaTriangleExclamation } from "react-icons/fa6";
 
 import useAppStore from "@/store/useAppStore";
 import { Section, Button, IconButton, Card, Badge, cn } from "@/design";
-import { INV_TYPES, getTypeLabel } from "@/constants";
+import { INV_TYPES, getTypeLabel, inventoryTabs as TAB_CONFIG, inventoryTabFor } from "@/constants";
+import { isSingleShot } from "@/util/singleShot";
 import { normalizeYouTubeUrl } from "@/util/youtube";
 import { parseOptionalUnitCost } from "@/util/inventoryUnitCost";
 import { asyncConfirm, asyncAlert } from "@/components/common/AsyncPrompt";
 
 import {
   CakeFields,
+  SingleShotFields,
   ShellFields,
   FuseFields,
 } from "@/components/inventory/InventoryManager";
 import SegmentsEditor from "@/components/inventory/SegmentsEditor";
 import { InventoryVideoLink, RenderTag, SegmentsBadge } from "@/components/inventory/InventoryList";
-import { isSegmentableType } from "@/util/segments";
+import { isSegmentableType, parseMetadata } from "@/util/segments";
 import { saveSectionCuts } from "@/util/simulation/effects";
 
 // Card-based inventory listing for mobile. The desktop version uses a
@@ -26,17 +32,6 @@ import { saveSectionCuts } from "@/util/simulation/effects";
 // anywhere-to-edit list so an operator can spot-check / amend an item
 // while assembling racks in the yard.
 //
-// Tabs (Multishot / Artillery / Fuse) match the desktop ones so the
-// mental model stays consistent. The "Tools" / batch reprocess panel
-// is intentionally dropped here -- it's a desk-only workflow.
-const TAB_CONFIG = {
-  multishot: {
-    label: "Multishot",
-    types: ["CAKE_FOUNTAIN", "CAKE_200G", "CAKE_350G", "CAKE_500G", "COMPOUND_CAKE", "GENERIC"],
-  },
-  artillery: { label: "Artillery", types: ["AERIAL_SHELL"] },
-  fuse:      { label: "Fuse",      types: ["FUSE"] },
-};
 const TAB_KEYS = Object.keys(TAB_CONFIG);
 const ATTENTION_TYPES = new Set(
   Object.keys(INV_TYPES).filter((k) => k.startsWith("CAKE_") || k === "COMPOUND_CAKE")
@@ -82,17 +77,17 @@ const labelClass =
   "block text-fg-secondary text-xs uppercase tracking-wider font-semibold mb-1";
 
 function MobileInventoryEditor({
-  activeItem, showNewItem, onSubmit, onDismiss, onDelete,
+  activeItem, showNewItem, initialType, onSubmit, onDismiss, onDelete,
 }) {
   const [formObject, setFormObject] = useState(activeItem || DEFAULT_FORM);
   const visible = !!showNewItem || !!(activeItem && activeItem.id);
 
   React.useEffect(() => {
-    if (showNewItem) setFormObject(DEFAULT_FORM);
+    if (showNewItem) setFormObject({ ...DEFAULT_FORM, type: initialType });
     else if (activeItem?.id) {
       setFormObject({ ...activeItem, metadata: activeItem.metadata || null });
     }
-  }, [showNewItem, activeItem]);
+  }, [showNewItem, activeItem, initialType]);
 
   React.useEffect(() => {
     if (!visible) return undefined;
@@ -110,7 +105,7 @@ function MobileInventoryEditor({
 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
-    if (name === "type") setFormObject({ ...DEFAULT_FORM, [name]: value, id: formObject.id });
+    if (name === "type") setFormObject(changeInventoryType(formObject, value, DEFAULT_FORM));
     else setFormObject({ ...formObject, [name]: value });
   };
 
@@ -123,6 +118,7 @@ function MobileInventoryEditor({
   };
 
   const Fields =
+    isSingleShot(formObject.type) ? SingleShotFields :
     formObject.type === "FUSE" ? FuseFields :
     formObject.type === "AERIAL_SHELL" ? ShellFields :
     CakeFields;
@@ -183,6 +179,7 @@ function MobileInventoryEditor({
               name="name" type="text" className={inputClass}
             />
           </div>
+          <ManufacturerField item={formObject} setItem={setFormObject} inputClass={inputClass} labelClass={labelClass} />
           <div>
             <label className={labelClass}>Quantity available</label>
             <input
@@ -218,9 +215,11 @@ function MobileInventoryEditor({
             />
           </div>
 
+          {activeItem?.id && <LibraryRating item={activeItem} />}
           <InventoryEffect
             key={`${formObject.id}-${formObject.type}`}
             item={formObject}
+            enabled={PROFILE === "cloud" || isSingleShot(formObject.type) || undefined}
             onSave={() => onSubmit(formObject)}
             onChange={(metadata) => setFormObject((prev) => ({ ...prev, metadata }))}
           />
@@ -245,6 +244,7 @@ function MobileInventoryEditor({
             >
               {activeItem?.id ? "Save changes" : "Add item"}
             </Button>
+            {activeItem?.id && <ShareItem item={formObject} />}
             {activeItem?.id && onDelete ? (
               <Button
                 variant="ghost"
@@ -294,12 +294,14 @@ function ItemCard({ item, onTap }) {
             <RenderTag item={item} />
           </div>
           <div className="mt-0.5 text-xs text-fg-muted truncate">
-            {getTypeLabel(item.type)}
+            {[getTypeLabel(item.type), parseMetadata(item.metadata).manufacturer].filter(Boolean).join(" · ")}
           </div>
           <div className="mt-1 flex items-center gap-2 text-xs text-fg-secondary">
             <span className="num">Qty {fmtInt(item.available_ct)}</span>
             <span className="text-fg-muted">·</span>
             <span className="num">{fmtCurrency(item.unit_cost)}</span>
+            {isSingleShot(item.type) && item.lift_delay != null && item.lift_delay !== "" &&
+              <span className="num">Lift {item.lift_delay}s</span>}
           </div>
         </div>
         <div className="text-fg-muted shrink-0 self-center">
@@ -317,6 +319,7 @@ export default function MobileInventoryManager() {
   } = useAppStore();
   const [activeItem, setActiveItem] = useState(false);
   const [newItem, setNewItem] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const [activeTab, setActiveTab] = useState("multishot");
 
@@ -340,7 +343,7 @@ export default function MobileInventoryManager() {
     const q = filter.trim().toLowerCase();
     return (inventory || [])
       .filter((it) => allowed.has(it.type))
-      .filter((it) => !q || (it.name || "").toLowerCase().includes(q))
+      .filter((it) => !q || [it.name, getTypeLabel(it.type), parseMetadata(it.metadata).manufacturer].join(" ").toLowerCase().includes(q))
       .sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   }, [inventory, activeTab, filter]);
 
@@ -360,6 +363,7 @@ export default function MobileInventoryManager() {
       } else {
         normalized.id = (await createInventoryItem(normalized)).id;
       }
+      setActiveTab(inventoryTabFor(normalized.type) || activeTab);
       dismissEditor();
       return normalized.id;
     } catch (err) {
@@ -380,7 +384,8 @@ export default function MobileInventoryManager() {
 
   return (
     <div className="w-full px-3 py-4 space-y-4">
-      <Section title="Inventory">
+      <Section title="Inventory" actions={<Button size="sm" onClick={() => setLibraryOpen(true)}>Pyro Library</Button>}>
+        <ImportCatalogModal isOpen={libraryOpen} onClose={() => setLibraryOpen(false)} />
         <input
           type="search"
           value={filter}
@@ -388,7 +393,7 @@ export default function MobileInventoryManager() {
           placeholder="Search inventory…"
           className={inputClass}
         />
-        <div role="tablist" className="mt-2 flex items-center gap-0 border-b border-border-subtle overflow-x-auto -mx-3 px-3 no-scrollbar">
+        <div role="tablist" className="mt-2 grid grid-cols-4 border-b border-border-subtle -mx-2">
           {TAB_KEYS.map((key) => {
             const active = activeTab === key;
             return (
@@ -398,7 +403,7 @@ export default function MobileInventoryManager() {
                 aria-selected={active}
                 onClick={() => setActiveTab(key)}
                 className={cn(
-                  "px-3 h-10 -mb-px border-b-2 inline-flex items-center gap-1.5 text-sm transition-colors whitespace-nowrap",
+                  "h-14 -mb-px border-b-2 flex flex-col items-center justify-center gap-1 text-xs transition-colors whitespace-nowrap",
                   active
                     ? "text-fg-primary border-accent font-semibold"
                     : "text-fg-muted border-transparent"
@@ -451,6 +456,7 @@ export default function MobileInventoryManager() {
       <MobileInventoryEditor
         activeItem={activeItem}
         showNewItem={newItem}
+        initialType={TAB_CONFIG[activeTab].types[0]}
         onSubmit={handleSubmit}
         onDismiss={dismissEditor}
         onDelete={handleDelete}

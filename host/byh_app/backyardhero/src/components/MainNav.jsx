@@ -17,6 +17,7 @@ import AppShell from "./shell/AppShell";
 import TopBar from "./shell/TopBar";
 import StatusBar from "./shell/StatusBar";
 import CloudAccountButton from "./shell/CloudAccountButton";
+import CloudSyncButton from "./shell/CloudSyncButton";
 
 // Firing-path panels stay statically imported so the Console / Manual tabs
 // are instantly interactive on first load.
@@ -74,6 +75,9 @@ function DesktopMainNav() {
     stagedShow, shows, inventoryById, hydrateStagedShowFromId, systemConfig,
   } = useAppStore();
   const [currTab, setCurrTab] = useState("main");
+  useEffect(() => {
+    if (!HARDWARE && new URLSearchParams(window.location.search).get("tab") === "inventory") setCurrTab("inventory");
+  }, []);
   const [supportOpen, setSupportOpen] = useState(false);
   const hasStagedShow = Boolean(stagedShow?.id);
   const { mode } = useAppMode();
@@ -169,7 +173,7 @@ function DesktopMainNav() {
               >
                 <span className="hidden lg:inline">Report a problem</span>
               </Button>
-              <CloudAccountButton session={cloudSession} />
+              {HARDWARE ? <CloudSyncButton /> : <CloudAccountButton session={cloudSession} />}
             </>
           }
         />

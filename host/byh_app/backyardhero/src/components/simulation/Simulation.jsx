@@ -1,13 +1,37 @@
 import dynamic from "next/dynamic";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
+import axios from "axios";
 import { buildScene } from "@/util/simulation/scene";
 
 export const Preview = dynamic(() => import("./Preview"), { ssr: false });
 
-export function usePreviewScene(enabled, items, receivers, locations, inventory, profiles) {
-  return useMemo(() => enabled && items ?
-    buildScene({ items, receivers, locations, inventory, profiles }) : null,
-    [enabled, items, receivers, locations, inventory, profiles]);
+export function usePreviewScene(enabled, items, receivers, locations, inventory, profiles, showId) {
+  // Read the current geometry when opening either preview. Existing cues
+  // follow edits and resizes without rewriting the saved shell order.
+  const rackShow = useMemo(() => enabled && items?.some(item => item.type === "RACK_SHELLS")
+    ? showId : null, [enabled, items, showId]);
+  const [layout, setLayout] = useState(null);
+  useEffect(() => {
+    if (rackShow == null) {
+      setLayout(null);
+      return;
+    }
+    const controller = new AbortController();
+    axios.get("/api/racks", { params: { show_id: rackShow }, signal: controller.signal })
+      .then(({ data }) => {
+        if (!controller.signal.aborted) setLayout({ id: rackShow, racks: data });
+      })
+      .catch(error => {
+        if (controller.signal.aborted) return;
+        console.error("Could not load rack angles", error);
+        setLayout({ id: rackShow, racks: [] });
+      });
+    return () => controller.abort();
+  }, [rackShow]);
+  return useMemo(() => {
+    if (!enabled || !items || (rackShow != null && layout?.id !== rackShow)) return null;
+    return buildScene({ items, receivers, locations, inventory, profiles, racks: layout?.racks });
+  }, [enabled, items, receivers, locations, inventory, profiles, rackShow, layout]);
 }
 
 // Used for a standalone item or when the show editor has no active audio.

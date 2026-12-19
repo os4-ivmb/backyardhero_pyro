@@ -48,6 +48,9 @@ export default function MobileMainNav() {
     stagedShow, shows, inventoryById, hydrateStagedShowFromId,
   } = useAppStore();
   const [currTab, setCurrTab] = useState("main");
+  useEffect(() => {
+    if (!HARDWARE && new URLSearchParams(window.location.search).get("tab") === "inventory") setCurrTab("inventory");
+  }, []);
   const hasStagedShow = Boolean(stagedShow?.id);
   const { mode } = useAppMode();
   const verification = useShowReceiverVerification();

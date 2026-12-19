@@ -1,4 +1,5 @@
 import { getRepo } from "@/data";
+import { rackFields, readRack } from "@/util/rackLayout";
 
 export default async function handler(req, res) {
   let repo;
@@ -9,21 +10,17 @@ export default async function handler(req, res) {
   }
 
   if (req.method === 'POST') {
-    const { show_id, name, x_rows, x_spacing, y_rows, y_spacing, cells, fuses } = req.body;
+    const { show_id, name, x_rows, x_spacing, y_rows, y_spacing } = req.body;
 
     if (!show_id || !name || x_rows === undefined || x_spacing === undefined || y_rows === undefined || y_spacing === undefined) {
       return res.status(400).json({ error: 'All fields are required.' });
     }
 
     try {
-      const cellsStr = cells ? (typeof cells === 'string' ? cells : JSON.stringify(cells)) : JSON.stringify({});
-      const fusesStr = fuses ? (typeof fuses === 'string' ? fuses : JSON.stringify(fuses)) : JSON.stringify({});
-      const result = await repo.racks.create({
-        show_id, name, x_rows, x_spacing, y_rows, y_spacing,
-        cells: cellsStr, fuses: fusesStr,
-      });
+      const result = await repo.racks.create({ show_id, ...rackFields(req.body) });
       return res.status(201).json({ id: result.id });
     } catch (error) {
+      if (error instanceof RangeError || error instanceof SyntaxError) return res.status(400).json({ error: error.message });
       console.error(error);
       return res.status(500).json({ error: 'Failed to create rack.' });
     }
@@ -36,13 +33,7 @@ export default async function handler(req, res) {
 
     try {
       const racks = await repo.racks.listByShow(show_id);
-      // Parse JSON strings
-      const parsedRacks = racks.map(rack => ({
-        ...rack,
-        cells: rack.cells ? JSON.parse(rack.cells) : {},
-        fuses: rack.fuses ? JSON.parse(rack.fuses) : {}
-      }));
-      return res.status(200).json(parsedRacks);
+      return res.status(200).json(racks.map(readRack));
     } catch (error) {
       console.error(error);
       return res.status(500).json({ error: 'Failed to retrieve racks.' });

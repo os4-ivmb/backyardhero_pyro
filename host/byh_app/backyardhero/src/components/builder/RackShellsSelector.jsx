@@ -212,7 +212,7 @@ export default function RackShellsSelector({ onSelect, onClose, items, inventory
           className="w-full p-2 bg-gray-700 rounded"
           value={selectedRackId || ''}
           onChange={(e) => {
-            setSelectedRackId(e.target.value ? parseInt(e.target.value) : null);
+            setSelectedRackId(racks.find(r => String(r.id) === e.target.value)?.id ?? null);
             setSelectedItem(null);
           }}
         >

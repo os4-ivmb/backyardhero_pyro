@@ -2,6 +2,7 @@ import React, { useState, useRef, useMemo } from "react";
 import { Button } from "@/design";
 import CellShellSelector from "./CellShellSelector";
 import FuseModal from "./FuseModal";
+import RackSweep from "./RackSweep";
 
 // === Layout constants =====================================================
 // The grid is rendered at a fixed cell size so the SVG fuse overlay can
@@ -579,20 +580,20 @@ export default function RackGrid({ rack, racks, inventory, onUpdate, showItems }
     <div className="space-y-2">
       {mode === "shells" ? renderShellsToolbar() : renderFusingToolbar()}
 
-      <div className="flex justify-center py-2">
+      <RackSweep rack={rack} onUpdate={onUpdate}>
         <div
           ref={gridRef}
           className="grid gap-1 relative"
           style={{
             gridTemplateColumns: `repeat(${rack.x_rows}, minmax(0, 1fr))`,
-            width: `${rack.x_rows * CELL_PITCH_PX}px`,
+            width: `${rack.x_rows * CELL_PITCH_PX - CELL_GAP_PX}px`,
           }}
         >
           <svg
             className="absolute inset-0 pointer-events-none z-10"
             style={{
-              width: `${rack.x_rows * CELL_PITCH_PX}px`,
-              height: `${rack.y_rows * CELL_PITCH_PX}px`,
+              width: "100%",
+              height: "100%",
             }}
           >
             {renderSavedFuseLines()}
@@ -689,7 +690,7 @@ export default function RackGrid({ rack, racks, inventory, onUpdate, showItems }
             })
           )}
         </div>
-      </div>
+      </RackSweep>
 
       {/* Shells-mode modals */}
       {showShellSelector && clickedCell && (

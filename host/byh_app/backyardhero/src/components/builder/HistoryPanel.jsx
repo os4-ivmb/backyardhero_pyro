@@ -25,6 +25,8 @@ const computeChanges = (prev, next) => {
     ["metaDelaySec", "Meta delay", true],
     ["noFuseDelay", "No fuse delay", false],
     ["shellNumber", "Shell #", false],
+    ["launchAngle", "3D angle (°)", false],
+    ["launchElevationFt", "3D elevation (ft)", false],
     ["name", "Name", false],
     ["type", "Type", false],
   ];

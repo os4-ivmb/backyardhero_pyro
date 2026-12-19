@@ -22,4 +22,8 @@ export const HARDWARE = PROFILE === 'local';
 export const apiUrl = (path) => `${BASE_PATH}${path}`;
 
 // The gateway and cloud builder share an origin and authentication cookies.
-export const catalogUrl = () => PROFILE === "cloud" ? "/api/catalog" : apiUrl("/api/catalog");
+export const catalogUrl = (refresh = false) => {
+  const path = PROFILE === "cloud" ? "/api/pyro?index=1" : apiUrl("/api/catalog");
+  return refresh ? path + (path.includes("?") ? "&" : "?") + "refresh=1" : path;
+};
+export const libraryItemUrl = () => PROFILE === "cloud" ? "/api/pyro" : apiUrl("/api/catalog/item");

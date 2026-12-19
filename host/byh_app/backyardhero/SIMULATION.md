@@ -7,11 +7,31 @@
 3. Open **Show Layout** to check the placement of receivers. The preview uses the relative positions of assigned map pins. Amber markers indicate estimated positions for missing coordinates. Moving the map viewport doesn't move the effects.
 4. In the editor, open **3D Preview** or right-click a cue and choose **Preview in 3D**. Play, pause, rewind or scrub the shared timeline. Drag the sky to orbit, use the zoom buttons or reset the camera. The console also shows the preview before a show is loaded. Manual sequences have no fixed timeline and don't use this view.
 
+### Cue angle and elevation
+
+When adding or editing a cue, choose **3D launch** in the lower left. The default is 90° (straight up) at 0 ft. Lower angles point right from the audience and higher angles point left. Choose **Apply**, then save the cue. Use **Reset** and **Apply** to return to the defaults.
+
+The cue angle becomes the vertical reference for the whole piece. For example, a fan with shots at 80°, 90° and 100° on a 75° cue renders at 65°, 75° and 85°. Cue elevation in feet adds to each effect’s elevation in meters. These settings affect the editor and console previews only. Inventory visuals and firing times stay unchanged.
+
+### Rack sweeps
+
+In **Racks**, click the pencil above the grid for the left-to-right spread across columns, or the pencil beside it for the front-to-back spread across rows. Enter the full angle between the outer tubes. The **?** shows a three-row example. With a 30° row sweep, the bottom row is at 75° toward the audience, the middle row at 90° and the top row at 105° away from the audience.
+
+Both sweeps default to 0°. The preview spaces the angles evenly across the whole grid, including empty cells. A single row or column stays at 90°. Saved sweeps apply to existing single and fused rack cues the next time you open the preview. Drag the sky to see the spread from the side.
+
 ### Audience angle and framing
 
 In the editor or console, drag the sky until you see the show from the audience's position. Choose **Set audience angle**. The show remembers the direction and tilt. Fans and sweeps now spread left to right across that sightline. Orbit to inspect them from another side, then choose **Update audience angle** to change the saved angle or **×** to clear it.
 
 **Fit to window** returns to the saved angle and centers the receiver pins with about 15% of the width free on each side. Deep layouts may need more side space to keep every pin visible. The framing adjusts when you resize the preview or enter full screen. For closely spaced receivers, tall effects may extend above the window. Choose **Reset view** to see the full height from the saved angle.
+
+## Effect legend
+
+Hover over **Effect legend** in the 3D preview, inventory timeline or effect dialog. It opens on the current effect, or the next one during a gap. Click or tap to keep it open. Search by name or alias, then point to a row, tap it or move through the results with the arrow keys. The example loops independently of your playhead and video. Pause it to compare details. If reduced motion is enabled, press Play to animate the still.
+
+In **Add effect** or **Edit effect**, choose **Use** to put the example’s type in your draft. The example colors and scale are illustrative. Your own settings appear in **Effect preview**. For a comet with an **End break**, the smaller **Break legend** selects just its final burst. Press Escape to dismiss the legend. Browsing leaves the draft alone.
+
+See the [effect reference and visual audit](EFFECTS.md) for the full list, terminology, sources and limitations.
 
 ## Automatic and custom effects
 
@@ -20,9 +40,11 @@ Automatic effects follow the item description or name. Numbered shells use their
 ### Build a single effect or a cake
 
 1. In **Inventory → 3D simulation**, click anywhere on the timeline to seek the preview and linked video. Double-click an empty spot to add an effect, then choose **Aerial** or **Ground**. Double-click the ruler to add at a time already covered by another block. **Add effect** starts at zero or the time you scrubbed to. Adjust **Start (s)** for precise placement.
-2. Choose the effect and check the isolated preview. A **Break** has its own lift delay (1.4 s by default), colors, shape, finish, optional rising tail and optional lift mine. The 0.5″, 1″, 1.25″, 1.75″, 2″ and 3″ tube diameter presets scale the burst and use illustrative heights of 15, 30, 39, 54, 66 and 90 m respectively. **Mine**, **Comet** and **Crossette** have independent height and color settings. A lift mine uses the same settings as a standalone mine and appears at each lift. A rising tail shares the comet's tail effects.
+2. Choose the effect and check the isolated preview. A **Break** has its own lift delay (1.4 s by default), colors, shape, finish, optional rising tail and optional lift mine. The 0.5″, 1″, 1.25″, 1.75″, 2″ and 3″ tube diameter presets scale the burst and use illustrative heights of 15, 30, 39, 54, 66 and 90 m respectively. **Mine**, **Comet**, **Crossette**, **Pearl** and **Girandola** have independent height and color settings. A lift mine uses the same settings as a standalone mine and appears at each lift. A rising tail shares the comet's tail effects.
 3. Choose **Add effect** in the dialog to place the block. The first block replaces the automatic preview in the form. Layer as many blocks as needed, including simultaneous starts. Double-click a block to change its time or settings, duplicate it with the displayed settings, or remove it. The main player previews the full sequence.
 4. Choose **Save changes** on the inventory item. A cube in **Tags** indicates a saved custom render on the item, a section or a numbered shell. **Export JSON** copies the selected visual.
+
+Set **Decay** on a break or a comet’s **End break** to change how long the burst lasts. The default is 1. A peony’s colored streaks normally spread outward and fade over 2.3 seconds. At 0.5 they linger for 4.6 seconds. At 2 they fade in 1.15 seconds. **Break duration** shows the result for each launch. Lift times, lift mines and the spacing between launches stay the same.
 
 Check **Fade to** beside the color swatches and choose an ending color. Each starting color blends into that color between 20% and 70% of the effect's duration. Each launch fades independently. A fountain changes color over its full run, and a crossette keeps its starting color until it splits. Colored rising tails and lift mines have their own **Fade to** controls. Uncheck the box to remove a fade.
 
@@ -30,7 +52,7 @@ Right-click a block and choose **Delete effect** to remove it, including all lau
 
 The timeline counts seconds from the start of the visual cue. Each break follows its own lift. The preview plays the authored sequence once, even if the item also has a shot profile. Editing the render leaves show cues, inventory duration and device commands unchanged.
 
-**Aerial → Break → Salute** produces a brief white flash with a halo in the selected color. A larger tube diameter makes a larger flash. The flash starts after the lift delay and fades in 0.32 seconds.
+**Aerial → Break → Salute** produces a brief white flash with a halo in the selected color. A larger tube diameter makes a larger flash. The flash starts after the lift delay and fades in 0.32 seconds at the default decay.
 
 ### Save a shot timing profile
 
@@ -86,9 +108,9 @@ All aerials default to 90° (vertical) and 0 m elevation. In the audience view, 
 
 **Fire period (s)** spans the first through last lift. Zero gives simultaneous lifts. For example, five lifts over two seconds start half a second apart. With a 1.4 s lift delay the first break appears at 1.4 s and the last at 3.4 s.
 
-### Fountains
+### Ground effects and fountains
 
-Select **Ground** and choose a **Fountain type**, height and duration. Each spark picks a random color from the palette and follows the same path and color when replayed. **Spark effect** offers steady, strobe, crackle or fish. Automatic fountain previews use the whole cue or section duration.
+Select **Ground** and choose a **Ground effect**, height and duration. Each spark picks a random color from the palette and follows the same path and color when replayed. For sprays, **Spark effect** offers steady, glitter, strobe, crackle or fish. Automatic fountain previews use the whole cue or section duration.
 
 | Type | Appearance | Example description |
 | --- | --- | --- |
@@ -98,6 +120,13 @@ Select **Ground** and choose a **Fountain type**, height and duration. Each spar
 | Spinner | Two rotating streams | Spinning red fountain |
 | Pulsing | A spray that rises and falls in waves | Pulsing gold fountain |
 | Waterfall | A falling curtain of sparks | Silver strobe waterfall fountain |
+| Wheel | Sparks tracing a vertical circle | Catherine wheel |
+| Ground bloom | Low spinning sparks | Red and blue ground spinner |
+| Flare | Steady light | Red Bengal fire |
+| Ground flash | One short pulse | White flash pot |
+| Ground strobe | Repeated pulses | Blue strobe pot |
+| Smoke plume | Drifting puffs | Purple smoke plume |
+| Fireball | Rising flame | Orange fireball |
 
 ## Import formats
 
@@ -126,7 +155,7 @@ A4,Gold and Blue Crackling Fan Fountain,7
     { "at": 0, "style": "fountain", "colors": ["#ffc454", "#ffffff"],
       "height": 12, "duration": 4, "finish": "fish" },
     { "at": 1, "style": "peony", "colors": ["#4294ff"], "fadeTo": "#ff354b", "diameter": 2,
-      "liftDelay": 1.4, "tail": "silver", "tailEffect": "glitter",
+      "liftDelay": 1.4, "decay": 0.5, "tail": "silver", "tailEffect": "glitter",
       "liftMine": { "height": 24, "colors": ["#ff354b"], "finish": "strobe" },
       "multiFire": { "count": 5, "startAngle": 120, "endAngle": 60, "direction": "ltr", "firePeriod": 2 } },
     { "at": 5, "style": "comet", "colors": ["#ffc454"], "height": 48,
@@ -140,7 +169,9 @@ The timeline accepts up to 500 blocks and 2,000 visual launches. Each block has 
 
 Both file versions accept an optional `fadeTo` color in `#RRGGBB` format alongside `colors`. A nested `liftMine` can have its own `fadeTo`. A rising tail with `"tail": "color"` accepts `tailFadeTo` alongside `tailColor`.
 
-Version 2 comets accept `liftDuration` from 0.01 to 60 seconds, a boolean `scrambler` and an optional `endBreak`. The break requires a break `style` and `colors`, with optional `diameter`, `finish` and `fadeTo`.
+Both file versions accept an optional `decay` number from 0.01 to 100 on breaks. The renderer divides the style’s usual duration by this value. Omitting it is equivalent to setting it to 1.
+
+Version 2 comets accept `liftDuration` from 0.01 to 60 seconds, a boolean `scrambler` and an optional `endBreak`. The break requires a break `style` and `colors`, with optional `diameter`, `decay`, `finish` and `fadeTo`.
 
 ### BYH JSON version 1
 
@@ -157,10 +188,10 @@ Version 2 comets accept `liftDuration` from 0.01 to 60 seconds, a boolean `scram
 }
 ```
 
-- `style` accepts peony, chrysanthemum, willow, nishiki willow, brocade, palm, horsetail, ring, ghost ring, crackle, fish, strobe, salute, mine, comet, crossette or fountain.
-- For fountains, `fountainType` accepts `cone`, `gerb`, `fan`, `spinner`, `pulsing` or `waterfall`. Older fountain files default to `cone`. A fountain runs as one continuous effect, with `shots` normalized to 1. Its `finish` sets the spark texture.
+- Both file versions accept the lowercase [break and rising names](EFFECTS.md) as `style`. For ground effects use `"style": "fountain"` and a lowercase `fountainType` from the table above.
+- Older fountain files default to `cone`. A fountain runs as one continuous effect, with `shots` normalized to 1. Its `finish` sets the spark texture.
 - `colors` contains one to four six-digit hex colors. Visual `height` ranges from 1 to 500 meters. `shots` is an integer from 1 to 500. Individual aerial shells use one shot.
-- Optional `tail` accepts none, gold, silver, color, glitter or crackle. A color tail uses `tailColor` or the primary color. Optional `finish` accepts none, crackle or strobe.
+- Optional `tail` accepts none, gold, silver, color, glitter, crackle, strobe, tiger or spinning. In version 2, use `tailEffect` for the last five, independently of `tail`. A color tail uses `tailColor` or the primary color. Optional `finish` accepts none, glitter, crackle or strobe. Spark fountains also support fish.
 - Optional `fanSize` groups visuals into fans of 2–12 across without changing the total count. A value of 1 keeps individual bursts. Existing shot profiles retain their timestamps.
 - Optional `fanSweep` is the duration in seconds of one visual pass, from 0 to 30. An absent or zero value groups the lights together. For a positive value, `fanDirection` accepts `ltr` (default), `rtl`, `alternate-ltr`, `alternate-rtl`, `inward` or `outward`. Each stage can have different motion.
 - Optional `stages` adds up to 15 more version 1 visuals. Each adds an `at` percentage greater than the previous start and below 100. The main effect starts at 0. For example, `"at": 75` starts the last quarter of the animation. Stages cannot nest.

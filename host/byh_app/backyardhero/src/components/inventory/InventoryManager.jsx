@@ -1,3 +1,5 @@
+import { LibraryRating } from "@/components/inventory/LibraryFeedback";
+import { ManufacturerField, ShareItem, changeInventoryType } from "@/components/inventory/LibraryFields";
 import InventoryEffect from "@/components/simulation/InventoryEffect";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { MdClose } from "react-icons/md";
@@ -10,7 +12,8 @@ import InventoryList from "./InventoryList";
 import SegmentsEditor from "./SegmentsEditor";
 import { isSegmentableType } from "@/util/segments";
 import { saveSectionCuts } from "@/util/simulation/effects";
-import { INV_TYPES, INV_COLOR_CODE, DEFAULT_ITEM_COLOR } from "@/constants";
+import { INV_TYPES, INV_COLOR_CODE, DEFAULT_ITEM_COLOR, inventoryTabs, inventoryTabFor } from "@/constants";
+import { isSingleShot } from "@/util/singleShot";
 
 // Quick-pick swatches for the inventory timeline-colour field.
 const COLOR_PALETTE = [
@@ -153,9 +156,10 @@ function ImageField({ value, onChange }) {
 }
 
 function TimingSource({ formObject, handleInputChange, handleYouTubeLinkBlur }) {
+  const single = isSingleShot(formObject.type);
   return (
-    <details className="space-y-3">
-      <summary className="cursor-pointer text-xs text-fg-secondary">Timing source (optional)</summary>
+    <details open={single} className="space-y-3">
+      <summary className="cursor-pointer text-xs text-fg-secondary">{single ? "YouTube video (optional)" : "Timing source (optional)"}</summary>
       <Field label="YouTube link">
         <input value={formObject.youtube_link || ""} onChange={handleInputChange}
           onBlur={handleYouTubeLinkBlur} name="youtube_link" type="text"
@@ -163,7 +167,7 @@ function TimingSource({ formObject, handleInputChange, handleYouTubeLinkBlur }) 
       </Field>
       <Field label="Start time (seconds)">
         <input value={formObject.youtube_link_start_sec ?? ""} onChange={handleInputChange}
-          name="youtube_link_start_sec" type="text" placeholder="0" className={inputClass} />
+          name="youtube_link_start_sec" type={single ? "number" : "text"} min="0" step="1" placeholder="0" className={inputClass} />
       </Field>
     </details>
   );
@@ -185,6 +189,18 @@ export function CakeFields({ formObject, handleInputChange, handleYouTubeLinkBlu
         />
       </Field>
       <TimingSource formObject={formObject} handleInputChange={handleInputChange} handleYouTubeLinkBlur={handleYouTubeLinkBlur} />
+    </div>
+  );
+}
+
+export function SingleShotFields(props) {
+  return (
+    <div className="space-y-3">
+      <Field label="Lift delay (seconds, optional)" hint="Time from launch to break. Leave blank if it doesn’t apply.">
+        <input name="lift_delay" type="number" min="0" step="any" inputMode="decimal"
+          value={props.formObject.lift_delay ?? ""} onChange={props.handleInputChange} className={inputClass} />
+      </Field>
+      <TimingSource {...props} />
     </div>
   );
 }
@@ -225,7 +241,6 @@ export function FuseFields({ formObject, handleInputChange }) {
 
 export const AddInventoryForm = (props) => {
   const [formObject, setFormObject] = useState(props.activeItem || DEFAULT_DATA);
-  const [isNewItem, setIsNewItem] = useState(props.activeItem || DEFAULT_DATA);
 
   const commitObject = async () => {
     try { return await props.addItemFnc({ ...formObject, metadata: saveSectionCuts(formObject) }); }
@@ -252,7 +267,7 @@ export const AddInventoryForm = (props) => {
 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
-    if (name === "type") setFormObject({ ...DEFAULT_DATA, [name]: value, id: formObject.id });
+    if (name === "type") setFormObject(changeInventoryType(formObject, value, DEFAULT_DATA));
     else setFormObject({ ...formObject, [name]: value });
   };
 
@@ -265,10 +280,8 @@ export const AddInventoryForm = (props) => {
   };
 
   useEffect(() => {
-    if (props.showNewItem !== isNewItem) {
-      if (props.showNewItem) setFormObject(DEFAULT_DATA);
-    }
-  }, [props.showNewItem]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (props.showNewItem) setFormObject({ ...DEFAULT_DATA, type: props.initialType || DEFAULT_DATA.type });
+  }, [props.showNewItem, props.initialType]);
 
   useEffect(() => {
     if (props.activeItem?.id) {
@@ -293,6 +306,7 @@ export const AddInventoryForm = (props) => {
   if (!shouldShow) return null;
 
   const Fields =
+    isSingleShot(formObject.type) ? SingleShotFields :
     formObject.type === "FUSE" ? FuseFields :
     formObject.type === "AERIAL_SHELL" ? ShellFields :
     CakeFields;
@@ -333,6 +347,7 @@ export const AddInventoryForm = (props) => {
             <input value={formObject.name} onChange={handleInputChange}
               name="name" type="text" className={inputClass} />
           </Field>
+          <ManufacturerField item={formObject} setItem={setFormObject} inputClass={inputClass} labelClass={labelClass} />
           <Field label="Quantity available" hint="The amount you have on hand.">
             <input value={formObject.available_ct} onChange={handleInputChange}
               name="available_ct" type="number" className={inputClass} />
@@ -407,10 +422,11 @@ export const AddInventoryForm = (props) => {
             />
           </div>
 
+          {props.activeItem?.id && <LibraryRating item={props.activeItem} />}
           <InventoryEffect
             key={`${formObject.id}-${formObject.type}`}
             item={formObject}
-            enabled={props.simulationEnabled}
+            enabled={PROFILE === "cloud" || isSingleShot(formObject.type) || props.simulationEnabled}
             onSave={commitObject}
             onChange={(metadata) => setFormObject((prev) => ({ ...prev, metadata }))}
           />
@@ -425,10 +441,11 @@ export const AddInventoryForm = (props) => {
             </div>
           )}
 
-          <div className="flex items-center justify-between pt-2 border-t border-border-subtle">
+          <div className="flex flex-wrap gap-2 items-center justify-between pt-2 border-t border-border-subtle">
             <Button variant="primary" onClick={commitObject}>
               {props.activeItem ? "Save changes" : "Add item"}
             </Button>
+            {props.activeItem?.id && <ShareItem item={formObject} />}
             {props.activeItem?.id && props.deleteInventoryItem ? (
               <Button variant="ghost" size="sm" onClick={handleDeleteItem}
                 className="text-fg-muted hover:text-danger">
@@ -446,6 +463,7 @@ export default function InventoryManager() {
   const { inventory, createInventoryItem, updateInventoryItem, fetchInventory, deleteInventoryItem } = useAppStore();
   const [activeItem, setActiveItem] = useState(false);
   const [newItem, setNewItem] = useState(false);
+  const [activeTab, setActiveTab] = useState("multishot");
 
   const setEditorActive = (it) => { setActiveItem(it); setNewItem(false); };
   const startNewItem = () => { setActiveItem(false); setNewItem(true); };
@@ -468,6 +486,7 @@ export default function InventoryManager() {
     } else {
       normalized.id = (await createInventoryItem(normalized)).id;
     }
+    setActiveTab(inventoryTabFor(normalized.type) || activeTab);
     dismissEditor();
     return normalized.id;
   };
@@ -476,16 +495,19 @@ export default function InventoryManager() {
     <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 py-6">
       <Section
         title="Inventory"
-        description="Catalogue of fireables. Cakes, aerial shells and fuses live here."
+        description="Manage multishot items, single shots, artillery packs and fuse."
         actions={<Button variant="primary" onClick={startNewItem}>Add item</Button>}
       >
         <InventoryList
+          activeTab={activeTab}
+          setActiveTab={setActiveTab}
           inventory={inventory}
           setActiveItem={setEditorActive}
           refreshInventory={fetchInventory}
         />
       </Section>
       <AddInventoryForm
+        initialType={inventoryTabs[activeTab].types[0]}
         activeItem={activeItem}
         showNewItem={newItem}
         addItemFnc={addOrCreateItem}

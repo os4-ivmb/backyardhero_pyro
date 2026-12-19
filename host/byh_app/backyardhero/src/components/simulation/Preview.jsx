@@ -3,6 +3,8 @@ import {
   FiCheck, FiMaximize, FiMaximize2, FiMinimize, FiMinus, FiPause, FiPlay,
   FiPlus, FiRefreshCcw, FiRotateCcw, FiUsers, FiX,
 } from "react-icons/fi";
+import EffectLegend from "./EffectLegend";
+import { effectAtCursor } from "@/util/simulation/examples";
 import { makeRenderer } from "./drawScene";
 
 const home = { yaw: -0.16, pitch: 0.17, zoom: 1 };
@@ -129,6 +131,9 @@ export default function Preview({
                 {scene.missing} unmapped · estimated
               </span>
             )}
+            {scene.missingRack && (
+              <span className="block text-amber-200">Unavailable racks use a 0° sweep</span>
+            )}
           </div>
         )}
         <div className="absolute right-2 top-1 flex items-center bg-black/20 rounded">
@@ -184,6 +189,7 @@ export default function Preview({
           className="min-w-0 flex-1 h-1 accent-sky-400 cursor-pointer" value={Math.min(duration, time)}
           onChange={(e) => onSeek(Number(e.target.value))} />
         <span className="text-xs tabular-nums text-white/70">{clock(duration)}</span>
+        {!single && <EffectLegend effect={() => effectAtCursor(scene, time)} />}
         {!single && <span className="hidden sm:block text-[11px] text-white/60 px-1">Drag to orbit</span>}
       </div>
     </div>

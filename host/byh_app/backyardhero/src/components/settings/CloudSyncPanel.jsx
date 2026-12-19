@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   MdCheckCircle,
   MdCloudUpload,
@@ -7,7 +7,7 @@ import {
 } from "react-icons/md";
 
 import { Button, Card } from "@/design";
-import { apiUrl } from "@/util/clientEnv";
+import useCloudSyncStore from "@/store/useCloudSyncStore";
 
 // Cloud Sync (Cloud Builder plan §6). On-device panel that signs the operator
 // into their cloud account and pushes local data up to the cloud editor.
@@ -54,83 +54,56 @@ function EntityResult({ label, stats }) {
 }
 
 export default function CloudSyncPanel() {
-  const [status, setStatus] = useState(null); // { configured, connected, email }
-  const [loading, setLoading] = useState(true);
+  const { status, statusError, pending, refreshStatus, login, logout, push } = useCloudSyncStore();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [message, setMessage] = useState(null);
   const [report, setReport] = useState(null);
-
-  const refreshStatus = useCallback(async () => {
-    try {
-      const res = await fetch(apiUrl("/api/sync/status"));
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "Failed to load status.");
-      setStatus(data);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
 
   useEffect(() => {
     refreshStatus();
   }, [refreshStatus]);
 
+  // The operator can also log out from the top bar while this panel is open.
+  useEffect(() => {
+    if (!status?.connected) {
+      setMessage(null);
+      setError(null);
+      setReport(null);
+    }
+  }, [status?.connected]);
+
   const handleSignIn = async (e) => {
     e.preventDefault();
-    setBusy(true);
     setError(null);
     setMessage(null);
     try {
-      const res = await fetch(apiUrl("/api/sync/login"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "Sign-in failed.");
+      const data = await login(email, password);
+      setEmail("");
       setPassword("");
       setMessage(`Connected as ${data.email}.`);
-      await refreshStatus();
     } catch (err) {
       setError(err.message);
-    } finally {
-      setBusy(false);
     }
   };
 
   const handleSignOut = async () => {
-    setBusy(true);
     setError(null);
     setMessage(null);
     try {
-      const res = await fetch(apiUrl("/api/sync/logout"), { method: "POST" });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || "Sign-out failed.");
-      }
-      setReport(null);
-      await refreshStatus();
+      await logout();
     } catch (err) {
       setError(err.message);
-    } finally {
-      setBusy(false);
     }
   };
 
   const handlePush = async () => {
-    setBusy(true);
     setError(null);
     setMessage(null);
     setReport(null);
     try {
-      const res = await fetch(apiUrl("/api/sync/push"), { method: "POST" });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "Push failed.");
+      const data = await push();
       setReport(data.report);
       setMessage(
         data.ok
@@ -139,12 +112,10 @@ export default function CloudSyncPanel() {
       );
     } catch (err) {
       setError(err.message);
-    } finally {
-      setBusy(false);
     }
   };
 
-  if (loading) {
+  if (!status && !statusError) {
     return <div className="text-sm text-fg-muted">Loading…</div>;
   }
 
@@ -164,10 +135,10 @@ export default function CloudSyncPanel() {
         </div>
       ) : null}
 
-      {error ? (
+      {error || statusError ? (
         <div className="flex items-start gap-2 px-3 py-2 bg-danger-bg/60 border border-danger/50 text-danger-fg text-sm rounded-sm">
           <MdWarning className="mt-0.5 shrink-0" />
-          <span>{error}</span>
+          <span>{error || statusError}</span>
         </div>
       ) : null}
 
@@ -184,7 +155,8 @@ export default function CloudSyncPanel() {
               variant="outline"
               leading={<MdLogout />}
               onClick={handleSignOut}
-              disabled={busy}
+              disabled={!!pending}
+              loading={pending === "logout"}
             >
               Disconnect
             </Button>
@@ -194,7 +166,8 @@ export default function CloudSyncPanel() {
             variant="primary"
             leading={<MdCloudUpload />}
             onClick={handlePush}
-            loading={busy}
+            disabled={!!pending}
+            loading={pending === "push"}
             className="self-start"
           >
             Push to cloud
@@ -244,7 +217,7 @@ export default function CloudSyncPanel() {
             <Button
               type="submit"
               variant="primary"
-              loading={busy}
+              loading={pending === "login"}
               className="self-start"
             >
               Connect
