@@ -84,6 +84,7 @@ fun MainScreen(vm: AppViewModel) {
     val tabs = if (inSession) hubTabs else offlineTabs
     var selected by rememberSaveable { mutableStateOf(Tab.CONNECT) }
     var settingsOpen by remember { mutableStateOf(false) }
+    var previewLoadout by rememberSaveable { mutableStateOf(false) }
     var previewKey by rememberSaveable { mutableStateOf<String?>(null) }
     val holder = rememberSaveableStateHolder()
     val snackbar = remember { SnackbarHostState() }
@@ -142,10 +143,13 @@ fun MainScreen(vm: AppViewModel) {
                             state.show?.takeIf { it.storeKey == key } ?: shows.firstOrNull { it.storeKey == key }
                         }
                         when {
-                            preview != null && !live -> CueSheet(preview) { previewKey = null }
-                            state.show != null -> ShowTab(vm) { previewKey = it.storeKey }
+                            preview != null && !live -> CueSheet(preview, previewLoadout) { previewKey = null }
+                            state.show != null -> ShowTab(vm) { previewLoadout = false; previewKey = it.storeKey }
                             else -> holder.SaveableStateProvider("library") {
-                                ShowLibrary(vm, connected) { previewKey = it.storeKey }
+                                ShowLibrary(vm, connected) { show, loadout ->
+                                    previewLoadout = loadout
+                                    previewKey = show.storeKey
+                                }
                             }
                         }
                     }

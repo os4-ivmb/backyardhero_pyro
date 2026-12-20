@@ -50,6 +50,7 @@ data class ShowCue(
     /** Optional loadout details. Neither changes the schedule. */
     val itemType: String? = null,
     val multiple: Int = 1,
+    val detail: String? = null,
 )
 
 data class Show(
@@ -68,6 +69,7 @@ data class Show(
     val receiverLabels: Map<String, String> = emptyMap(),
     /** Slot counts from the host plan, independent of reported hardware capacity. */
     val plannedSlots: Map<String, Int> = emptyMap(),
+    val loadout: JsonObject? = null,
 ) {
     /** Unique among stored shows: file imports are keyed by [id], cloud shows by [cloudId]. */
     val storeKey: String get() = cloudId?.let { "cloud-$it" } ?: id.toString()
@@ -129,7 +131,12 @@ object ShowParser {
         val kinds = row?.let { receiverKinds(it) } ?: emptyMap()
         val (type, steps) = row?.let { sequenceOf(it) } ?: (ShowType.TIMELINE to emptyList())
         val cues = payload.mapNotNull { cueFromHostItem(it, kinds) }
-        return finish(row, fallbackName, cues, type, steps, keepOrder = type == ShowType.MANUAL_SEQUENCE)
+        val show = finish(row, fallbackName, cues, type, steps, keepOrder = type == ShowType.MANUAL_SEQUENCE)
+        val validSteps = steps.map { it.id }.toSet()
+        val items = payload.filterIsInstance<JsonObject>().filter {
+            !show.isSequence || it.str("stepId") in validSteps
+        }
+        return show.copy(loadout = rawLoadout(items, row))
     }
 
     private fun parseAppExport(row: JsonObject, fallbackName: String): Show {
@@ -166,6 +173,7 @@ object ShowParser {
                 native = native,
                 stepId = o.str("stepId"),
                 itemType = o.str("type"),
+                detail = o.str("detail"),
                 multiple = (o.int("multiple") ?: 1).coerceAtLeast(1),
             )
         } ?: throw ShowParseException("Export has no cues")
@@ -218,6 +226,7 @@ object ShowParser {
             steps = steps,
             receiverLabels = labels,
             plannedSlots = slots,
+            loadout = row?.get("loadout") as? JsonObject,
         )
     }
 
@@ -242,6 +251,7 @@ object ShowParser {
             native = native,
             stepId = o.str("stepId"),
             itemType = o.str("type"),
+            detail = rawDetail(o),
             multiple = (o.int("multiple") ?: 1).coerceAtLeast(1),
         )
     }
@@ -325,7 +335,8 @@ fun Show.swapZone(from: String, toRaw: String): Pair<Show, String?> {
         val original = get(from) ?: return this
         return if (dest in this) this - from else (this - from) + (dest to original)
     }
-    return copy(cues = remapped, receiverLabels = receiverLabels.moved(), plannedSlots = plannedSlots.moved()) to null
+    return copy(cues = remapped, receiverLabels = receiverLabels.moved(), plannedSlots = plannedSlots.moved(),
+        loadout = loadout?.remapLoadout(from, dest)) to null
 }
 
 /** Imported shows, one JSON file each in the app's private storage. */
@@ -395,6 +406,7 @@ class ShowStore(private val dir: File) {
         put("name", s.name)
         put("durationSec", s.durationSec)
         put("importedAt", s.importedAt)
+        s.loadout?.let { put("loadout", it) }
         if (s.cloudId != null) put("cloudId", s.cloudId)
         if (s.cloudUpdatedAt != null) put("cloudUpdatedAt", s.cloudUpdatedAt)
         put("type", if (s.isSequence) "manual_sequence" else "timeline")
@@ -412,6 +424,7 @@ class ShowStore(private val dir: File) {
                 put("target", c.target)
                 put("name", c.name)
                 put("kind", if (c.native) "native" else "bilusocn")
+                if (c.detail != null) put("detail", c.detail)
                 if (c.itemType != null) put("type", c.itemType)
                 if (c.multiple > 1) put("multiple", c.multiple)
                 if (c.stepId != null) put("stepId", c.stepId)

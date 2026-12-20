@@ -2,6 +2,18 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 
 See [3D previews](SIMULATION.md) for show settings, inventory effects and supported import formats.
 
+## Loadout
+
+Stage a show, then open **Loadout**. Desktop, mobile web and the Android show library use the same three stages.
+
+1. **Inventory** shows quantities for the whole show. Shell quantities count individual shells and rack fuse quantities count runs.
+2. **Racks** starts with the shell inventory by kit. Check each number after picking the quantity shown. Open a rack for its assigned positions. Tap a cell for details or double-tap to toggle it. A solid dot starts a run and hollow dots mark the other linked cells. A line passing through a blank cell has no dot there. Check the connection on the grid under the run.
+3. **Receivers** groups assigned cues by receiver. Check the row after reviewing every item sharing that output. Double-tap the row or use its checkbox.
+
+Progress is local to each device and separate from playback and hardware status. Use **Reset checks** before repeating the same show. **Print** and **Export PDF** produce a fresh blank checklist of all stages on Letter or A4, even when a different tab is selected. **Wire Labels** and **Spatial layout** remain separate desktop tools.
+
+The [COBRA Show Creator reports](https://help.cobrafiringsystems.com/hc/en-us/articles/5782975707291-COBRA-Show-Creator-Version-1-4-0-Release-Notes) distinguish product picking from cue assignments. [Finale 3D rack diagrams](https://finale3d.com/documentation/rack-layout-diagrams-basic-instructions/) also support rack-specific sheets. These informed the stage order and keeping each diagram together when space permits.
+
 ## Getting Started
 
 First, run the development server:

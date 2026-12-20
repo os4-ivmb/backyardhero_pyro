@@ -106,6 +106,9 @@ class LibraryUiTest {
         compose.onNodeWithText("Load").assertDoesNotExist()
         compose.onNodeWithText("Garden lights").performClick()
         compose.onNodeWithText("Loadout").performClick()
+        compose.waitUntil(5000) { compose.onAllNodesWithText("Inventory").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Receivers").performClick()
+        compose.onNodeWithText("RX2 · Left").performClick()
         compose.waitUntil(5000) { compose.onAllNodesWithText("Finale").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("RX2 · Left").assertIsDisplayed()
         compose.onNode(hasSetTextAction()).performTextInput("finale")

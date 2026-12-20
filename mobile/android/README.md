@@ -9,7 +9,7 @@ The Android app connects directly to the dongle. This comparison uses the host C
 | Workflow | Android support | Boundary |
 | --- | --- | --- |
 | Prepare shows | Search local shows by name, ID or receiver. Review a cue sheet by time, sequence step or receiver. Confirm before replacing a file with the same ID. | The library is local. Cloud access downloads copies. File imports are limited to 8,388,608 characters. |
-| Review loadout | Search names, labels and cue numbers. Expand a receiver to see assignments in output order, including repeated assignments, item types and quantities where provided. | Counts in a plan describe the design. The receiver screen shows reported hardware capacity. Rack plans, physical inventory, maps and printing stay on the host. |
+| Review loadout | Open **Shows → Loadout** for inventory, shell kits, rack diagrams and receiver checklists. Check quantities by row. Tap a rack position for details. Double-tap a cell or cue to check or undo. Check the connection under each run. | Progress is saved on this device for this copy of the plan. Importing a replacement starts fresh. Checks do not change the schedule or report hardware status. Print from the host. |
 | Monitor a show | The console shows the countdown, schedule position, next cue or step, receiver checks and reported playback state. Active stop or cancel controls stay visible while scrolling the console. | Schedule progress is calculated from time. Individual cue delivery is unverified. Playback flags depend on firmware. Unload before choosing another show. |
 | Check receivers | Search by ID or label, filter devices needing review, and inspect assigned outputs on paged board maps. A 433 MHz zone is transmit-only. | The app distinguishes absent, stale and open readings. The native freshness window is eight seconds. Initial readings may include dongle defaults. |
 | Manual controls | The selected receiver stays fixed as devices appear. The existing manual grid and switch requirements remain in place. | A sent command indicates transport acceptance only. |
@@ -17,7 +17,7 @@ The Android app connects directly to the dongle. This comparison uses the host C
 
 **Connection options.** Use USB or join the hub from Android Wi-Fi settings. In-app scanning is optional. Android requires precise location for the scan APIs, including on Android 13 and newer. The app requests scan permissions when you select **Allow scanning**. See [Android Wi-Fi permissions](https://developer.android.com/develop/connectivity/wifi/wifi-permissions).
 
-**Compatibility.** The host still writes `byh-app-show` version 1. New exports include optional receiver labels and planned counts in `showReceivers`, plus cue `type` and `multiple`. Earlier exports work without these fields. Re-export an older show to pick up extra details. Full authoring, simulation, soundtrack playback and firmware maintenance remain host workflows.
+**Compatibility.** The host still writes `byh-app-show` version 1. New exports include optional `loadout` inventory, kit and rack data, planned receiver counts and cue details. Cloud downloads resolve rack and inventory data for offline review. Older files still support cue-based picking and receiver checks. Re-export or download again to get full rack details. Full authoring, simulation, soundtrack playback and firmware maintenance remain host workflows.
 
 ## Performance and verification
 
@@ -29,7 +29,7 @@ Run from this directory with Gradle 8.9, a compatible JDK such as 17 or 21, and 
 gradle :app:test :app:lintDebug :app:assembleDebug :app:assembleRelease
 ```
 
-Run the host export contract tests from `host/byh_app/backyardhero` with `node --test tests/export-app-show.test.mjs`.
+Run the host export contract tests from `host/byh_app/backyardhero` with `node --test tests/export-app-show.test.mjs tests/loadout.test.mjs`.
 
 The Android tests cover file round trips, a large indexed show, receiver checks, sequences, logs and simulated phone interactions. They run without a physical hub. A hardware review still needs representative phones, a non-actuating test setup and an isolated test account for cloud actions. Check permission denial and recovery, USB reconnects, telemetry freshness, app backgrounding and sustained scrolling under load. Local JVM timing and package size cannot establish on-device frame pacing or battery usage.
 

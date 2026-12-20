@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.backyardhero.hub.BuildConfig
+import com.backyardhero.hub.show.loadoutInventoryIds
 import com.backyardhero.hub.net.long
 import com.backyardhero.hub.net.str
 import kotlinx.coroutines.Dispatchers
@@ -150,9 +151,24 @@ class CloudClient(context: Context) {
         val res = get("$columns,show_config").let { if (it.missingColumn) get(columns) else it }
         if (res.code == 406) throw CloudException("That show is no longer in the cloud")
         if (!res.ok) throw CloudException(res.errorText("Couldn't download the show"))
-        val info = runCatching { json.parseToJsonElement(res.body) as? JsonObject }.getOrNull()?.let(::infoOf)
-            ?: throw CloudException("Unexpected reply from the cloud")
-        CloudShowRow(info, res.body)
+        val row = res.obj() ?: throw CloudException("Unexpected reply from the cloud")
+        val info = infoOf(row) ?: throw CloudException("Unexpected reply from the cloud")
+        // Download display metadata for this plan only. Older schemas can
+        // still use the cell snapshots in display_payload.
+        fun related(query: String): List<JsonObject> {
+            val reply = try {
+                call(Request.Builder().url("$baseUrl/rest/v1/$query&user_id=eq.$userId")
+                    .header("Authorization", "Bearer $token"))
+            } catch (_: CloudException) { return emptyList() }
+            return if (!reply.ok) emptyList() else
+                (json.parseToJsonElement(reply.body) as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+        }
+        val items = (row["display_payload"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+        val racks = related("builder_racks?select=id,name,x_rows,y_rows,x_spacing,y_spacing,cells,fuses&show_id=eq.$id")
+        val inventory = loadoutInventoryIds(items, racks).filter { UUID.matches(it) }.chunked(60).flatMap { ids ->
+            related("builder_inventory?select=id,name,color,metadata&id=in.(${ids.joinToString(",")})")
+        }
+        CloudShowRow(info, JsonObject(row + mapOf("racks" to JsonArray(racks), "inventory" to JsonArray(inventory))).toString())
     }
 
     private fun infoOf(o: JsonObject): CloudShowInfo? {

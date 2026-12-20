@@ -100,9 +100,9 @@ internal class CueSheetIndex(private val show: Show) {
 }
 
 @Composable
-fun CueSheet(show: Show, onBack: () -> Unit) {
+fun CueSheet(show: Show, initialLoadout: Boolean = false, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
-    var loadout by rememberSaveable(show.storeKey) { mutableStateOf(false) }
+    var loadout by rememberSaveable(show.storeKey) { mutableStateOf(initialLoadout) }
     var query by rememberSaveable(show.storeKey) { mutableStateOf("") }
     var index by remember(show) { mutableStateOf<CueSheetIndex?>(null) }
     LaunchedEffect(show) {
@@ -123,12 +123,14 @@ fun CueSheet(show: Show, onBack: () -> Unit) {
         val sheet = index
         if (sheet == null) {
             CircularProgressIndicator(Modifier.padding(16.dp))
+        } else if (loadout) {
+            ShowLoadout(show, sheet)
         } else key(loadout) {
             val list = rememberLazyListState()
             var folded by remember { mutableStateOf(emptySet<Int>()) }
-            var groups by remember(sheet) { mutableStateOf(sheet.groups(loadout, "")) }
+            var groups by remember(sheet) { mutableStateOf(sheet.groups(false, "")) }
             LaunchedEffect(query, sheet) {
-                groups = withContext(Dispatchers.Default) { sheet.groups(loadout, query) }
+                groups = withContext(Dispatchers.Default) { sheet.groups(false, query) }
                 folded = emptySet()
                 if (query.isNotBlank()) list.scrollToItem(0)
             }
@@ -158,7 +160,7 @@ fun CueSheet(show: Show, onBack: () -> Unit) {
                     }
                     if (i !in folded) {
                         itemsIndexed(group.cues, key = { n, _ -> "cue-$i-$n" }, contentType = { _, _ -> "cue" }) { _, cue ->
-                            CueRow(cue, sheet, loadout)
+                            CueRow(cue, sheet)
                         }
                     }
                 }
@@ -168,17 +170,17 @@ fun CueSheet(show: Show, onBack: () -> Unit) {
 }
 
 @Composable
-private fun CueRow(cue: ShowCue, sheet: CueSheetIndex, loadout: Boolean) {
+private fun CueRow(cue: ShowCue, sheet: CueSheetIndex) {
     Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
-            if (loadout) "C${cue.target}" else sheet.position(cue),
+            sheet.position(cue),
             fontFamily = FontFamily.Monospace, color = ByhColors.Accent, fontSize = 14.sp,
         )
         Column(Modifier.weight(1f)) {
             Text(cue.name.ifBlank { "Unnamed cue" }, fontWeight = FontWeight.Medium)
             Text(
                 buildString {
-                    if (loadout) append(sheet.position(cue)) else append("${sheet.destination(cue)} · Cue ${cue.target}")
+                    append("${sheet.destination(cue)} · Cue ${cue.target}")
                     cue.itemType?.let { append(" · ${it.replace('_', ' ')}") }
                     if (cue.multiple > 1) append(" · ×${cue.multiple}")
                 },

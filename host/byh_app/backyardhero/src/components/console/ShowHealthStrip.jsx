@@ -1,4 +1,6 @@
-import React, { useMemo } from "react";
+import axios from "axios";
+import { asyncAlert } from "@/components/common/AsyncPrompt";
+import React, { useMemo, useState } from "react";
 import useAppStore from "@/store/useAppStore";
 import useStateAppStore, { isLmtOnline } from "@/store/useStateAppStore";
 import { Button, cn } from "@/design";
@@ -45,7 +47,19 @@ function Metric({ label, current, total, failing }) {
 // `connectivityOnly` drops the load/ready metrics, which don't apply to
 // manual-sequence shows (they're never loaded onto receivers).
 export default function ShowHealthStrip({ connectivityOnly = false } = {}) {
-  const { stagedShow, systemConfig } = useAppStore();
+  const { stagedShow, systemConfig, inventory } = useAppStore();
+  const [exporting, setExporting] = useState(false);
+  async function exportShow() {
+    setExporting(true);
+    try {
+      const { data: racks } = await axios.get("/api/racks", { params: { show_id: stagedShow.id } });
+      downloadAppShow(stagedShow, { racks, inventory });
+    } catch {
+      await asyncAlert("Could not export the show and rack plan. Check the connection and try again.");
+    } finally {
+      setExporting(false);
+    }
+  }
   const stateData = useStateAppStore((s) => s.stateData);
 
   const metrics = useMemo(() => {
@@ -143,7 +157,7 @@ export default function ShowHealthStrip({ connectivityOnly = false } = {}) {
         ) : null}
       </div>
       <div className="flex items-center shrink-0">
-        <Button size="xs" variant="outline" onClick={() => downloadAppShow(stagedShow)}>
+        <Button size="xs" variant="outline" loading={exporting} onClick={exportShow}>
           Export to app
         </Button>
       </div>

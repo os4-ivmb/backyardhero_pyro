@@ -5,12 +5,16 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -23,7 +27,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -51,8 +57,8 @@ fun ManualFireTab(vm: AppViewModel) {
 
     val blocked = remember(switches, show, link) { vm.session.manualFireBlockedReason() }
     val idents = remember(registered, receivers.keys) { (registered + receivers.keys).sortedWith(identOrder) }
-    val zoneList = remember(zones) { zones.sorted() }
-    val keys = remember(idents, zoneList) { idents + zoneList.map(::zoneKey) }
+    val zoneKeys = remember(zones) { zones.sorted().map(::zoneKey) }
+    val keys = remember(idents, zoneKeys) { idents + zoneKeys }
     // A newly discovered receiver can sort before the selected one. Never
     // silently switch the active grid when telemetry changes the list.
     var selected by rememberSaveable { mutableStateOf(keys.firstOrNull()) }
@@ -68,39 +74,7 @@ fun ManualFireTab(vm: AppViewModel) {
             return@Column
         }
 
-        LazyRow(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(idents, key = { it }) { ident ->
-                val online = receivers[ident]?.online(now) == true
-                FilterChip(
-                    selected = ident == current,
-                    onClick = { selected = ident },
-                    label = { Text(ident) },
-                    leadingIcon = {
-                        Text("●", color = if (online) ByhColors.Ok else ByhColors.Danger, fontSize = 10.sp)
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = ByhColors.SurfaceHigh,
-                        selectedLabelColor = ByhColors.Text,
-                    ),
-                )
-            }
-            items(zoneList, key = ::zoneKey) { zone ->
-                val key = zoneKey(zone)
-                FilterChip(
-                    selected = key == current,
-                    onClick = { selected = key },
-                    label = { Text("Zone $zone") },
-                    leadingIcon = { Text("●", color = ByhColors.Accent, fontSize = 10.sp) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = ByhColors.SurfaceHigh,
-                        selectedLabelColor = ByhColors.Text,
-                    ),
-                )
-            }
-        }
+        ManualReceiverPicker(idents, receivers, now, zoneKeys, current) { selected = it }
         Spacer(Modifier.height(12.dp))
 
         if (current == null) {
@@ -157,6 +131,64 @@ fun ManualFireTab(vm: AppViewModel) {
                             lastCommand = "Command sent · ${r.ident} · Cue $target"
                         }
                     },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ManualReceiverPicker(
+    idents: List<String>,
+    receivers: Map<String, ReceiverState>,
+    now: Long,
+    zoneKeys: List<String>,
+    current: String?,
+    onSelect: (String) -> Unit,
+) {
+    val (online, offline) = idents.partition { receivers[it]?.online(now) == true }
+    BoxWithConstraints {
+        // On short screens, scroll the picker before it crowds out the grid.
+        Column(Modifier.heightIn(max = maxHeight / 2).verticalScroll(rememberScrollState())) {
+            // Keep the grid in place when a receiver changes sections.
+            if (online.isNotEmpty() || idents.size > 1) {
+                TargetRow("Online", ByhColors.Ok, online, current, onSelect)
+            }
+            if (offline.isNotEmpty() || idents.size > 1) {
+                TargetRow("Offline", ByhColors.Danger, offline, current, onSelect)
+            }
+            if (zoneKeys.isNotEmpty()) {
+                TargetRow("433 MHz", ByhColors.Accent, zoneKeys, current, onSelect)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TargetRow(
+    title: String,
+    color: Color,
+    keys: List<String>,
+    current: String?,
+    onSelect: (String) -> Unit,
+) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.width(68.dp), color = ByhColors.TextDim, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        if (keys.isEmpty()) {
+            Text("None", color = ByhColors.TextDim, fontSize = 13.sp)
+            return@Row
+        }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(keys, key = { it }) { key ->
+                FilterChip(
+                    selected = key == current,
+                    onClick = { onSelect(key) },
+                    label = { Text(zoneOf(key)?.let { "Zone $it" } ?: key) },
+                    leadingIcon = { Text("●", color = color, fontSize = 10.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ByhColors.SurfaceHigh,
+                        selectedLabelColor = ByhColors.Text,
+                    ),
                 )
             }
         }

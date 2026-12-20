@@ -51,7 +51,7 @@ import com.backyardhero.hub.ui.clock
 import com.backyardhero.hub.ui.theme.ByhColors
 
 @Composable
-fun ShowLibrary(vm: AppViewModel, connected: Boolean, onOpenCues: (Show) -> Unit) {
+fun ShowLibrary(vm: AppViewModel, connected: Boolean, onOpenCues: (Show, Boolean) -> Unit) {
     val shows by vm.shows.collectAsStateWithLifecycle()
     val account by vm.cloud.account.collectAsStateWithLifecycle()
     val cloudShows by vm.cloudShows.collectAsStateWithLifecycle()
@@ -149,7 +149,8 @@ fun ShowLibrary(vm: AppViewModel, connected: Boolean, onOpenCues: (Show) -> Unit
                         items(results, key = { it.storeKey }, contentType = { "local" }) { show ->
                             val updating = show.cloudId != null && show.cloudId == downloading
                             ShowRow(
-                                show, connected, updating, onPreview = { onOpenCues(show) },
+                                show, connected, updating, onPreview = { onOpenCues(show, false) },
+                                onLoadout = { onOpenCues(show, true) },
                                 onLoad = { vm.loadFromLibrary(show) }, onDelete = { confirmDelete = show },
                             )
                         }
@@ -195,7 +196,7 @@ internal fun ShowSearch(query: String, onChange: (String) -> Unit, label: String
 @Composable
 private fun ShowRow(
     show: Show, connected: Boolean, updating: Boolean,
-    onPreview: () -> Unit, onLoad: () -> Unit, onDelete: () -> Unit,
+    onPreview: () -> Unit, onLoadout: () -> Unit, onLoad: () -> Unit, onDelete: () -> Unit,
 ) {
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(ByhColors.Surface)
@@ -223,6 +224,7 @@ private fun ShowRow(
         }, color = ByhColors.TextDim, fontSize = 13.sp)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onPreview) { Text("Cue sheet") }
+            TextButton(onClick = onLoadout) { Text("Loadout") }
             Spacer(Modifier.weight(1f))
             if (connected) Button(onClick = onLoad, enabled = !updating) { Text(if (updating) "Updating…" else "Load") }
         }

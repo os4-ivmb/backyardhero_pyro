@@ -390,30 +390,28 @@ function NativeManualFire({
   const [selectedKey, setSelectedKey] = usePersistentState(SELECTED_RECEIVER_KEY, null);
   const [query, setQuery] = useState("");
 
-  const rows = useMemo(
-    () => zones.map((entry) => {
-      const receiver = receiverMap?.[entry.id];
-      return {
-        entry,
-        receiver,
-        label: receiverLabel(receiver, entry.id),
-        online: receiverIsOnline(receiver, receiverTimeoutMs, stateData),
-      };
-    }),
-    [zones, receiverMap, receiverTimeoutMs, stateData],
-  );
-
-  const filteredRows = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter(({ entry, label }) =>
-      [label, entry.id, `zone ${entry.zone}`, String(entry.zone)]
-        .some((s) => String(s).toLowerCase().includes(q)),
-    );
-  }, [rows, query]);
+  // Recheck freshness on the panel's liveness tick even if telemetry is unchanged.
+  const rows = zones.map((entry) => {
+    const receiver = receiverMap[entry.id];
+    return {
+      entry,
+      receiver,
+      label: receiverLabel(receiver, entry.id),
+      online: receiverIsOnline(receiver, receiverTimeoutMs, stateData),
+    };
+  });
 
   const selected = rows.find((row) => row.entry.key === selectedKey) || null;
   const onlineCount = rows.filter((row) => row.online).length;
+  const q = query.trim().toLowerCase();
+  const filteredRows = !q ? rows : rows.filter(({ entry, label }) =>
+    [label, entry.id, `zone ${entry.zone}`, String(entry.zone)]
+      .some((s) => String(s).toLowerCase().includes(q)),
+  );
+  const sections = [
+    { title: "Online", rows: filteredRows.filter((row) => row.online) },
+    { title: "Offline", rows: filteredRows.filter((row) => !row.online) },
+  ].filter((section) => section.rows.length > 0);
 
   if (zones.length === 0) {
     return (
@@ -448,19 +446,24 @@ function NativeManualFire({
               className="h-9 w-full rounded-sm bg-surface-1 border border-border px-2.5 text-sm text-fg-primary focus:border-accent"
             />
           ) : null}
-          <div className="flex flex-col gap-1.5 md:max-h-[70vh] md:overflow-y-auto md:pr-1">
-            {filteredRows.length === 0 ? (
+          <div className="space-y-4 md:max-h-[70vh] md:overflow-y-auto md:pr-1">
+            {sections.length === 0 ? (
               <p className="px-1 py-2 text-xs text-fg-muted">No receivers match “{query}”.</p>
-            ) : filteredRows.map((row) => (
-              <ReceiverListRow
-                key={row.entry.key}
-                entry={row.entry}
-                label={row.label}
-                receiver={row.receiver}
-                online={row.online}
-                selected={row.entry.key === selectedKey}
-                onSelect={() => setSelectedKey(row.entry.key)}
-              />
+            ) : sections.map(({ title, rows }) => (
+              <section key={title} className="space-y-1.5">
+                <h3 className="flex items-center gap-2 text-xs font-semibold text-fg-secondary">
+                  {title}
+                  <span className="divider flex-1" />
+                </h3>
+                {rows.map((row) => (
+                  <ReceiverListRow
+                    key={row.entry.key}
+                    {...row}
+                    selected={row.entry.key === selectedKey}
+                    onSelect={() => setSelectedKey(row.entry.key)}
+                  />
+                ))}
+              </section>
             ))}
           </div>
         </div>
