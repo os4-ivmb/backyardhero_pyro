@@ -42,7 +42,8 @@ RUN mkdir -p /data /data/log /tmp/d_cmd /app/byh_app && chown node:node /app/byh
 COPY --chown=node:node byh_app/backyardhero/package*.json /app/byh_app/
 WORKDIR /app/byh_app
 USER node
-RUN npm ci
+# A new dev volume inherits this stamp alongside the Linux dependencies.
+RUN npm ci && sha256sum package.json package-lock.json > node_modules/.byh-manifests.sha256
 
 # Copy Next.js application files
 COPY --chown=node:node byh_app/backyardhero /app/byh_app/

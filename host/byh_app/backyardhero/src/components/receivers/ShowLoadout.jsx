@@ -196,7 +196,7 @@ export default function ShowLoadout({ setCurrentTab, mobile = false }) {
       </div>
       {!mobile && actions}
     </header>
-    <LoadoutChecklist key={id + "/" + revision} revision={revision} showId={id} plan={plan} inventory={inventoryMap} />
+    <LoadoutChecklist key={id + "/" + revision} revision={revision} showId={id} name={stagedShow.name || "Show"} plan={plan} inventory={inventoryMap} />
     {mobile && <div className="mt-5">{actions}</div>}
     {!mobile && Object.keys(receivers).length > 0 && <SpatialLayout key={id} stagedShow={stagedShow} receivers={receivers} />}
   </div>;

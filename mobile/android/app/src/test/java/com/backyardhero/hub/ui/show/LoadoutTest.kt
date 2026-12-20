@@ -7,6 +7,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import com.backyardhero.hub.show.*
 import com.backyardhero.hub.ui.ComposeTestApplication
 import com.backyardhero.hub.ui.theme.ByhTheme
+import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -68,6 +69,24 @@ class LoadoutTest {
         val changed = Loadout(copy.swapZone("RX2", "RX7").first)
         assertEquals("RX7:4", changed.racks.single().links.single().address)
         assertEquals("RX7", changed.receivers.single().zone)
+    }
+
+    @Test fun helpersUseSharedKeysWithoutSendingTheSchedule() {
+        val data = Loadout(show)
+        val shared = HelperLoadout(data)
+        val checked = data.stages.flatten().toSet()
+        val payload = shared.create(show, checked, "skyblue", 3, 2)
+        val keys = payload.getValue("checked").jsonArray.map { it.jsonPrimitive.content }
+        assertEquals(setOf("i0", "k0/0", "r0/0_0", "r0/l0", "c0/0"), keys.toSet())
+        assertEquals(checked, shared.toLocal(keys))
+        assertEquals(setOf("cRX2/4"), shared.toLocal(listOf("c0/0")))
+        val view = payload.getValue("plan").jsonObject
+        assertEquals(2, view.rows("receivers").single().rows("cues").single().rows("items").size)
+        assertFalse(view.toString().contains("timeMs"))
+        assertFalse(view.toString().contains("password"))
+        val legacy = show.copy(loadout = null)
+        val basic = HelperLoadout(Loadout(legacy)).create(legacy, emptySet(), "skyblue", 3, 2)
+        assertTrue(basic.getValue("plan").jsonObject.rows("inventory").isNotEmpty())
     }
 
     @Test fun stageRollupsIncludeEveryTaskAndReopenOnUndo() {

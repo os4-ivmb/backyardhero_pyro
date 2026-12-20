@@ -143,7 +143,7 @@ fun MainScreen(vm: AppViewModel) {
                             state.show?.takeIf { it.storeKey == key } ?: shows.firstOrNull { it.storeKey == key }
                         }
                         when {
-                            preview != null && !live -> CueSheet(preview, previewLoadout) { previewKey = null }
+                            preview != null && !live -> CueSheet(preview, previewLoadout, vm) { previewKey = null }
                             state.show != null -> ShowTab(vm) { previewLoadout = false; previewKey = it.storeKey }
                             else -> holder.SaveableStateProvider("library") {
                                 ShowLibrary(vm, connected) { show, loadout ->

@@ -2,6 +2,12 @@
 
 Open **Shows** before connecting a hub to import a host export, download a cloud copy, or review a plan. On the host, choose **Console → Export to app** and transfer the `.byh.json` file. A cloud download requires internet access and a build configured for the cloud builder. Saved shows can be reviewed offline.
 
+## Helper sessions
+
+With cloud support configured, open **Shows → Loadout → Create helper session**. Sign in with your Contributor Hub account, set a password, maximum number of helpers and timeout in hours, then start the session. Show the QR code or copy the link and give helpers the password separately. Helpers can use a phone browser without installing the app.
+
+The phone shares a snapshot of the checklist and its current progress. The person icon shows connected helpers. Reopen the QR code to invite more people. Use the refresh icon to download everyone’s current checks before the session ends. Later edits made on the phone stay local. The close icon ends access for all helpers. See [helper sessions and cloud hosting](../../host/byh_app/backyardhero/README.md#helper-sessions) for limits and deployment details.
+
 ## Mobile audit
 
 The Android app connects directly to the dongle. This comparison uses the host Console, Loadout, Receivers, Manual Fire and diagnostics views in this repository.

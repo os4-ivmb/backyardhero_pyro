@@ -1,23 +1,41 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { MdCloudDone, MdLogout } from "react-icons/md";
+import { MdCloudDone, MdCloudOff, MdLogout } from "react-icons/md";
 import { Button, Card, IconButton } from "@/design";
+import CloudSignInForm from "@/components/settings/CloudSignInForm";
 import useCloudSyncStore from "@/store/useCloudSyncStore";
 
 export default function CloudSyncButton() {
   const { status, refreshStatus } = useCloudSyncStore();
 
   useEffect(() => {
-    refreshStatus();
-    window.addEventListener("focus", refreshStatus);
-    return () => window.removeEventListener("focus", refreshStatus);
+    function check() {
+      if (!document.hidden) refreshStatus();
+    }
+    check();
+    const timer = window.setInterval(() => {
+      const { status } = useCloudSyncStore.getState();
+      if (!status || status.connected || status.unavailable) check();
+    }, 60000);
+    window.addEventListener("focus", check);
+    window.addEventListener("online", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", check);
+      window.removeEventListener("online", check);
+      document.removeEventListener("visibilitychange", check);
+    };
   }, [refreshStatus]);
 
-  if (!status?.connected) return null;
-  return <AccountMenu key={status.email} email={status.email} />;
+  if (!status?.connected && !status?.reauth && !status?.unavailable) return null;
+  return <AccountMenu key={status.email} status={status} />;
 }
 
-function AccountMenu({ email }) {
-  const { pending, logout } = useCloudSyncStore();
+function AccountMenu({ status }) {
+  const { pending, logout, refreshStatus } = useCloudSyncStore();
+  const { email, reauth, unavailable } = status;
+  const label = reauth ? "Cloud session expired. Sign in again" : unavailable ? "Cloud unavailable" :
+    email ? `Cloud connected as ${email}` : "Cloud connected";
   const [open, setOpen] = useState(false);
   const [error, setError] = useState(null);
   const container = useRef(null);
@@ -60,21 +78,28 @@ function AccountMenu({ email }) {
     >
       <IconButton
         ref={trigger}
-        label={email ? `Cloud connected as ${email}` : "Cloud connected"}
+        label={label}
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         onClick={() => setOpen(!open)}
-        className="aria-expanded:bg-surface-3"
+        className={reauth ? "!w-auto px-2 gap-1 bg-warn/10" : "aria-expanded:bg-surface-3"}
       >
-        <MdCloudDone className="text-xl text-ok" aria-hidden />
+        {status.connected ? <MdCloudDone className="text-xl text-ok" aria-hidden /> :
+          <MdCloudOff className="text-xl text-warn-fg" aria-hidden />}
+        {reauth && <span className="text-xs text-warn-fg font-medium">Sign in again</span>}
       </IconButton>
       {open && (
         <Card id={panelId} tone="raised" padding="sm"
-          className="absolute right-0 top-full mt-2 w-60 max-w-[90vw] space-y-3">
+          className="absolute right-0 top-full mt-2 w-72 max-w-[90vw] max-h-[80dvh] overflow-y-auto space-y-3">
           <div>
-            <div className="eyebrow">Cloud connected</div>
-            {email && <div className="mt-1 select-text break-words text-sm">{email}</div>}
+            <div className="eyebrow">{reauth ? "Contributor Hub" : unavailable ? "Cloud unavailable" : "Cloud connected"}</div>
+            {!reauth && email && <div className="mt-1 select-text break-words text-sm">{email}</div>}
           </div>
+          {reauth && <CloudSignInForm onSuccess={() => setOpen(false)} />}
+          {unavailable && <>
+            <p role="status" className="text-sm text-warn-fg">Couldn’t verify your cloud session. Your login is saved.</p>
+            <Button className="w-full" disabled={!!pending} onClick={refreshStatus}>Retry</Button>
+          </>}
           {error && <p role="alert" className="text-sm text-danger-fg">{error}</p>}
           <Button
             className="w-full"
@@ -83,7 +108,7 @@ function AccountMenu({ email }) {
             loading={pending === "logout"}
             onClick={handleLogout}
           >
-            Log out
+            {reauth ? "Forget account" : "Log out"}
           </Button>
         </Card>
       )}

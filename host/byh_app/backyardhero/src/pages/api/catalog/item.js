@@ -24,14 +24,12 @@ export default async function handler(req, res) {
     }
     if (post && req.query.feedback === "1") url.searchParams.set("feedback", "1");
     if (!post) url.searchParams.set("id", req.query.id);
-    const { libraryAccessToken } = await import("@/util/cloudSync/client");
-    const token = await libraryAccessToken();
-    const response = await fetch(url, {
+    const { withCloudAccess } = await import("@/util/cloudSync/client");
+    const response = await withCloudAccess(token => fetch(url, {
       method: req.method, redirect: "error", cache: "no-store", signal: AbortSignal.timeout(15000),
       headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
       body: post ? JSON.stringify(req.body) : undefined,
-    });
-    if (response.status === 401) return res.status(401).json({ error: "Sign in under Settings → Cloud." });
+    }));
     return res.status(response.status).json(await response.json());
   } catch (err) {
     if (err.status === 401) return res.status(401).json({ error: "Sign in under Settings → Cloud." });

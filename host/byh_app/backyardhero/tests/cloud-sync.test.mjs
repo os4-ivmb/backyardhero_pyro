@@ -58,3 +58,37 @@ test("logout cannot interrupt a push started in Settings", async (t) => {
   assert.deepEqual(getState().status, signedIn);
   assert.equal(getState().pending, null);
 });
+
+test("a status outage removes the green indicator without asking for credentials", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Offline"); });
+  setState({ status: signedIn });
+  await getState().refreshStatus();
+  assert.deepEqual(getState().status, { connected: false, unavailable: true, email: signedIn.email });
+  fetch.mock.mockImplementation(async () => Response.json(signedIn));
+  await getState().refreshStatus();
+  assert.deepEqual(getState().status, signedIn);
+  assert.equal(getState().statusError, null);
+});
+
+test("a rejected push immediately switches Settings and the icon to sign-in", async t => {
+  const expired = { connected: false, reauth: true, email: signedIn.email };
+  t.mock.method(globalThis, "fetch", async url => url.endsWith("/push")
+    ? Response.json({ error: "Session expired" }, { status: 401 }) : Response.json(expired));
+  setState({ status: signedIn });
+  await assert.rejects(getState().push(), /expired/);
+  assert.deepEqual(getState().status, expired);
+});
+
+test("a helper password failure leaves the organizer alone, an owner rejection rechecks the account", async t => {
+  const { sessionRequest } = await import("../src/util/loadoutSession/client.js");
+  const expired = { connected: false, reauth: true, email: signedIn.email };
+  const fetch = t.mock.method(globalThis, "fetch", async url => url.endsWith("/status")
+    ? Response.json(expired) : Response.json({ error: "Denied" }, { status: 401 }));
+  setState({ status: signedIn });
+  await assert.rejects(sessionRequest("join", {}), { status: 401 });
+  assert.deepEqual(getState().status, signedIn);
+  assert.equal(fetch.mock.callCount(), 1);
+  await assert.rejects(sessionRequest("create", {}), { status: 401 });
+  assert.deepEqual(getState().status, expired);
+  assert.equal(fetch.mock.callCount(), 3);
+});

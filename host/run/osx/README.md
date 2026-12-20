@@ -47,8 +47,10 @@ While `start-dev.sh` is running:
   `docker exec firework-system supervisorctl restart websock`
 - **Bridge (`host/tcp_serial_bridge/`)** -- Ctrl-C the launcher and
   re-run.
-- **Dockerfile / supervisord / package.json deps** -- Ctrl-C and
-  re-run; `docker compose up --build` will rebuild changed layers.
+- **Dockerfile / supervisord / npm dependencies** -- Ctrl-C and re-run
+  `./start-dev.sh`. The entrypoint refreshes the persistent Linux
+  `node_modules` volume when `package.json` or `package-lock.json` changes.
+  The first run with an older volume also refreshes it once.
 
 ## Cutting a new image for the Pi
 

@@ -1,6 +1,7 @@
 import { catalogRecordToInventoryPayload } from "../pyroImport.js";
 import { singleShotTiming } from "../singleShot.js";
 import { validateEffect, shellEntries } from "../simulation/effects.js";
+import { checkCloudAuth } from "../../store/useCloudSyncStore.js";
 import { catalogUrl, libraryItemUrl, PROFILE } from "../clientEnv.js";
 import { libraryId, readLibraryIndex, libraryFeedback } from "../pyroLibrary.js";
 import { parseMetadata, getSegments } from "../segments.js";
@@ -12,6 +13,7 @@ async function request(path, options) {
   const response = await fetch(path, { cache: "no-store", ...options });
   const data = await response.json().catch(() => null);
   if (response.status === 401) {
+    checkCloudAuth(response);
     throw new Error(PROFILE === "local" ? "Sign in under Settings → Cloud to import or share items." : "Sign in to the cloud again.");
   }
   if (!response.ok || !data) throw new Error(data?.error || "The Pyro Library is unavailable.");
@@ -37,7 +39,10 @@ export async function resolveLibraryItem(record) {
   return catalogRecordToInventoryPayload(item);
 }
 
-export const sendFeedback = (body, signal) => libraryFeedback(libraryItemUrl(), body, signal);
+export const sendFeedback = (body, signal) => libraryFeedback(libraryItemUrl(), body, signal).catch(error => {
+  checkCloudAuth(error);
+  throw error;
+});
 
 // Both inventory import and cue matching save before acknowledging a pull.
 // A failed acknowledgement must never trigger a second inventory insert.

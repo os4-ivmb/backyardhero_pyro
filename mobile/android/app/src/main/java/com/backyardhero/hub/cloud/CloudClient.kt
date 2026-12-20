@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.backyardhero.hub.BuildConfig
 import com.backyardhero.hub.show.loadoutInventoryIds
+import com.backyardhero.hub.net.int
 import com.backyardhero.hub.net.long
 import com.backyardhero.hub.net.str
 import kotlinx.coroutines.Dispatchers
@@ -48,13 +49,24 @@ data class CloudShowInfo(
 /** A downloaded show row, ready for ShowParser. */
 class CloudShowRow(val info: CloudShowInfo, val json: String)
 
-class CloudException(message: String) : Exception(message)
+class CloudException(message: String, val status: Int? = null) : Exception(message)
+
+internal data class HelperRoom(
+    val id: String,
+    val helpers: Int,
+    val maxHelpers: Int,
+    val minutesLeft: Long,
+    val link: String?,
+    val qr: String?,
+    val checked: List<String>?,
+)
 
 /**
  * The cloud builder account: the same Supabase project the builder at
  * cloud.backyard-hero.com/builder saves to. The phone signs in with the
  * account's email and password and reads `builder_shows` directly; row-level
- * security limits every read to the signed-in user. Nothing here writes.
+ * security limits every read to the signed-in user. Ephemeral loadouts use
+ * the cloud builder API separately and never write to the show tables.
  *
  * Cloud calls go out on the phone's default network. A hub joined from inside
  * the app doesn't replace it, so they keep working on mobile data; a hub AP
@@ -169,6 +181,33 @@ class CloudClient(context: Context) {
             related("builder_inventory?select=id,name,color,metadata&id=in.(${ids.joinToString(",")})")
         }
         CloudShowRow(info, JsonObject(row + mapOf("racks" to JsonArray(racks), "inventory" to JsonArray(inventory))).toString())
+    }
+
+    // Only send the short-lived access token to the cloud builder.
+    private val builder = http.newBuilder().followRedirects(false).build()
+
+    internal suspend fun helperSession(action: String, payload: JsonObject): HelperRoom = withContext(Dispatchers.IO) {
+        val (owner, token) = session()
+        val request = Request.Builder()
+            .url("https://cloud.backyard-hero.com/builder/api/loadout-session")
+            .header("Authorization", "Bearer $token")
+            .post(JsonObject(payload + ("action" to JsonPrimitive(action))).toString().toRequestBody(JSON))
+            .build()
+        val res = try {
+            builder.newCall(request).execute().use { Reply(it.code, it.body?.string().orEmpty()) }
+        } catch (_: IOException) {
+            throw CloudException("Can't reach the helper session. Check your connection.")
+        }
+        if (_account.value?.userId != owner) throw CloudException("Cloud account changed.")
+        val data = res.obj()
+        if (!res.ok) throw CloudException(data?.str("error") ?: if (res.code == 413) "Loadout exceeds 2 MB."
+            else "Could not update the session (HTTP ${res.code}).", res.code)
+        fun invalid(): Nothing = throw CloudException("Unexpected reply from the cloud")
+        val id = data?.str("id") ?: invalid()
+        val remaining = (data.long("expiresAt") ?: invalid()) - (data.long("now") ?: invalid())
+        HelperRoom(id, data.int("helpers") ?: invalid(), data.int("maxHelpers") ?: invalid(),
+            (remaining + 59999) / 60000, data.str("link"), data.str("qr"),
+            (data["checked"] as? JsonArray)?.map { (it as? JsonPrimitive)?.content ?: invalid() })
     }
 
     private fun infoOf(o: JsonObject): CloudShowInfo? {

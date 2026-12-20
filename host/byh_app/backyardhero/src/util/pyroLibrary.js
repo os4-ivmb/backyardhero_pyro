@@ -31,6 +31,6 @@ export async function libraryFeedback(endpoint, body, signal = AbortSignal.timeo
     body: JSON.stringify(body), signal,
   });
   const data = await res.json().catch(() => null);
-  if (!res.ok || !data) throw new Error(data?.error || "Library feedback is unavailable.");
+  if (!res.ok || !data) throw Object.assign(new Error(data?.error || "Library feedback is unavailable."), { status: res.status });
   return data;
 }

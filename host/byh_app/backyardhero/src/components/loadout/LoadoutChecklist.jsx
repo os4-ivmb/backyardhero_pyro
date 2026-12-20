@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { MdCheck, MdCheckCircle, MdExpandMore, MdRestartAlt } from "react-icons/md";
+import { age } from "@/util/loadoutSession/client";
+import HelperSession from "./HelperSession";
 import { Button, Modal, cn } from "@/design";
 import { asyncConfirm } from "@/components/common/AsyncPrompt";
 import { address, checklist, connectionLabel, position, rowConnections, shellLabel, totalUnits } from "@/util/loadout";
@@ -9,6 +11,29 @@ const columns = "grid md:grid-cols-2 bg-surface-1 [&>*]:border-border-subtle [&>
 const hint = "text-sm text-fg-secondary";
 const secondary = "text-xs leading-relaxed text-fg-secondary";
 const title = "font-semibold text-base text-fg-primary";
+
+const Attribution = createContext(null);
+
+// Only attribution labels need to update every second. Keep the rack
+// grid, receiver search and inventory outside the clock's render loop.
+function LiveLabels({ checks, clockOffset, children }) {
+  const [now, setNow] = useState(Date.now);
+  const active = !!checks;
+  useEffect(() => {
+    if (!active) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+  return <Attribution.Provider value={checks && { checks, now: now + clockOffset }}>{children}</Attribution.Provider>;
+}
+
+function CheckedBy({ task }) {
+  const live = useContext(Attribution);
+  const check = live?.checks[task];
+  return check && <span className="block text-xs text-ok-fg [overflow-wrap:anywhere]">
+    {check.name} · {age(live.now - check.at)}
+  </span>;
+}
 
 function Mark({ done }) {
   return <span aria-hidden className={cn("shrink-0 grid place-items-center w-5 h-5 rounded border",
@@ -51,7 +76,7 @@ function useTap(onDouble, onSingle) {
   };
 }
 
-function CheckRow({ done, toggle, name, detail, qty, image, color, code }) {
+function CheckRow({ task, done, toggle, name, detail, qty, image, color, code }) {
   return <button type="button" role="checkbox" aria-checked={done} onClick={toggle}
     className={cn("flex gap-3 items-center w-full text-left px-3 sm:px-4 py-3 min-h-14 hover:bg-surface-2",
       done && "bg-ok-bg/50")}>
@@ -61,6 +86,7 @@ function CheckRow({ done, toggle, name, detail, qty, image, color, code }) {
     <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
       <span className="block font-medium">{name}</span>
       {detail && <span className={cn("block mt-0.5", secondary)}>{detail}</span>}
+      {done && <CheckedBy task={task} />}
     </span>
     {qty && <span className="font-mono text-base font-semibold shrink-0">×{qty}</span>}
   </button>;
@@ -85,7 +111,7 @@ function ShellInventory({ plan, tasks, checks, toggle }) {
       </header>
       <div className={columns}>{kit.shells.map((shell, j) => {
         const key = tasks.kits[i][j];
-        return <CheckRow key={key} code={shellLabel(shell.number)} color={kit.color}
+        return <CheckRow key={key} task={key} code={shellLabel(shell.number)} color={kit.color}
           name={shell.description || (shell.number == null ? "Any shell" : "Shell " + shell.number)}
           qty={shell.qty} done={checks.has(key)} toggle={() => toggle(key)} />;
       })}</div>
@@ -93,7 +119,7 @@ function ShellInventory({ plan, tasks, checks, toggle }) {
   </div>;
 }
 
-function GridCell({ cell, kit, links, done, onOpen, toggle }) {
+function GridCell({ task, cell, kit, links, done, onOpen, toggle }) {
   const tap = useTap(toggle, onOpen);
   return <button type="button" onClick={tap} aria-pressed={done} aria-label={[
     position(cell.pos), kit.name, shellLabel(cell.number), links.map(address).join(", "), done ? "Loaded" : "Unloaded",
@@ -106,6 +132,7 @@ function GridCell({ cell, kit, links, done, onOpen, toggle }) {
     </span>
     <span className="font-medium text-xs sm:text-sm leading-tight">{kit.name}</span>
     <strong className="font-mono text-sm sm:text-base">{shellLabel(cell.number)}</strong>
+    {done && <CheckedBy task={task} />}
   </button>;
 }
 
@@ -194,6 +221,7 @@ function Rack({ rack, plan, keys, checks, toggle }) {
                   style={{ gridColumn: (first + 1) + " / " + (last + 2) }}>
                   <Mark done={done} /><strong className="font-mono">{address(link)}</strong>
                   <span>{[link.title, link.length].filter(Boolean).join(" · ")}</span>
+                  {done && <CheckedBy task={task} />}
                 </button>;
               })}
             </div>}
@@ -208,6 +236,7 @@ function Rack({ rack, plan, keys, checks, toggle }) {
       </Button>}>
       <div className="space-y-3 [overflow-wrap:anywhere]">
         <KitLabel kit={active.kit} />
+        <CheckedBy task={active.task} />
         <strong className="block">{shellLabel(active.cell.number)} {active.kit.shells.find(s => s.number === active.cell.number)?.description}</strong>
         {active.links.map((link, i) => <div key={i}>
           <p>{connectionLabel(link)}</p>
@@ -219,7 +248,7 @@ function Rack({ rack, plan, keys, checks, toggle }) {
   </section>;
 }
 
-function CueRow({ cue, done, toggle, inventory }) {
+function CueRow({ task, cue, done, toggle, inventory }) {
   const tap = useTap(toggle);
   return <div className={cn("flex items-center gap-2 touch-manipulation select-none", done && "bg-ok-bg/50")}>
     <button type="button" className="flex-1 flex items-center text-left min-w-0 gap-3 px-3 sm:px-4 py-3" onClick={tap} aria-pressed={done}>
@@ -232,6 +261,7 @@ function CueRow({ cue, done, toggle, inventory }) {
             <span className={secondary}>{item.detail}</span>
           </span>
         </span>)}
+        {done && <CheckedBy task={task} />}
       </span>
     </button>
     <button type="button" className="w-12 h-12 grid place-items-center" role="checkbox" aria-checked={done}
@@ -269,7 +299,7 @@ function Receivers({ plan, tasks, checks, toggle, inventory }) {
         </button>
         {expanded && <>
           <p className={cn(secondary, "p-3")}>Double-tap a cue or tap its checkbox to check or undo.</p>
-          <div className={columns}>{receiver.cues.map((cue, j) => matches[i][j] && <CueRow key={keys[j]} cue={cue}
+          <div className={columns}>{receiver.cues.map((cue, j) => matches[i][j] && <CueRow key={keys[j]} task={keys[j]} cue={cue}
             done={checks.has(keys[j])} toggle={() => toggle(keys[j])} inventory={inventory} />)}</div>
         </>}
       </section>;
@@ -286,17 +316,10 @@ function readProgress(key, revision) {
   return new Set();
 }
 
-export default function LoadoutChecklist({ plan, inventory, showId, revision }) {
-  const tabs = useRef(null);
-  const [stage, setStage] = useState(0);
-  function top() {
-    const main = tabs.current.closest("main");
-    if (main) main.scrollTop = 0;
-  }
-  const [rack, setRack] = useState(-1);
-  const tasks = useMemo(() => checklist(plan), [plan]);
+export default function LoadoutChecklist({ plan, inventory, showId, revision, name }) {
   const storage = "byh.loadout.v1." + showId;
-  const [checks, setChecks] = useState(() => readProgress(storage, revision));
+  const [checks, setChecks] = useState(() => new Set());
+  useEffect(() => { setChecks(readProgress(storage, revision)); }, [storage, revision]);
   const [temporary, setTemporary] = useState(false);
   function save(next) {
     setChecks(next);
@@ -310,13 +333,35 @@ export default function LoadoutChecklist({ plan, inventory, showId, revision }) 
     if (!next.delete(key)) next.add(key);
     save(next);
   }
+  return <>
+    <HelperSession {...{ plan, showId, revision, name, checks, save }} />
+    <ChecklistView {...{ plan, inventory, checks, toggle }} />
+    <div className="flex justify-between items-center gap-2 mt-4">
+      <span className={secondary}>{temporary ? "Storage unavailable. Checks last until you leave this view." : "Checks are saved on this device."}</span>
+      <Button size="sm" variant="ghost" leading={<MdRestartAlt />} disabled={!checks.size}
+        onClick={async () => { if (await asyncConfirm("Clear all checks for this show on this device?")) save(new Set()); }}>
+        Reset checks
+      </Button>
+    </div>
+  </>;
+}
+
+export function ChecklistView({ plan, inventory = {}, checks, toggle, attribution, clockOffset = 0 }) {
+  const tabs = useRef(null);
+  const [stage, setStage] = useState(0);
+  function top() {
+    const main = tabs.current.closest("main");
+    if (main) main.scrollTop = 0;
+  }
+  const [rack, setRack] = useState(-1);
+  const tasks = useMemo(() => checklist(plan), [plan]);
   const common = { plan, tasks, checks, toggle, inventory };
   const stages = ["Inventory", "Racks", "Receivers"];
   const keys = tasks.stages[stage];
   const subTabs = [{ name: "Shell inventory", keys: tasks.kits.flat() },
     ...plan.racks.map((r, i) => ({ name: r.name, keys: tasks.racks[i] }))];
   const subTasks = subTabs[rack + 1].keys;
-  return <>
+  return <LiveLabels checks={attribution} clockOffset={clockOffset}>
     <div ref={tabs} className="sticky top-0 z-10 bg-surface-base pt-2">
       <div className="grid grid-cols-3 border-b border-border-subtle">
         {stages.map((label, i) => <button type="button" key={label} aria-pressed={stage === i}
@@ -340,18 +385,11 @@ export default function LoadoutChecklist({ plan, inventory, showId, revision }) 
       <span className={hint}>{(stage === 1 ? subTasks : keys).filter(k => !checks.has(k)).length} remaining</span>
     </div>
     {stage === 0 && (plan.inventory.length ? <div className={cn(columns, "border border-border-subtle rounded-md overflow-hidden")}>
-      {plan.inventory.map((item, i) => <CheckRow key={i} {...item} image={inventory[item.itemId]?.image}
+      {plan.inventory.map((item, i) => <CheckRow key={i} task={keys[i]} {...item} image={inventory[item.itemId]?.image}
         done={checks.has(keys[i])} toggle={() => toggle(keys[i])} />)}
     </div> : <Empty>No items to pack.</Empty>)}
     {stage === 1 && (rack < 0 ? <ShellInventory {...common} /> :
       <Rack key={rack} {...common} rack={plan.racks[rack]} keys={tasks.racks[rack]} />)}
     {stage === 2 && <Receivers {...common} />}
-    <div className="flex justify-between items-center gap-2 mt-4">
-      <span className={secondary}>{temporary ? "Storage unavailable. Checks last until you leave this view." : "Checks are saved on this device."}</span>
-      <Button size="sm" variant="ghost" leading={<MdRestartAlt />} disabled={!checks.size}
-        onClick={async () => { if (await asyncConfirm("Clear all checks for this show on this device?")) save(new Set()); }}>
-        Reset checks
-      </Button>
-    </div>
-  </>;
+  </LiveLabels>;
 }

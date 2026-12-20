@@ -10,9 +10,29 @@ Stage a show, then open **Loadout**. Desktop, mobile web and the Android show li
 2. **Racks** starts with the shell inventory by kit. Check each number after picking the quantity shown. Open a rack for its assigned positions. Tap a cell for details or double-tap to toggle it. A solid dot starts a run and hollow dots mark the other linked cells. A line passing through a blank cell has no dot there. Check the connection on the grid under the run.
 3. **Receivers** groups assigned cues by receiver. Check the row after reviewing every item sharing that output. Double-tap the row or use its checkbox.
 
-Progress is local to each device and separate from playback and hardware status. Use **Reset checks** before repeating the same show. **Print** and **Export PDF** produce a fresh blank checklist of all stages on Letter or A4, even when a different tab is selected. **Wire Labels** and **Spatial layout** remain separate desktop tools.
+By default, progress is local to each device and separate from playback and hardware status. Use **Reset checks** before repeating the same show. **Print** and **Export PDF** produce a fresh blank checklist of all stages on Letter or A4, even when a different tab is selected. **Wire Labels** and **Spatial layout** remain separate desktop tools.
 
 The [COBRA Show Creator reports](https://help.cobrafiringsystems.com/hc/en-us/articles/5782975707291-COBRA-Show-Creator-Version-1-4-0-Release-Notes) distinguish product picking from cue assignments. [Finale 3D rack diagrams](https://finale3d.com/documentation/rack-layout-diagrams-basic-instructions/) also support rack-specific sheets. These informed the stage order and keeping each diagram together when space permits.
+
+### Helper sessions
+
+In **Loadout**, choose **Create helper session** and sign in to the Contributor Hub if prompted. Pick a session password (6–128 characters), a limit of 1–50 concurrent helpers and a duration of 1–24 whole hours. The defaults are 8 helpers and 4 hours. **Start session** shares the current checklist, including existing checks labeled **Host**. Use **Share** to show the QR code again or copy the link. Give helpers the password separately.
+
+Helpers open the link on a phone, enter a distinct name and the session password, and use the same three tabs. They can check and undo items and see each other’s names and elapsed times. Anyone with the link and password can join while there is space. **Leave** frees a place immediately. A disconnected helper’s place expires after a minute without contact.
+
+The organizer sees the helper count and remaining time. Local edits after creation stay on the device. Use **Refresh** before closing or expiry to bring the shared checks back to this copy of the show. If the plan changes, create a new session to avoid applying checks to different items. **Close session** ends access for everyone. Helpers receive checklist display data only and have no access to playback or hardware controls.
+
+### Hosting helper sessions
+
+Deploy the cloud profile of this builder on the Contributor Hub before distributing the updated clients. It serves `/builder/helpers/<id>` and `/builder/api/loadout-session` on the existing cloud origin. The local app proxies organizer requests using its saved cloud sign-in. Android uses its cloud account directly. The cloud builder verifies both bearer tokens and same-origin account sessions with Supabase. No database migration is needed.
+
+The current deployment runs one builder process. It keeps sessions in memory and discards them on close, timeout or process restart. Avoid restarting the service during active sessions. Multiple instances would require a shared session store and notification channel. The API accepts up to 2 MB and 10,000 tasks per loadout, with at most five simultaneous sessions per account and 100 per process.
+
+For development, set `BYH_HELPER_ORIGIN` on both builder profiles to the cloud origin without `/builder`. The default is `https://cloud.backyard-hero.com`. HTTP is supported only for loopback testing. Both profiles must use the same Supabase project.
+
+## Device cloud sign-in
+
+On desktop and mobile web, **Settings → Cloud** and the cloud icon use the same device account. The app checks the session on focus, when the network returns, and once a minute while visible. It renews expiring tokens automatically. If the login expires, choose **Sign in again** in the top bar. You can reconnect without logging out. **Cloud unavailable** means the app couldn’t verify the login. It keeps the saved credentials and retries automatically.
 
 ## Getting Started
 

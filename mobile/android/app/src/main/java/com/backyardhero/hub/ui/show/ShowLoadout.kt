@@ -40,6 +40,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.backyardhero.hub.AppViewModel
 import com.backyardhero.hub.show.*
 import com.backyardhero.hub.ui.theme.ByhColors
 import kotlinx.coroutines.Dispatchers
@@ -93,7 +94,7 @@ private fun Heading(label: String, keys: List<String>, checked: Set<String>, exp
 }
 
 @Composable
-internal fun ShowLoadout(show: Show, sheet: CueSheetIndex) {
+internal fun ShowLoadout(show: Show, sheet: CueSheetIndex, vm: AppViewModel?) {
     val context = LocalContext.current
     val cols = if (LocalConfiguration.current.screenWidthDp >= 640) 2 else 1
     val prefs = remember { context.getSharedPreferences("show-loadout", Context.MODE_PRIVATE) }
@@ -121,6 +122,9 @@ internal fun ShowLoadout(show: Show, sheet: CueSheetIndex) {
     }
     val toggle: (String) -> Unit = { save(if (it in checked) checked - it else checked + it) }
     Column(Modifier.fillMaxSize()) {
+        if (vm != null && vm.cloud.configured) {
+            HelperSession(vm, show, data, revision, checked, ::save)
+        }
         TabRow(selectedTabIndex = stage, containerColor = ByhColors.Surface) {
             listOf("Inventory", "Racks", "Receivers").forEachIndexed { i, label ->
                 Tab(selected = stage == i, onClick = { stage = i }, unselectedContentColor = ByhColors.TextDim, modifier = Modifier.heightIn(min = 60.dp)) {

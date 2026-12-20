@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.backyardhero.hub.AppViewModel
 import com.backyardhero.hub.show.Show
 import com.backyardhero.hub.show.ShowCue
 import com.backyardhero.hub.show.StepFireMode
@@ -100,7 +101,7 @@ internal class CueSheetIndex(private val show: Show) {
 }
 
 @Composable
-fun CueSheet(show: Show, initialLoadout: Boolean = false, onBack: () -> Unit) {
+fun CueSheet(show: Show, initialLoadout: Boolean = false, vm: AppViewModel? = null, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
     var loadout by rememberSaveable(show.storeKey) { mutableStateOf(initialLoadout) }
     var query by rememberSaveable(show.storeKey) { mutableStateOf("") }
@@ -124,7 +125,7 @@ fun CueSheet(show: Show, initialLoadout: Boolean = false, onBack: () -> Unit) {
         if (sheet == null) {
             CircularProgressIndicator(Modifier.padding(16.dp))
         } else if (loadout) {
-            ShowLoadout(show, sheet)
+            ShowLoadout(show, sheet, vm)
         } else key(loadout) {
             val list = rememberLazyListState()
             var folded by remember { mutableStateOf(emptySet<Int>()) }

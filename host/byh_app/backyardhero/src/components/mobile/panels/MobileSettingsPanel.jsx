@@ -1,7 +1,7 @@
 import SimulationSettings from "@/components/settings/SimulationSettings";
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  MdOutlineSettingsRemote, MdOutlineBugReport, MdOutlineRocketLaunch,
+  MdOutlineCloudSync, MdOutlineSettingsRemote, MdOutlineBugReport, MdOutlineRocketLaunch,
   MdOutlineRouter, MdOutlineWifi, MdStorage, MdArrowBack, MdUsb,
 } from "react-icons/md";
 
@@ -21,6 +21,7 @@ import ReceiverConfigSettings from "../../settings/ReceiverConfigSettings";
 import DefaultLocationSettings from "../../settings/DefaultLocationSettings";
 import AccessPointSettings from "../../settings/AccessPointSettings";
 import UpdateSettings from "../../settings/UpdateSettings";
+import CloudSyncPanel from "../../settings/CloudSyncPanel";
 import DataSettings from "../../settings/DataSettings";
 
 // ---------------------------------------------------------------------------
@@ -67,6 +68,13 @@ const SECTIONS = [
     description: "WiFi access point + system update.",
     icon: <MdOutlineWifi />,
     visible: (host) => !!host?.is_raspberry_pi,
+  },
+  {
+    key: "cloud",
+    label: "Cloud",
+    description: "Sign in and sync this device with the cloud editor.",
+    icon: <MdOutlineCloudSync />,
+    visible: (_, caps) => caps?.hardware === true,
   },
   {
     key: "data",
@@ -182,6 +190,7 @@ const SECTION_RENDERERS = {
   receivers: ReceiversSection,
   flash: FlashSection,
   network: NetworkSection,
+  cloud: CloudSyncPanel,
   data: DataSection,
   debug: DebugSection,
   show: ShowSection,

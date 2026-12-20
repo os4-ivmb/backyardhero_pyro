@@ -7,6 +7,7 @@ import {
 } from "react-icons/md";
 
 import { Button, Card } from "@/design";
+import CloudSignInForm from "./CloudSignInForm";
 import useCloudSyncStore from "@/store/useCloudSyncStore";
 
 // Cloud Sync (Cloud Builder plan §6). On-device panel that signs the operator
@@ -54,9 +55,7 @@ function EntityResult({ label, stats }) {
 }
 
 export default function CloudSyncPanel() {
-  const { status, statusError, pending, refreshStatus, login, logout, push } = useCloudSyncStore();
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
+  const { status, statusError, pending, refreshStatus, logout, push } = useCloudSyncStore();
   const [error, setError] = useState(null);
   const [message, setMessage] = useState(null);
   const [report, setReport] = useState(null);
@@ -73,20 +72,6 @@ export default function CloudSyncPanel() {
       setReport(null);
     }
   }, [status?.connected]);
-
-  const handleSignIn = async (e) => {
-    e.preventDefault();
-    setError(null);
-    setMessage(null);
-    try {
-      const data = await login(email, password);
-      setEmail("");
-      setPassword("");
-      setMessage(`Connected as ${data.email}.`);
-    } catch (err) {
-      setError(err.message);
-    }
-  };
 
   const handleSignOut = async () => {
     setError(null);
@@ -142,11 +127,11 @@ export default function CloudSyncPanel() {
         </div>
       ) : null}
 
-      {status?.connected ? (
+      {status?.connected || status?.unavailable ? (
         <Card padding="md" tone="inset" className="flex flex-col gap-3">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <div className="eyebrow mb-1">Connected</div>
+              <div className="eyebrow mb-1">{status.unavailable ? "Cloud unavailable" : "Connected"}</div>
               <div className="text-sm text-fg-primary font-medium">
                 {status.email}
               </div>
@@ -162,7 +147,12 @@ export default function CloudSyncPanel() {
             </Button>
           </div>
 
-          <Button
+          {status.unavailable ? (
+            <div className="space-y-2">
+              <p className="text-sm text-warn-fg">Couldn’t verify your cloud session. Your login is saved.</p>
+              <Button onClick={refreshStatus} disabled={!!pending}>Retry</Button>
+            </div>
+          ) : <Button
             variant="primary"
             leading={<MdCloudUpload />}
             onClick={handlePush}
@@ -171,7 +161,7 @@ export default function CloudSyncPanel() {
             className="self-start"
           >
             Push to cloud
-          </Button>
+          </Button>}
 
           {report ? (
             <div className="border-t border-border-subtle pt-2">
@@ -190,39 +180,8 @@ export default function CloudSyncPanel() {
         </Card>
       ) : status ? (
         <Card padding="md" tone="inset">
-          <form onSubmit={handleSignIn} className="flex flex-col gap-3">
-            <div className="eyebrow">Sign in to your cloud account</div>
-            <label className="flex flex-col gap-1 text-sm">
-              <span className="text-fg-secondary">Email</span>
-              <input
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                autoComplete="username"
-                required
-                className="px-3 h-10 bg-bg-base border border-border-subtle rounded-sm text-fg-primary"
-              />
-            </label>
-            <label className="flex flex-col gap-1 text-sm">
-              <span className="text-fg-secondary">Password</span>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                autoComplete="current-password"
-                required
-                className="px-3 h-10 bg-bg-base border border-border-subtle rounded-sm text-fg-primary"
-              />
-            </label>
-            <Button
-              type="submit"
-              variant="primary"
-              loading={pending === "login"}
-              className="self-start"
-            >
-              Connect
-            </Button>
-          </form>
+          <div className="eyebrow mb-3">Sign in to your cloud account</div>
+          <CloudSignInForm onSuccess={account => setMessage(`Connected as ${account.email}.`)} />
         </Card>
       ) : null}
     </div>

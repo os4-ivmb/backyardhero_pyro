@@ -5,6 +5,22 @@
 # `user=node` directives).
 set -e
 
+# Docker seeds node_modules from the image only when the volume is empty.
+# Reconcile an older dev volume with the bind-mounted source before Next
+# starts. The rebuilt image already has the npm and native binary caches.
+if [ "${NODE_ENV:-}" = development ]; then
+  (
+    cd /app/byh_app
+    if ! sha256sum --check --status node_modules/.byh-manifests.sha256 2>/dev/null; then
+      echo "Refreshing development dependencies from package-lock.json..."
+      runuser -u node -- sh -ec '
+        npm ci --include=dev --prefer-offline --no-audit --no-fund
+        sha256sum package.json package-lock.json > node_modules/.byh-manifests.sha256
+      '
+    fi
+  )
+fi
+
 # Ensure the runtime directories exist. Several of these are bind-mounted
 # from the host and arrive owned by root, so we (root) create + chown them
 # before dropping privileges.

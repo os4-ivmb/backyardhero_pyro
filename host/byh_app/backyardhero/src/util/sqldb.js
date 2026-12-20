@@ -34,7 +34,10 @@ export function getDb() {
   if (_db) return _db;
   _db = new Database(
     DB_PATH,
-    process.env.NODE_ENV === 'production' ? {} : { verbose: console.log },
+    process.env.NODE_ENV === 'production' ? {} : {
+      // SQLite expands bound parameters, including tokens from automatic renewal.
+      verbose: sql => { if (!/cloud_sync_account/i.test(sql)) console.log(sql); },
+    },
   );
   _db.pragma('busy_timeout = 5000');
   if (process.env.BYH_SQLITE_WAL !== '0') {

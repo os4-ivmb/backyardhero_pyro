@@ -5,10 +5,10 @@
 // and mint a fresh access token per push. RLS on the builder_* tables then
 // scopes every upsert to that user — identical enforcement to the cloud editor.
 //
-// Only imported by /api/sync/* routes, which are gated to the local profile.
+// Used by the sync, library and helper routes in the local profile only.
 
 import { createClient } from '@supabase/supabase-js';
-import { getAccount, saveAccount, clearAccount } from './state';
+import { getAccount, saveAccount, clearAccount } from '@/util/cloudSync/state';
 
 // The device pushes to the same Supabase project the cloud editor uses.
 //
@@ -51,6 +51,10 @@ function newClient() {
   }
   return createClient(url, anonKey, {
     auth: { persistSession: false, autoRefreshToken: false },
+    global: { fetch: (url, options) => fetch(url, {
+      ...options, cache: 'no-store',
+      ...(String(url).includes('/auth/v1/') && { signal: AbortSignal.timeout(10000) }),
+    }) },
   });
 }
 
@@ -65,85 +69,131 @@ export async function signIn(email, password) {
     e.status = 401;
     throw e;
   }
-  const { url } = getCloudConfig();
-  saveAccount({
-    email: data.user?.email || email,
-    url,
-    refresh_token: data.session.refresh_token,
-    access_token: data.session.access_token,
-    expires_at: data.session.expires_at,
+  const account = remember(data, email);
+  return { email: account.email };
+}
+
+// Next can bundle each API route separately. Share the in-flight rotation
+// across status, push, library imports and helper polling on this device.
+const pending = globalThis.byhCloudSync ??= {};
+
+function oncePerSession(key, account, operation) {
+  if (pending[key]?.token === account.refresh_token) return pending[key].promise;
+  const promise = operation(account).finally(() => {
+    if (pending[key]?.promise === promise) delete pending[key];
   });
-  return { email: data.user?.email || email };
+  pending[key] = { token: account.refresh_token, promise };
+  return promise;
+}
+
+function remember(data, email) {
+  const { access_token, refresh_token, expires_at } = data.session;
+  const account = {
+    email: data.user?.email || email, url: getCloudConfig().url,
+    access_token, refresh_token, expires_at,
+  };
+  saveAccount(account);
+  return account;
 }
 
 export function signOut() {
   clearAccount();
 }
 
-export function getStatus() {
-  const acct = getAccount();
+function authError(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+
+function requireAccount() {
+  const account = getAccount();
+  if (!account?.refresh_token || account.url !== getCloudConfig().url) {
+    throw authError(401, 'Sign in under Settings → Cloud.');
+  }
+  return account;
+}
+
+function stillCurrent(account) {
+  return getAccount()?.refresh_token === account.refresh_token;
+}
+
+function rejected(error) {
+  return [400, 401, 403].includes(error?.status);
+}
+
+function expired(account) {
+  // Keep the email for a direct sign-in prompt across restarts. A late
+  // rejection must never erase a new login or undo an explicit logout.
+  if (stillCurrent(account)) saveAccount({ email: account.email, url: account.url });
+  throw authError(401, 'Cloud session expired. Sign in again.');
+}
+
+function needsRefresh(account) {
+  return !account.access_token || !(account.expires_at > Date.now() / 1000 + 60);
+}
+
+async function rotate(account) {
+  const sb = newClient();
+  const { data, error } = await sb.auth.refreshSession({ refresh_token: account.refresh_token });
+  if (!stillCurrent(account)) throw authError(409, 'Cloud account changed. Try again.');
+  if (rejected(error)) expired(account);
+  if (error || !data?.user?.id || !data.session?.refresh_token || !data.session.access_token) {
+    throw authError(503, 'Could not verify your cloud session. Check your connection and retry.');
+  }
+  // refreshSession also installs the session on this Supabase client for push.
+  return { sb, userId: data.user.id, account: remember(data, account.email) };
+}
+
+function refresh(account) {
+  return oncePerSession('refresh', account, rotate);
+}
+
+export async function getAuthedClient() {
+  const { sb, userId, account } = await refresh(requireAccount());
+  return { sb, userId, email: account.email };
+}
+
+async function verify(account) {
+  if (!needsRefresh(account)) {
+    const { data, error } = await newClient().auth.getUser(account.access_token);
+    if (!stillCurrent(account)) return;
+    if (!error && data?.user?.id) return;
+    if (!rejected(error)) throw authError(503, 'Could not verify your cloud session.');
+  }
+  await refresh(account);
+}
+
+export async function getStatus() {
+  const account = getAccount();
+  const { url } = getCloudConfig();
+  let unavailable = false;
+  if (account?.refresh_token && account.url === url) {
+    try {
+      await oncePerSession('check', account, verify);
+    } catch {
+      // A timeout, rate limit or service outage says nothing about whether
+      // the stored credentials are valid. Keep them for the next check.
+      unavailable = stillCurrent(account);
+    }
+  }
+  const current = getAccount();
+  const reauth = !!current && (!current.refresh_token || current.url !== url);
   return {
-    configured: isConfigured(),
-    connected: !!acct?.refresh_token,
-    email: acct?.email || null,
+    configured: isConfigured(), email: current?.email || null,
+    connected: !!current && !reauth && !unavailable, reauth, unavailable,
   };
 }
 
-/**
- * Return an authenticated client (and the user's id/email) by refreshing the
- * stored session. refreshSession both validates and rotates the refresh token,
- * so this transparently handles expiry. Throws { status: 401 } when there is no
- * stored session or the refresh is rejected (e.g. password changed / revoked).
- */
-export async function getAuthedClient() {
-  const acct = getAccount();
-  if (!acct?.refresh_token) {
-    const e = new Error('Not connected to the cloud. Sign in first.');
-    e.status = 401;
-    throw e;
+// Only authenticated organizer/library requests use this path. Retry a
+// rejected cached token once, never a timeout or a failed guest password.
+export async function withCloudAccess(send) {
+  let account = requireAccount();
+  const cached = !needsRefresh(account);
+  if (!cached) account = (await refresh(account)).account;
+  let response = await send(account.access_token);
+  if (response.status === 401 && cached && stillCurrent(account)) {
+    account = (await refresh(account)).account;
+    response = await send(account.access_token);
   }
-  const sb = newClient();
-  const { data, error } = await sb.auth.refreshSession({
-    refresh_token: acct.refresh_token,
-  });
-  if (error || !data?.session) {
-    const e = new Error('Cloud session expired. Sign in again.');
-    e.status = 401;
-    throw e;
-  }
-  // Do not restore a signed-out or replaced account after a slow refresh.
-  if (getAccount()?.refresh_token !== acct.refresh_token) {
-    throw Object.assign(new Error("Cloud session changed. Try again."), { status: 401 });
-  }
-  const { url } = getCloudConfig();
-  saveAccount({
-    email: data.user?.email || acct.email,
-    url,
-    refresh_token: data.session.refresh_token,
-    access_token: data.session.access_token,
-    expires_at: data.session.expires_at,
-  });
-  await sb.auth.setSession({
-    access_token: data.session.access_token,
-    refresh_token: data.session.refresh_token,
-  });
-  return { sb, userId: data.user?.id, email: data.user?.email || acct.email };
-}
-
-// Library requests are verified by the gateway. Reuse the current access
-// token and coalesce concurrent refreshes during multi-item imports.
-let pendingRefresh;
-export async function libraryAccessToken() {
-  const account = getAccount();
-  if (!account?.refresh_token || account.url !== getCloudConfig().url) {
-    throw Object.assign(new Error("Sign in under Settings → Cloud."), { status: 401 });
-  }
-  if (account.access_token && account.expires_at > Date.now() / 1000 + 60) return account.access_token;
-  pendingRefresh ??= getAuthedClient().finally(() => { pendingRefresh = null; });
-  await pendingRefresh;
-  const next = getAccount();
-  if (!next?.access_token || next.email !== account.email) {
-    throw Object.assign(new Error("Sign in under Settings → Cloud."), { status: 401 });
-  }
-  return next.access_token;
+  if (response.status === 401) expired(account);
+  return response;
 }
