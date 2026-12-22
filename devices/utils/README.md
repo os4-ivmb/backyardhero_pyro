@@ -30,6 +30,12 @@ mirrors `flash_receiver.py`: routine updates preserve that partition,
 base expansion board plugged in the omni boots as a base instead, which
 ignores its node ID.
 
+**Omni v12 boards require firmware v52 or later.** For a new v12 board use
+`devices/utils/flash_omni.py --full --board-version 12`. The standard Omni
+build includes both the v11 and v12 pin maps. From v52, a unit with neither
+a stored board revision nor a node ID waits on USB for `SETBOARD` or
+`SETID` with the PCB revision. See the [Omni guide](../byh_omni/GETTING_STARTED.md#board-v12-requires-omni-firmware-v52-or-later).
+
 ### Settings → Flash → Receiver over USB
 
 Connect the receiver to the computer or Pi running the host bridge. On an

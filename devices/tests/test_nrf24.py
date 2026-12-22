@@ -329,6 +329,8 @@ int main() {
             with self.subTest(name=name):
                 source = (ROOT / name / (name + ".ino")).read_text()
                 limits = "\n".join(re.findall(r"^#define OTA_\w+_MS .+", source, re.M))
+                # omni v53: STOP switches off cues that are already firing.
+                limits += "\n#include <cstring>\n#define STOP_ENDS_PULSES %d" % (name == "byh_omni")
                 run(limits + """
 #define DBG_PRINTLN(...)
 #define OTA_LOG(...)
@@ -337,7 +339,7 @@ uint32_t tick, fireStartTime[128], targetTimes[128];
 uint32_t millis() {return tick;}
 uint64_t getSynchronizedTime() {return tick;}
 int NUM_BOARDS=1, refreshes=0;
-bool noBoardsDetected, targetFiring[128], targetLoaded[128];
+bool noBoardsDetected, targetFiring[128], targetLoaded[128], fireChanged;
 bool isPlaying, isPaused, startReady, loadComplete;
 uint64_t showStartTime, showPauseTimeAcc, timePaused;
 int currentShowId, expectedTargets, beatFlashCount;
@@ -380,6 +382,11 @@ int main() {
   assert(isPlaying && showPauseTimeAcc==50);
   command(GENERIC_STOP); command(GENERIC_PAUSE); command(GENERIC_PLAY);
   assert(!isPlaying && !isPaused && !startReady && !showStartTime && !showPauseTimeAcc);
+  if (STOP_ENDS_PULSES) {
+    targetFiring[3]=true; refreshes=0;
+    command(GENERIC_STOP);
+    assert(!targetFiring[3] && refreshes==1);
+  }
   tick=UINT32_MAX-100;
   OtaBeginMessage begin{10,10,0,1};
   handleOtaBegin(&begin);

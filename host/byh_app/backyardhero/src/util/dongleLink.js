@@ -4,6 +4,17 @@
 
 export const DONGLE_LINK_USB = "usb";
 export const DONGLE_LINK_WIRELESS = "wireless";
+
+// Display only. An open header, idle switches and older firmware all lack
+// positive evidence of the switchless boot role.
+export function switchlessBaseStatus(fw, wsAlive) {
+  const sense = fw?.dongle_board_sense;
+  if (!wsAlive || !fw?.daemon_active || !fw.device_running || !fw.device_found ||
+      fw.dongle_board_type !== 1 || fw.settings?.rf?.link === DONGLE_LINK_WIRELESS ||
+      sense?.switchless_base !== true) return null;
+  return sense;
+}
+
 export const DEFAULT_HUB_HOST = "192.17.76.1";
 
 export const DONGLE_DEFAULTS = {

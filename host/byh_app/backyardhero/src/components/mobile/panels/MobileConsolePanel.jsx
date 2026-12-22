@@ -10,6 +10,7 @@ import { FiUpload, FiX, FiAlertCircle, FiChevronDown } from "react-icons/fi";
 import useAppStore from "@/store/useAppStore";
 import { isLmtOnline } from "@/store/useStateAppStore";
 import useAppMode from "@/design/useAppMode";
+import BaseSwitchStatus from "@/components/console/BaseSwitchStatus";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
 import { Card, Button, Badge, Section, cn } from "@/design";
 import { protoStatusBadge, protoStatusLabel } from "@/util/protoStatus";
@@ -270,9 +271,13 @@ function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFir
         icon: aborted
           ? <FaTriangleExclamation aria-hidden />
           : <FaCircleCheck aria-hidden />,
-        hint: startSwActive
-          ? "Cycle the start switch off to run again."
-          : "Run again, or unload.",
+        hint: aborted
+          ? (startSwActive
+            ? "Turn the start switch off, then unload and reload."
+            : "Unload and reload before running it.")
+          : startSwActive
+            ? "Cycle the start switch off to run again."
+            : "Run again, or unload.",
       };
     }
     if (waitingClientStart && dstc) return {
@@ -516,6 +521,7 @@ function MobileShowDetailsCard({ errors = [], protoHandlerStatus, show, timeCurs
               <CurrentlyFiring show={show} timeCursor={timeCursor} />
             ) : (
               <>
+                <BaseSwitchStatus />
                 {explainer ? (
                   <p className="text-fg-secondary leading-relaxed">{explainer}</p>
                 ) : null}

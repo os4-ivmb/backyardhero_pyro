@@ -52,6 +52,7 @@ export default function MobileStatusBar() {
     isManualFire,
     daemonActive,
     deviceRunning,
+    switchlessBase,
     deviceIsTransmitting,
     wsAlive,
     isShowLoaded,
@@ -102,6 +103,7 @@ export default function MobileStatusBar() {
     };
     socket.onerror = () => {};
     socket.onclose = () => {
+      useStateAppStore.getState().clearBaseSense();
       setIsConnected(false);
       socketRef.current = null;
       scheduleReconnect();
@@ -392,6 +394,9 @@ export default function MobileStatusBar() {
               <span className="eyebrow">Cursor</span>
               <span className="font-mono text-base text-fg-primary num">{cursorText}</span>
             </div>
+            {linkOk && switchlessBase ? (
+              <span className="col-span-2 text-xs text-fg-secondary">Switchless USB base · No physical switch inputs</span>
+            ) : null}
             {dongleTone === "danger" && dongleLabel === "Silent" ? (
               <button
                 type="button"

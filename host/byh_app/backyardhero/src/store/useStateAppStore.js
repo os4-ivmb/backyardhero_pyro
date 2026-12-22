@@ -97,6 +97,10 @@ const useStateAppStore = create((set, get) => ({
   clockOffsetMs: 0,
   receiverConfig: null,
   receiverConfigRev: null,
+  clearBaseSense: () => set(({ stateData }) => {
+    if (!stateData?.fw_state?.dongle_board_sense) return {};
+    return { stateData: { ...stateData, fw_state: { ...stateData.fw_state, dongle_board_sense: null } } };
+  }),
   setStateData: (stateData, received = false) => {
     const current = get();
     const rev = stateData?.fw_state?.receivers_rev;

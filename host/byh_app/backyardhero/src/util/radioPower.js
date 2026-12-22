@@ -117,22 +117,23 @@ export function formatLinkQuality(status) {
   return `↓${fmt(status?.rssiDown)} ↑${fmt(status?.rssiUp)} dBm`;
 }
 
-// Continuous colour for an RSSI reading: green at -20 dBm or better, yellow
-// at -60, red at -80 or worse, hue interpolated between. null -> undefined
-// (caller falls back to its own tone).
+// Continuous colour for an RSSI reading, on the same bands as
+// linkQualityTone: full green at -60 dBm or better, still green at
+// LINK_RSSI_GOOD_DBM, amber halfway to LINK_RSSI_FAIR_DBM, red there or
+// worse. null -> undefined (caller falls back to its own tone).
 const LINK_COLOR_STOPS = [
-  { dbm: -20, hue: 120 },
-  { dbm: -60, hue: 50 },
-  { dbm: -80, hue: 0 },
+  { dbm: -60, hue: 120 },
+  { dbm: LINK_RSSI_GOOD_DBM, hue: 90 },
+  { dbm: LINK_RSSI_FAIR_DBM, hue: 0 },
 ];
 export function linkRssiColor(rssi) {
   if (typeof rssi !== "number") return undefined;
-  const [g, y, r] = LINK_COLOR_STOPS;
+  const [g, m, r] = LINK_COLOR_STOPS;
   let hue;
   if (rssi >= g.dbm) hue = g.hue;
   else if (rssi <= r.dbm) hue = r.hue;
   else {
-    const [hi, lo] = rssi >= y.dbm ? [g, y] : [y, r];
+    const [hi, lo] = rssi >= m.dbm ? [g, m] : [m, r];
     hue = lo.hue + ((rssi - lo.dbm) / (hi.dbm - lo.dbm)) * (hi.hue - lo.hue);
   }
   return `hsl(${Math.round(hue)} 80% 55%)`;

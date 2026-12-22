@@ -1,6 +1,6 @@
 // Dongle role for the BYH Omni: a port of os4_dongle.ino (FW v30) running on
-// receiver hardware with the base expansion board plugged into the output
-// header. Protocol, queueing, polling, and OTA relay are unchanged from the
+// receiver hardware with a base expansion board or a grounded end cap.
+// Protocol, queueing, polling, and OTA relay are unchanged from the
 // dongle; see that file's FW_VERSION history for the vNN / H# tags below.
 //
 // Hardware differences from the stand-alone dongle:
@@ -17,6 +17,7 @@
 
 #include "omni_dongle.h"
 #include "omni_hub.h"
+#include "omni_usb_tx.h"
 #include "omni_pins.h"
 #include "omni_sx.h"
 #include "omni_radio_power.h"
@@ -63,10 +64,25 @@ static inline bool isSx() { return dcfg.radio == OMNI_RADIO_SX1280; }
 
 // ---------------------------------------------------------------------------
 // Host link: everything the dongle prints goes through `Host`. Over USB it
-// is a thin pass-through to Serial. In hub mode it collects bytes into lines
-// and hands each finished line to the WebSocket clients, mirroring to USB
-// only when that can be done without blocking.
+// goes through a line queue that never waits on a host that isn't reading
+// (v54, omni_usb_tx.h). In hub mode it collects bytes into lines and hands
+// each finished line to the WebSocket clients, mirroring whole lines to USB
+// when they fit in the same queue. Print to Host, not Serial: a direct
+// Serial write can land in the middle of a queued line.
 // ---------------------------------------------------------------------------
+struct CdcPort {
+  // False when the bus is suspended too, which is how a cable pulled while
+  // on battery shows up. `Serial` as a bool stays true in that case.
+  static bool connected() { return tud_cdc_connected(); }
+  static int space() { return Serial.availableForWrite(); }
+  static size_t send(const uint8_t* data, size_t n) { return Serial.write(data, n); }
+  static uint32_t now() { return millis(); }
+  static void relax() { delayMicroseconds(50); }
+};
+// Holds a full status line (about 3 KB with STATUS_SLICE receivers).
+#define USB_TX_QUEUE_BYTES 4096
+#define USB_TX_RESERVE_BYTES 512   // for command acks and switch reports
+
 // Hub mode batches host lines into one WebSocket message (T21): each
 // message is its own WiFi transmission a few centimetres from the nRF24
 // front end, so a burst of rxupd lines used to mean a burst of WiFi frames
@@ -79,6 +95,14 @@ static inline bool isSx() { return dcfg.radio == OMNI_RADIO_SX1280; }
 
 class HostLink : public Print {
  public:
+  // The queue is on the heap: static RAM is nearly full, and receivers
+  // don't need it.
+  bool begin() {
+    uint8_t* storage = (uint8_t*)malloc(USB_TX_QUEUE_BYTES);
+    usb.begin(storage);
+    return storage != nullptr;
+  }
+
   void beginHub() {
     hub = true;
     line = (char*)malloc(HOST_LINE_CAPACITY);
@@ -90,7 +114,7 @@ class HostLink : public Print {
   size_t write(uint8_t c) override { return write(&c, 1); }
 
   size_t write(const uint8_t* buf, size_t n) override {
-    if (!hub) return Serial.write(buf, n);
+    if (!hub) return usb.write(buf, n);
     if (line == nullptr) return n;
     for (size_t i = 0; i < n; i++) {
       char c = (char)buf[i];
@@ -102,23 +126,58 @@ class HostLink : public Print {
   }
 
   int availableForWrite() override {
-    if (!hub) return Serial.availableForWrite();
+    if (!hub) return usb.spaceNow();
     return omni_hub::writeSpace();
   }
 
   void flush() override {
-    if (!hub) { Serial.flush(); return; }
-    if (lineLen > 0) emitLine();
-    flushBatch();
-    omni_hub::flush(200);
+    if (hub) {
+      if (lineLen > 0) emitLine();
+      flushBatch();
+      omni_hub::flush(200);
+    }
+    settleUsb();
+    Serial.flush();
   }
 
-  // Called every loop pass: enforces the batch age limit.
+  // True while a USB host has the port open and is reading it.
+  bool usbActive() { return trackUsb() == USB_ACTIVE; }
+  // True when the USB port is closed, unplugged or asleep.
+  bool usbClosed() { return trackUsb() == USB_CLOSED; }
+
+  // Sends queued lines before something writes to Serial directly. False if
+  // the host isn't reading, when a direct write could hang.
+  bool settleUsb() { return usb.drain(100); }
+
+  // Called every loop pass: moves queued USB output, reports a USB link that
+  // came back, and enforces the batch age limit.
   void poll() {
+    trackUsb();
+    if (usbReturned) {
+      usbReturned = false;
+      print(F("INFO: USB link back after ")); print((unsigned long)(millis() - usbLostMs));
+      print(usbLostStalled ? F(" ms (host stopped reading), dropped=") : F(" ms (closed), dropped="));
+      println((unsigned long)usb.droppedLines());
+    }
     if (hub && batchLen > 0 && millis() - batchStartMs >= HUB_BATCH_MAX_AGE_MS) flushBatch();
   }
 
  private:
+  UsbSession trackUsb() {
+    UsbSession s = usb.service();
+    if (s != usbSeen) {
+      if (s == USB_ACTIVE) {
+        usbReturned = usbWasUp;
+        usbWasUp = true;
+      } else if (usbSeen == USB_ACTIVE) {
+        usbLostMs = millis();
+        usbLostStalled = s == USB_STALLED;
+      }
+      usbSeen = s;
+    }
+    return s;
+  }
+
   static bool urgent(const char* l, size_t n) {
     if (n >= 2 && l[0] == 'K' && l[1] == ' ') return true;          // command ack
     if (n >= 3 && strncmp(l, "ERR", 3) == 0) return true;
@@ -138,11 +197,8 @@ class HostLink : public Print {
   }
 
   void emitLine() {
-    // The USB mirror stays one line at a time.
-    if (Serial && Serial.availableForWrite() > (int)lineLen) {
-      Serial.write((const uint8_t*)line, lineLen);
-      Serial.write('\n');
-    }
+    // The USB mirror stays one line at a time, and never waits.
+    usb.writeLine(line, lineLen);
     if (batch == nullptr || lineLen + 1 > HUB_BATCH_CAPACITY) {
       // Too long to batch: keep ordering, then send it on its own.
       flushBatch();
@@ -169,6 +225,13 @@ class HostLink : public Print {
   char*    batch = nullptr;
   size_t   batchLen = 0;
   uint32_t batchStartMs = 0;
+
+  UsbLineQueue<CdcPort, USB_TX_QUEUE_BYTES, USB_TX_RESERVE_BYTES> usb;
+  UsbSession usbSeen = USB_CLOSED;
+  bool     usbWasUp = false;
+  bool     usbReturned = false;
+  bool     usbLostStalled = false;
+  uint32_t usbLostMs = 0;
 };
 
 HostLink Host;
@@ -194,6 +257,7 @@ static inline void fastPinWrite(uint8_t pin, bool high) {
 // latch it. Every call takes the same time, so edge-to-edge spacing of the
 // latched output matches the caller's timing exactly.
 void shiftHostOutput(uint8_t value) {
+  if (dcfg.switchlessBase) return;
   fastPinWrite(SHIFT_OUT_LATCH, false);
   for (int8_t bit = 7; bit >= 0; bit--) {
     fastPinWrite(SHIFT_OUT_DATA, (value >> bit) & 1);
@@ -233,24 +297,30 @@ void rf433SendPulse(uint32_t highUs, uint32_t lowUs) {
 }
 
 uint8_t readHostInputs() {
-  // Same sequence and timing as the receiver's continuity read.
+  // No shift register on an end cap. Never interpret floating data as
+  // switch positions or button presses, including in host_inputs.
+  if (dcfg.switchlessBase) return 0;
+  // Same sequence and timing as the receiver's continuity read
+  // (SHIFT_IN_LATCH_DELAY_US / SHIFT_IN_DELAY_US there; v53: was 30 / 20).
   digitalWrite(SHIFT_IN_LATCH, LOW);
-  delayMicroseconds(30);
+  delayMicroseconds(5);
   digitalWrite(SHIFT_IN_LATCH, HIGH);
-  delayMicroseconds(30);
+  delayMicroseconds(5);
   uint8_t value = 0;
   for (int8_t bit = 7; bit >= 0; bit--) {
     if (digitalRead(SHIFT_IN_DATA)) value |= (1 << bit);
     digitalWrite(SHIFT_IN_CLOCK, HIGH);
-    delayMicroseconds(20);
+    delayMicroseconds(2);
     digitalWrite(SHIFT_IN_CLOCK, LOW);
-    delayMicroseconds(20);
+    delayMicroseconds(2);
   }
   return value;
 }
 
 // On-board status LEDs.
 //   USB dongle: pulsing blue until the host opens the port, then solid green.
+//               Pulses blue again if the cable is pulled, the computer sleeps
+//               or the host stops reading.
 //   Hub dongle: pulsing yellow while the AP has no devices, flashing green
 //               once a device joins the WiFi, solid green once it opens the
 //               WebSocket.
@@ -272,7 +342,7 @@ void updateConnectionLEDs() {
     } else {
       color = s->Color(pulse, (uint8_t)((pulse * 140) / 180), 0);
     }
-  } else if (Serial) {
+  } else if (Host.usbActive()) {
     color = s->Color(0, 160, 0);
   } else {
     color = s->Color(0, 0, pulse);
@@ -580,6 +650,8 @@ struct ReceiverInfo {
   uint8_t rxProfile;
   uint8_t rxRfGen;          // RF config generation in force (T13)
   uint8_t rxRfPendingGen;   // staged generation, RF_STAGE_CLEAR = none
+  uint8_t rxBackupCh;       // v53: backup channel, CONFIG_EXT_NONE = none
+  bool    onBackup;         // v53: last answered on the backup channel
   // v45 link quality (SX1280 only, T2). Smoothed RSSI at the chip in dBm x4
   // (exponential, 1/4 weight per sample): down = replies as this dongle
   // hears them, up = requests as the receiver hears them (receivers v45+).
@@ -750,6 +822,10 @@ struct QueuedCommand {
 };
 #define QF_POLL      0x01
 #define QF_FOLLOWUP  0x02
+#define QF_RETRY     0x04   // v53: already sent at least once, requeued
+#define QF_DEFER     0x08   // v53: priority command that waits behind fresh ones
+// Unanswered polls in a row before a receiver counts as gone (T08).
+#define POLL_BACKOFF_AFTER_MISSES 3
 
 // Bumped from 40 to 128 — show-start can enqueue ~300 commands at once.
 // 256 since T11 for 128-receiver fan-outs; 192 now that MAX_RECEIVERS is 64
@@ -1072,6 +1148,7 @@ static inline void radioEnterRx() { radio.startListening(); radioListening = tru
                                        // (0x08 on main's nRF24 omni v37, taken here)
 #define DONGLE_CAPS_RF_STAGE   0x80   // v45: `rxcfg ... sgen/sch/sprof`, `rfswitch`; rxcfg rg / rpg
 #define DONGLE_CAPS_POWER_CAP  0x40   // v45: JSON rf_pwr_cap persists; `rxcfg ... pcap`; rxcfg pcap / sxp
+#define DONGLE_CAPS_433_STOP   0x100  // v53: `433stop`; 433 repeats don't block other commands
 uint16_t pendingSeq = 0;
 uint8_t  cmdResult = CMD_HANDLED;
 
@@ -1135,20 +1212,107 @@ bool evictNewestNonPriority() {
   return false;
 }
 
+// v53 queue order. Priority commands sit in front, in rank order and first
+// come first served within a rank: 0 STOP, 1 fire / pause, 2 anything
+// deferred (retries, and STOPs for receivers that have stopped answering).
+// So one dead receiver can't hold up a STOP for a live one. 3 = the rest.
+static uint8_t queueRank(const QueuedCommand& c) {
+  if (!isPriorityType(c.messageType)) return 3;
+  if (c.qflags & (QF_RETRY | QF_DEFER)) return 2;
+  return c.messageType == GENERIC_STOP ? 0 : 1;
+}
+
+// Insert at `pos` places from the head. The queue must have room.
+static void insertCommandAt(int pos, const QueuedCommand& cmd) {
+  cmdQueueHead = (cmdQueueHead - 1 + MAX_COMMANDS_IN_QUEUE) % MAX_COMMANDS_IN_QUEUE;
+  for (int k = 0; k < pos; k++) {
+    commandBuffer[(cmdQueueHead + k) % MAX_COMMANDS_IN_QUEUE] =
+        commandBuffer[(cmdQueueHead + k + 1) % MAX_COMMANDS_IN_QUEUE];
+  }
+  commandBuffer[(cmdQueueHead + pos) % MAX_COMMANDS_IN_QUEUE] = cmd;
+  cmdQueueCount++;
+}
+
+// Where a command of this rank goes. Never ahead of an earlier priority
+// command for the same receiver: a fire queued after a STOP stays after it.
+static int queueInsertPos(const QueuedCommand& cmd) {
+  uint8_t rank = queueRank(cmd);
+  int pos = 0;
+  for (int k = 0; k < cmdQueueCount; k++) {
+    const QueuedCommand& q = commandBuffer[(cmdQueueHead + k) % MAX_COMMANDS_IN_QUEUE];
+    if (!isPriorityType(q.messageType)) break;
+    if (queueRank(q) <= rank || q.targetNodeID == cmd.targetNodeID) pos = k + 1;
+  }
+  return pos;
+}
+
 void enqueuePriorityCommand(const QueuedCommand& cmd) {
   if (isQueueFull() && !evictNewestNonPriority()) {
     Host.println(F("ERR: Command queue full. Priority command dropped."));
     emitCmdResult(cmd.seq, CMD_DROPPED);
     return;
   }
-  cmdQueueHead = (cmdQueueHead - 1 + MAX_COMMANDS_IN_QUEUE) % MAX_COMMANDS_IN_QUEUE;
-  commandBuffer[cmdQueueHead] = cmd;
-  cmdQueueCount++;
+  insertCommandAt(queueInsertPos(cmd), cmd);
+}
+
+// Put a command that wasn't answered back for its next round: a priority
+// one behind the other priority commands, any other at the front of the
+// ordinary ones. Either way it stays ahead of that receiver's later ones.
+// Called right after a dequeue, so there is room.
+static void requeueForRetry(QueuedCommand& cmd) {
+  cmd.qflags |= QF_RETRY;
+  int pos = queueInsertPos(cmd);
+  insertCommandAt(pos, cmd);
+  if (!isPriorityType(cmd.messageType)) return;
+  // Priority commands queued since for the same receiver move behind it: a
+  // fire must not overtake the STOP before it.
+  int k = 0;
+  for (int left = pos; left > 0; left--) {
+    QueuedCommand q = commandBuffer[(cmdQueueHead + k) % MAX_COMMANDS_IN_QUEUE];
+    if (q.targetNodeID != cmd.targetNodeID) { k++; continue; }
+    for (int j = k; j < pos; j++) {
+      commandBuffer[(cmdQueueHead + j) % MAX_COMMANDS_IN_QUEUE] =
+          commandBuffer[(cmdQueueHead + j + 1) % MAX_COMMANDS_IN_QUEUE];
+    }
+    commandBuffer[(cmdQueueHead + pos) % MAX_COMMANDS_IN_QUEUE] = q;
+  }
+}
+
+static bool queueHeadIsPriority() {
+  return cmdQueueCount > 0 && isPriorityType(commandBuffer[cmdQueueHead].messageType);
+}
+
+static bool nodeHasQueuedPriority(uint16_t nodeID) {
+  for (int k = 0; k < cmdQueueCount; k++) {
+    const QueuedCommand& q = commandBuffer[(cmdQueueHead + k) % MAX_COMMANDS_IN_QUEUE];
+    if (!isPriorityType(q.messageType)) return false;
+    if (q.targetNodeID == nodeID) return true;
+  }
+  return false;
 }
 
 bool dequeueCommand(QueuedCommand& cmd) {
   if (isQueueEmpty()) return false;
-  cmd = commandBuffer[cmdQueueHead];
+  // v53: deferred commands take turns with ordinary traffic, so the polls
+  // that confirm a STOP keep running while dead receivers are retried.
+  static bool lastWasDeferred = false;
+  int pos = 0;
+  bool deferred = queueRank(commandBuffer[cmdQueueHead]) == 2;
+  if (deferred && lastWasDeferred) {
+    for (int k = 1; k < cmdQueueCount; k++) {
+      const QueuedCommand& q = commandBuffer[(cmdQueueHead + k) % MAX_COMMANDS_IN_QUEUE];
+      if (isPriorityType(q.messageType) || nodeHasQueuedPriority(q.targetNodeID)) continue;
+      pos = k;
+      deferred = false;
+      break;
+    }
+  }
+  lastWasDeferred = deferred;
+  cmd = commandBuffer[(cmdQueueHead + pos) % MAX_COMMANDS_IN_QUEUE];
+  for (int k = pos; k > 0; k--) {
+    commandBuffer[(cmdQueueHead + k) % MAX_COMMANDS_IN_QUEUE] =
+        commandBuffer[(cmdQueueHead + k - 1) % MAX_COMMANDS_IN_QUEUE];
+  }
   cmdQueueHead = (cmdQueueHead + 1) % MAX_COMMANDS_IN_QUEUE;
   cmdQueueCount--;
   return true;
@@ -1489,7 +1653,7 @@ void checkGpioStatus() {
   bool switchChanged = startStopState != lastStartStopState ||
       armingState != lastArmingState ||
       manFireState != lastManFireState;
-  bool heartbeat = millis() - lastGpioCheckTime > 10000;
+  bool heartbeat = millis() - lastGpioCheckTime > (dcfg.switchlessBase ? 1000 : 10000);
   // Aux edges flush immediately. A short tap would otherwise be gone by the
   // time the 200ms switch gate opened, and the host would never see it.
   if ((switchChanged || heartbeat || auxPending) &&
@@ -1498,6 +1662,7 @@ void checkGpioStatus() {
     bool sendInputs = auxAnnounced;
     StaticJsonDocument<320> doc;
     doc["gpio"] = "gpio_status";
+    doc["switchless_base"] = dcfg.switchlessBase;
     doc["start_stop"] = (startStopState);
     doc["armed"] = (armingState);
     doc["man_fire"] = (manFireState);
@@ -1511,7 +1676,9 @@ void checkGpioStatus() {
     } else {
       String jsonString;
       serializeJson(doc, jsonString);
-      Host.println(jsonString);
+      // v54: not taken (USB closed or not being read): report it again,
+      // rather than leave the host with an old stop / arm switch state.
+      if (Host.println(jsonString) == 0) return;
     }
     lastStartStopState = startStopState;
     lastArmingState = armingState;
@@ -1656,6 +1823,13 @@ ReceiverInfo* getReceiverByNodeID(uint16_t nodeID) {
 // Returns the number of commands dropped.
 #define SCRUB_ALL_TYPES 0xFFFFFFFFUL
 #define TYPE_BIT(t) (1UL << (uint8_t)(t))
+#define SCRUB_ALL_NODES 0xFFFF
+// What a STOP removes for its receiver: everything that would fire, re-arm
+// or restart it afterwards, and any older STOP or PAUSE it replaces.
+#define SCRUB_ON_STOP                                                     \
+  (TYPE_BIT(MANUAL_FIRE) | TYPE_BIT(GENERIC_PLAY) | TYPE_BIT(GENERIC_PAUSE) | \
+   TYPE_BIT(GENERIC_STOP) | TYPE_BIT(SHOW_START) | TYPE_BIT(START_LOAD) |  \
+   TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH))
 uint16_t scrubQueueForNodeTypes(uint16_t nodeID, uint32_t typeMask) {
   if (cmdQueueCount == 0 || nodeID == 0) return 0;
   uint16_t dropped = 0;
@@ -1667,7 +1841,8 @@ uint16_t scrubQueueForNodeTypes(uint16_t nodeID, uint32_t typeMask) {
   int remaining = cmdQueueCount;
   while (remaining-- > 0) {
     QueuedCommand& src = commandBuffer[readIdx];
-    if (src.targetNodeID == nodeID && (typeMask & TYPE_BIT(src.messageType))) {
+    if ((nodeID == SCRUB_ALL_NODES || src.targetNodeID == nodeID) &&
+        (typeMask & TYPE_BIT(src.messageType))) {
       dropped++;
       emitCmdResult(src.seq, CMD_DROPPED);
     } else {
@@ -1941,6 +2116,7 @@ void emitRxCfg(const ReceiverInfo* r) {
     d["sxp"]  = r->rxProfile;
     d["rg"]   = r->rxRfGen;
     if (r->rxRfPendingGen != RF_STAGE_CLEAR) d["rpg"] = r->rxRfPendingGen;
+    if (r->rxBackupCh != CONFIG_EXT_NONE) d["bch"] = r->rxBackupCh;
   }
   d["t"]    = r->lastMessageTime;
   serializeJson(d, Host);
@@ -2002,6 +2178,7 @@ ReceiverInfo* ingestConfigResponse(const uint8_t* buf, uint8_t len, uint64_t now
       r->rxProfile     = ext->profile;
       r->rxRfGen        = ext->rfConfigGen;
       r->rxRfPendingGen = ext->rfPendingGen;
+      r->rxBackupCh     = ext->backupChannel;
     }
   }
   r->lastContactMs = millis();
@@ -2106,6 +2283,38 @@ static omni_sx::Config sxConfigNow() {
   return c;
 }
 
+// v53 backup channel (omni_link.h). A receiver older than v53 never leaves
+// the primary, so trying the backup would only waste retries on it. One
+// whose config isn't known yet gets both once the primary has failed.
+static bool sxMayUseBackup(const ReceiverInfo* r) {
+  if (r->configValid) return r->extValid && r->rxBackupCh != CONFIG_EXT_NONE;
+  return r->consecutiveFailures > 0;
+}
+
+// omni_sx::transact on the channel this receiver last answered on.
+static bool sxTransact(uint16_t nodeID, const void* msg, uint8_t len, uint8_t* reply,
+                       uint8_t replyCap, uint8_t retries, uint16_t gapUs,
+                       omni_sx::TxResult* tr, omni_sx::StampFn stamp = nullptr) {
+  ReceiverInfo* r = getReceiverByNodeID(nodeID);
+  omni_sx::ChannelPlan plan = omni_sx::CH_PRIMARY_ONLY;
+  if (r && sxMayUseBackup(r)) plan = r->onBackup ? omni_sx::CH_BACKUP_FIRST : omni_sx::CH_PRIMARY_FIRST;
+  bool ok = omni_sx::transact(nodeID, msg, len, reply, replyCap, retries, gapUs, tr, stamp, plan);
+  if (ok && r) r->onBackup = tr->backup;
+  return ok;
+}
+
+// A broadcast frame, repeated on the backup channel when a receiver is or
+// may be there.
+static void sxBroadcast(const void* msg, uint8_t len) {
+  omni_sx::sendNoReply(SX_NODE_BROADCAST, msg, len);
+  for (uint8_t i = 0; i < numReceivers; i++) {
+    const ReceiverInfo& r = receivers[i];
+    if (!r.onBackup && !(sxMayUseBackup(&r) && r.consecutiveFailures > 0)) continue;
+    omni_sx::sendNoReply(SX_NODE_BROADCAST, msg, len, true);
+    return;
+  }
+}
+
 void softRadioRecovery() {
   if (traceLevelG) Host.printf("TR e %lu recovery fail_streak\n", (unsigned long)millis());
   if (debugMode > 0) Host.println(F("INFO: soft radio recovery"));
@@ -2134,7 +2343,11 @@ void applyRfConfig() {
     Host.print(F("INFO: RF reconfigure ch=")); Host.print(rfChannel);
     Host.print(F(" sid=")); Host.println(rfSystemId);
   }
-  if (isSx()) { omni_sx::reconfigure(sxConfigNow()); return; }
+  if (isSx()) {
+    omni_sx::reconfigure(sxConfigNow());
+    for (uint8_t i = 0; i < numReceivers; i++) receivers[i].onBackup = false;
+    return;
+  }
   radioEnterTx();
   radio.setChannel(rfChannel);
   applyNrfPower();
@@ -2289,6 +2502,17 @@ static uint32_t exchUsAvg = 0, exchUsMax = 0, loopGapMaxUs = 0;
 // is sized from the profile's time on air (omni_sx).
 #define SX_RETRY_GAP_US 300
 
+// v53: retries within one exchange. STOP and PAUSE use the short poll
+// policy and make up for it with more rounds (dispatchOneCommand), so an
+// unanswered one gives way to the next receiver quickly.
+static inline bool isRoundRobinType(uint8_t t) { return t == GENERIC_STOP || t == GENERIC_PAUSE; }
+static inline uint8_t exchangeRetries(uint8_t t) {
+  return (t == CLOCK_SYNC || isRoundRobinType(t)) ? rfArcPoll : rfArcCmd;
+}
+// Set while re-sending a requeued command: a failed round is not counted
+// again in the success rate, fail streak or host updates.
+static bool txIsRetryRound = false;
+
 // Radio-specific half of sendCommandFrame: one exchange, reply ingested.
 static bool radioExchange(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t now,
                           uint8_t msgType, uint8_t* arcOut, int64_t* txStartUs,
@@ -2299,9 +2523,8 @@ static bool radioExchange(uint16_t nodeID, const void* msg, uint8_t msgLen, uint
     uint8_t reply[SX_MAX_PAYLOAD];
     omni_sx::TxResult tr;
     *txStartUs = esp_timer_get_time();
-    bool ok = omni_sx::transact(nodeID, msg, msgLen, reply, sizeof(reply),
-                                msgType == CLOCK_SYNC ? rfArcPoll : rfArcCmd,
-                                SX_RETRY_GAP_US, &tr, sxStampClockSync);
+    bool ok = sxTransact(nodeID, msg, msgLen, reply, sizeof(reply),
+                         exchangeRetries(msgType), SX_RETRY_GAP_US, &tr, sxStampClockSync);
     *txEndUs = esp_timer_get_time();
     sxStampClock = false;
     *arcOut = tr.tries > 0 ? (uint8_t)(tr.tries - 1) : 0;
@@ -2313,7 +2536,7 @@ static bool radioExchange(uint16_t nodeID, const void* msg, uint8_t msgLen, uint
   // Polls (CLOCK_SYNC) get the short retry policy, everything else the long
   // one. The dongle stays in TX mode between frames (radioEnterTx is a
   // no-op unless an RF scan left it listening).
-  setRetryPolicy(msgType == CLOCK_SYNC ? rfArcPoll : rfArcCmd);
+  setRetryPolicy(exchangeRetries(msgType));
   radioEnterTx();
   radio.openWritingPipe(receiverAddress(nodeID));
 
@@ -2425,6 +2648,9 @@ bool sendCommandFrame(uint16_t nodeID, const void* msg, uint8_t msgLen, uint64_t
     // came from, fall back to the node-id lookup.
     ReceiverInfo* emit = updatedR ? updatedR : r;
     if (emit) emitRxUpd(emit, true);
+  } else if (txIsRetryRound) {
+    chipConnected = radioChipConnected();
+    lastChipCheckMs = millis();
   } else {
     if (debugMode > 0) {
       Host.print(F("TX FAIL: N")); Host.println(nodeID);
@@ -2479,7 +2705,7 @@ bool sendManualFire(uint16_t nodeID, uint8_t position, uint64_t now) {
 bool sendClockSync(uint16_t nodeID, uint64_t timestamp, uint64_t now) {
   // timestamp 0 = stamp at TX time: sendCommandFrame writes it immediately
   // before radio.write (T23), so the switch to TX and any queueing don't
-  // make it stale. The receiver applies ADDITIONAL_CLOCK_TX_OFFSET for the
+  // make it stale. The receiver applies clockTxOffsetMs() for the
   // residual stamp-to-apply latency.
   ClockSyncMessage msg;
   msg.type = CLOCK_SYNC;
@@ -2530,7 +2756,7 @@ static uint8_t takeQueuedLoadN(uint16_t nodeID, ShowLoadNCue* cues, uint8_t have
     QueuedCommand& src = commandBuffer[readIdx];
     bool take = false;
     if (src.targetNodeID == nodeID && !blocked) {
-      if (src.messageType == SHOW_LOADN && src.repeat_count <= 1 &&
+      if (src.messageType == SHOW_LOADN &&
           have + src.loadn_count <= SHOW_LOADN_MAX_CUES_BIG && *nSeqs < seqCap) {
         take = true;
       } else {
@@ -2636,13 +2862,67 @@ void sendZeroMessage() {
   rf433SendPulse(1032, 566);
 }
 
-void sendBinaryString(const String &binaryString) {
-  for (int i = 0; i < binaryString.length(); i++) {
-    if (binaryString[i] == '1')      sendOneMessage();
-    else if (binaryString[i] == '0') sendZeroMessage();
+// v53: 433 MHz cues are queued and sent one repeat (~47 ms) per loop pass,
+// so a STOP gets in between repeats instead of waiting for all of them. A
+// cue's repeats still go out back to back, cues in the order they arrived.
+struct Rf433Job {
+  uint64_t bits;      // first bit sent = bit nbits-1
+  uint8_t  nbits;
+  uint8_t  left;      // repeats still to send
+  uint16_t seq;       // host sequence number, 0 = none
+  bool     started;   // at least one repeat is out
+};
+#define RF433_QUEUE 32
+static Rf433Job rf433Jobs[RF433_QUEUE];
+static uint8_t rf433Head = 0, rf433Count = 0;
+static inline bool rf433MidCue() { return rf433Count && rf433Jobs[rf433Head].started; }
+
+static bool rf433Parse(const char* s, uint64_t* bits, uint8_t* nbits) {
+  *bits = 0;
+  *nbits = 0;
+  for (; *s; s++) {
+    if ((*s != '0' && *s != '1') || *nbits >= 64) return false;
+    *bits = (*bits << 1) | (uint64_t)(*s - '0');
+    ++*nbits;
+  }
+  return *nbits > 0;
+}
+
+// Send one repeat of the oldest cue.
+static void serviceRf433() {
+  if (!rf433Count) return;
+  Rf433Job& j = rf433Jobs[rf433Head];
+  for (int8_t i = j.nbits - 1; i >= 0; i--) {
+    if ((j.bits >> i) & 1) sendOneMessage();
+    else                   sendZeroMessage();
   }
   rf433SendPulse(400, 0);
   delay(10);
+  j.started = true;
+  if (--j.left) return;
+  uint16_t seq = j.seq;
+  rf433Head = (rf433Head + 1) % RF433_QUEUE;
+  rf433Count--;
+  emitCmdResult(seq, CMD_HANDLED);
+}
+
+static void rf433Enqueue(uint64_t bits, uint8_t nbits, uint8_t repeats, uint16_t seq) {
+  while (rf433Count >= RF433_QUEUE) {   // full: send, never drop a cue
+    esp_task_wdt_reset();
+    serviceRf433();
+  }
+  rf433Jobs[(rf433Head + rf433Count) % RF433_QUEUE] = { bits, nbits, repeats, seq, false };
+  rf433Count++;
+}
+
+// STOP: forget every repeat not sent yet.
+static void rf433Cancel() {
+  while (rf433Count) {
+    uint16_t seq = rf433Jobs[rf433Head].seq;
+    rf433Head = (rf433Head + 1) % RF433_QUEUE;
+    rf433Count--;
+    emitCmdResult(seq, CMD_DROPPED);
+  }
 }
 
 // Parse unsigned wire fields before narrowing. String::toInt accepts partial
@@ -2948,7 +3228,7 @@ bool sendOtaFrame(const void* payload, uint8_t payloadLen,
   if (isSx()) {
     uint8_t rep[SX_MAX_PAYLOAD];
     omni_sx::TxResult tr;
-    bool ok = omni_sx::transact(otaTargetNodeID, payload, payloadLen, rep, sizeof(rep),
+    bool ok = sxTransact(otaTargetNodeID, payload, payloadLen, rep, sizeof(rep),
                                 RF_OTA_ARC, 1000, &tr);
     if (ok && tr.replyLen >= LEGACY_RECEIVER_OTA_STATUS_SIZE && rep[0] == RECEIVER_OTA_STATUS) {
       ReceiverOtaStatusMessage tmp;
@@ -3161,7 +3441,7 @@ void serviceOtaRejoin(uint64_t now) {
       msg.epoch = clockEpoch;
       uint8_t rep[SX_MAX_PAYLOAD];
       omni_sx::TxResult tr;
-      if (omni_sx::transact(otaTargetNodeID, &msg, sizeof(msg), rep, sizeof(rep),
+      if (sxTransact(otaTargetNodeID, &msg, sizeof(msg), rep, sizeof(rep),
                             RF_OTA_ARC, 1000, &tr) &&
           tr.replyLen > 0 && rep[0] == RECEIVER_STATUS) {
         ReceiverInfo* r = ingestStatusFrame(rep, tr.replyLen, now);
@@ -3265,13 +3545,15 @@ static void sxOtaSendRange(uint32_t chunkBase, uint32_t from, uint32_t end) {
   uint8_t f[SX_MAX_PAYLOAD];
   OtaData2Message* h = (OtaData2Message*)f;
   h->type = OTA_DATA2;
+  const ReceiverInfo* target = getReceiverByNodeID(otaTargetNodeID);
+  bool onBackup = target && target->onBackup;   // these frames get no reply
   for (uint32_t off = from; off < end; off += SX_OTA_FRAME_DATA) {
     if (off != from) delayMicroseconds(SX_OTA_FRAME_GAP_US);
     uint32_t n = end - off;
     if (n > SX_OTA_FRAME_DATA) n = SX_OTA_FRAME_DATA;
     h->offset = off;
     memcpy(f + sizeof(OtaData2Message), sxOtaBuf + (off - chunkBase), n);
-    omni_sx::sendNoReply(otaTargetNodeID, f, (uint8_t)(sizeof(OtaData2Message) + n));
+    omni_sx::sendNoReply(otaTargetNodeID, f, (uint8_t)(sizeof(OtaData2Message) + n), onBackup);
   }
 }
 
@@ -4018,6 +4300,25 @@ void reportWifiConfig(bool ok, const char* err) {
   Host.write('\n');
 }
 
+// Instantaneous diagnostic, independent of the role latched at boot. An
+// open or unterminated chain and the 200k promoter can all clip the ADC.
+static const char* boardSenseHint(int raw) {
+  if (raw >= 0 && raw <= END_CAP_ADC_MAX) return "grounded";
+  if (raw >= DONGLE_SENSE_ADC_MIN && raw <= 8191) return "open_or_promoter";
+  return "unknown";
+}
+
+// Retain the exact boot reading even when the host connects much later.
+// One fresh sample per report avoids the delays in the boot averaging loop.
+// Neither value establishes switch presence or changes the boot role.
+static void addBoardSense(JsonDocument& doc) {
+  const int raw = analogRead(BOARD_CT_PIN);
+  doc["switchless_base"] = dcfg.switchlessBase;
+  doc["bcadc_boot"] = dcfg.boardCountAdcBoot;
+  doc["bcadc"] = raw;
+  doc["board_sense_hint"] = boardSenseHint(raw);
+}
+
 // Diagnostic: one fresh read of the base expansion board's input register.
 // bits[i] is input index i (1 = high / switch closed).
 void reportHostInputs() {
@@ -4027,6 +4328,7 @@ void reportHostInputs() {
   bits[8] = '\0';
   StaticJsonDocument<160> d;
   d["type"]   = "host_inputs";
+  addBoardSense(d);
   d["raw"]    = raw;
   d["bits"]   = bits;
   d["arm"]    = (raw >> dcfg.armInputIndex) & 1;
@@ -4068,7 +4370,7 @@ static BroadcastControlMessage bcastPending;
 static uint32_t bcastRepeatDueMs = 0;   // 0 = none
 
 static void sendBroadcastFrame(const BroadcastControlMessage& m) {
-  if (isSx()) { omni_sx::sendNoReply(SX_NODE_BROADCAST, &m, sizeof(m)); return; }
+  if (isSx()) { sxBroadcast(&m, sizeof(m)); return; }
   radioEnterTx();
   radio.openWritingPipe(broadcastAddress());
   radio.write(&m, sizeof(m), true);   // multicast: NO_ACK bit set
@@ -4076,6 +4378,11 @@ static void sendBroadcastFrame(const BroadcastControlMessage& m) {
 
 bool sendBroadcastControl(uint8_t op, uint16_t showId, uint64_t at) {
   if (op < 1 || op > 4) return false;
+  if (op == 1) {   // STOP
+    rf433Cancel();
+    // showId 0 stops every receiver; otherwise the unicast STOPs scrub.
+    if (showId == 0) scrubQueueForNodeTypes(SCRUB_ALL_NODES, SCRUB_ON_STOP);
+  }
   BroadcastControlMessage m;
   m.type = BCAST_CONTROL;
   m.op = op;
@@ -4157,7 +4464,7 @@ void serviceRfSwitchBroadcast() {
   // Don't send a copy so late that a receiver would schedule past the base.
   if (left < 20) return;
   rfSwitchMsg.delayMs = (uint16_t)left;
-  omni_sx::sendNoReply(SX_NODE_BROADCAST, &rfSwitchMsg, sizeof(rfSwitchMsg));
+  sxBroadcast(&rfSwitchMsg, sizeof(rfSwitchMsg));
 }
 
 void processSerialCommandBody(String inStr) {
@@ -4174,6 +4481,7 @@ void processSerialCommandBody(String inStr) {
   if (inStr == "flash_ping")  { handleFlashPing();        return; }
   if (inStr == "reboot" || inStr == "restart") { handleReboot(); return; }
   if (inStr == "host_inputs") { reportHostInputs(); return; }
+  if (inStr == "433stop")     { rf433Cancel(); return; }
   if (inStr == "wifi_get")    { reportWifiConfig(true, nullptr); return; }
   if (inStr == "wifi_reset")  { omni_hub::wifiReset(); reportWifiConfig(true, nullptr); return; }
 
@@ -4225,14 +4533,28 @@ void processSerialCommandBody(String inStr) {
   }
 
   if (cmdStr == "433fire") {
+    if (dcfg.switchlessBase) {
+      cmdResult = CMD_REJECTED;
+      Host.println(F("CV 433 unavailable without promoter"));
+      return;
+    }
     if (isValidMessage(args)) {
       String binaryString = parseBinaryString(args);
       int repetitions = parseRepetitions(args);
+      uint64_t bits;
+      uint8_t nbits;
+      if (!rf433Parse(binaryString.c_str(), &bits, &nbits)) {
+        cmdResult = CMD_REJECTED; Host.println(F("CV 433"));
+        return;
+      }
       if (debugMode > 0) {
         Host.print(F("Processing 433MHz: ")); Host.print(binaryString);
         Host.print(F(" x")); Host.println(repetitions);
       }
-      for (int i = 0; i < repetitions; i++) sendBinaryString(binaryString);
+      if (repetitions > 0) {
+        rf433Enqueue(bits, nbits, repetitions > 255 ? 255 : (uint8_t)repetitions, pendingSeq);
+        pendingSeq = 0;   // answered when the last repeat is out
+      }
       if (debugMode > 0) Host.println(F("C+ 433"));
     } else {
       cmdResult = CMD_REJECTED; Host.println(F("CV 433"));
@@ -4525,12 +4847,9 @@ void processSerialCommandBody(String inStr) {
     qc.seq = pendingSeq;
     pendingSeq = 0;
     if (qc.messageType == GENERIC_STOP) {
-      // Anything queued for this node that would re-arm or restart it after
-      // the stop goes: PLAY, PAUSE, SHOW_START and load frames.
-      scrubQueueForNodeTypes(targetNodeID,
-          TYPE_BIT(GENERIC_PLAY) | TYPE_BIT(GENERIC_PAUSE) |
-          TYPE_BIT(SHOW_START) | TYPE_BIT(START_LOAD) |
-          TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH));
+      scrubQueueForNodeTypes(targetNodeID, SCRUB_ON_STOP);
+      rf433Cancel();
+      if (rinfo->pollMisses >= POLL_BACKOFF_AFTER_MISSES) qc.qflags |= QF_DEFER;
     } else if (qc.messageType == GENERIC_PAUSE) {
       // PAUSE jumps the queue, so an older queued PLAY would otherwise run
       // after it and undo the pause.
@@ -4579,7 +4898,14 @@ void processSerialCommand(String inStr) {
 // over USB so a WiFi client can't re-identify the board.
 void dispatchHostLine(char* line, bool fromSerial) {
   if (line[0] == '\0') return;
-  if (fromSerial && dcfg.provisioningHook != nullptr && dcfg.provisioningHook(line)) return;
+  if (fromSerial && dcfg.provisioningHook != nullptr) {
+    // Provisioning commands are the only upper-case ones and answer straight
+    // to Serial, so queued lines go first. If the host isn't reading, that
+    // answer could hang the loop: skip the command.
+    bool upper = line[0] >= 'A' && line[0] <= 'Z';
+    if (upper && !Host.settleUsb()) return;
+    if (dcfg.provisioningHook(line)) return;
+  }
   // OTA hot-path commands are parsed as C strings to avoid thousands of
   // Arduino String heap allocations during a firmware image transfer.
   // Heap fragmentation here can make the dongle appear to "quit" after
@@ -4638,7 +4964,7 @@ void serviceSerialInput() {
 // so a powered-off unit stops costing a full retry burst every cycle. With
 // the cap, a receiver that comes back is found within ~5 cycles (~10s at
 // the default 2s interval). Host commands to it are never skipped.
-#define POLL_BACKOFF_AFTER_MISSES 3
+// (POLL_BACKOFF_AFTER_MISSES is defined with the queue flags.)
 #define POLL_BACKOFF_MAX_ROUNDS   4
 
 static inline bool armsFollowUp(uint8_t t) {
@@ -4681,7 +5007,9 @@ void dispatchOneCommand(uint64_t now) {
   uint8_t bigCount = 0;
   uint16_t mergedSeqs[SHOW_LOADN_MAX_CUES_BIG];
   uint8_t mergedN = 0;
-  if (isSx() && cmd.messageType == SHOW_LOADN && cmd.repeat_count <= 1) {
+  // (v53: whatever its repeat count; the host sends 2, which used to turn
+  // merging off. The merged frame repeats as often as its first command.)
+  if (isSx() && cmd.messageType == SHOW_LOADN) {
     ReceiverInfo* lr = getReceiverByNodeID(cmd.targetNodeID);
     if (lr && (lr->caps & RX_CAP_BIG_FRAMES)) {
       memcpy(bigCues, cmd.loadn_cues, cmd.loadn_count * sizeof(ShowLoadNCue));
@@ -4690,8 +5018,20 @@ void dispatchOneCommand(uint64_t now) {
     }
   }
 
+  // v53: one exchange per pass. An unanswered command goes back in the
+  // queue for its next round, so a STOP or a fire waits for one exchange at
+  // most. Loads repeat in place because a merged frame isn't in the queue.
+  const bool isRetry = cmd.qflags & QF_RETRY;
+  if (!isRetry && isRoundRobinType(cmd.messageType)) {
+    // Shorter exchanges, more rounds: the same number of attempts in all.
+    uint16_t rounds = (uint16_t)cmd.repeat_count * ((rfArcCmd + 1 + rfArcPoll) / (rfArcPoll + 1));
+    cmd.repeat_count = rounds > 255 ? 255 : (uint8_t)rounds;
+  }
+  const uint8_t repeats = cmd.messageType == SHOW_LOADN ? cmd.repeat_count : (cmd.repeat_count ? 1 : 0);
+  txIsRetryRound = isRetry;
+
   bool gotAck = false;
-  for (uint8_t r = 0; r < cmd.repeat_count && !gotAck; r++) {
+  for (uint8_t r = 0; r < repeats && !gotAck; r++) {
     bool ok = false;
     switch (cmd.messageType) {
       case MANUAL_FIRE:
@@ -4728,9 +5068,16 @@ void dispatchOneCommand(uint64_t now) {
       default:
         Host.print(F("ERR: unknown cmd type=")); Host.println(cmd.messageType);
         emitCmdResult(cmd.seq, CMD_NOT_DELIVERED);
+        txIsRetryRound = false;
         return;
     }
     if (ok) gotAck = true;
+  }
+  txIsRetryRound = false;
+  if (!gotAck && cmd.messageType != SHOW_LOADN && cmd.repeat_count > 1) {
+    cmd.repeat_count--;
+    requeueForRetry(cmd);
+    return;
   }
   emitCmdResult(cmd.seq, gotAck ? CMD_HANDLED : CMD_NOT_DELIVERED);
   for (uint8_t k = 0; k < mergedN; k++) {
@@ -4901,8 +5248,9 @@ void setup(const OmniDongleConfig& cfg) {
   hostOutShadow = 0;
   shiftHostOutput(hostOutShadow);
 
-  // See os4_dongle: cap how long a stalled USB host can block a print.
+  // Bounds the wait for the CDC lock only; Host keeps prints from blocking.
   Serial.setTxTimeoutMs(20);
+  if (!Host.begin()) esp_restart();   // out of memory at boot
 
   if (dcfg.hubMode) {
     startHub();
@@ -4928,7 +5276,7 @@ void setup(const OmniDongleConfig& cfg) {
   serialBufferIndex = 0;
   serialLineBuffer[0] = '\0';
 
-  setupLEDs();
+  if (!dcfg.switchlessBase) setupLEDs();
 
   nrfPowerNow = dcfg.nrfPowerDbm;
   rxGainRaw   = dcfg.rxGainRaw;
@@ -4939,7 +5287,9 @@ void setup(const OmniDongleConfig& cfg) {
     Host.println(F("Initializing SX1280..."));
     while (!omni_sx::begin(sxConfigNow(), SX_NODE_DONGLE, false)) {
       Host.println(F("ERROR: SX1280 not responding!"));
-      pixels.setPixelColor(5 % numPixels, COLOR_RED); pixels.show();
+      if (!dcfg.switchlessBase) {
+        pixels.setPixelColor(5 % numPixels, COLOR_RED); pixels.show();
+      }
       for (int i = 0; i < 50; i++) {
         esp_task_wdt_reset();
         if (dcfg.hubMode) omni_hub::loop();
@@ -4971,7 +5321,9 @@ void setup(const OmniDongleConfig& cfg) {
   while (!radio.begin(&SPI, rfCePin, rfCsnPin)) {
     if (radioFailures < 3 && ++radioFailures == 3) rollbackPendingOnRadioFailure();
     Host.println(F("ERROR: Radio hardware not responding!"));
-    pixels.setPixelColor(5 % numPixels, COLOR_RED); pixels.show();
+    if (!dcfg.switchlessBase) {
+      pixels.setPixelColor(5 % numPixels, COLOR_RED); pixels.show();
+    }
     for (int i = 0; i < 50; i++) {
       esp_task_wdt_reset();
       if (dcfg.hubMode) omni_hub::loop();
@@ -5017,12 +5369,14 @@ void setup(const OmniDongleConfig& cfg) {
   Host.print(F("B queue=")); Host.print((unsigned)sizeof(commandBuffer));
   Host.print(F("B free_heap=")); Host.println((unsigned)ESP.getFreeHeap());
 
-  for (int i = 0; i < numPixels; i++) {
-    pixels.setPixelColor(i, COLOR_GREEN); pixels.show(); delay(50);
-    pixels.setPixelColor(i, COLOR_OFF); pixels.show();
+  if (!dcfg.switchlessBase) {
+    for (int i = 0; i < numPixels; i++) {
+      pixels.setPixelColor(i, COLOR_GREEN); pixels.show(); delay(50);
+      pixels.setPixelColor(i, COLOR_OFF); pixels.show();
+    }
+    pixels.setPixelColor(0, COLOR_GREEN);
+    pixels.show();
   }
-  pixels.setPixelColor(0, COLOR_GREEN);
-  pixels.show();
   ledStates[0] = 1;
   for (int i = 1; i < numPixels; i++) { ledStates[i] = 0; ledEffects[i] = 0; }
   ledDirty = true;
@@ -5034,10 +5388,11 @@ void setup(const OmniDongleConfig& cfg) {
 // either role), plus the WiFi hub when it's running.
 static void serviceHostInput() {
   serviceSerialInput();
-  if (dcfg.hubMode) {
-    omni_hub::loop();
-    Host.poll();
-  }
+  // A command cut short by a lost link must not join the next session's
+  // first line.
+  if (serialBufferIndex > 0 && Host.usbClosed() && Serial.available() == 0) serialBufferIndex = 0;
+  if (dcfg.hubMode) omni_hub::loop();
+  Host.poll();
 }
 
 // Per-second status line (T10). Top-level fields are unchanged; the
@@ -5065,6 +5420,7 @@ void emitStatusTick(uint64_t now) {
   // Identify the dongle itself so the host flashes the right image.
   doc["bt"] = DONGLE_BOARD_TYPE;
   doc["bv"] = dcfg.boardVersion;
+  addBoardSense(doc);
   doc["csim"] = clockSyncIntervalMs;
   // Receivers currently in poll backoff (T08).
   doc["off"] = countBackedOffReceivers();
@@ -5083,7 +5439,7 @@ void emitStatusTick(uint64_t now) {
   // Capability bits: bit 0 = `#<seq>` command acks (T14).
   doc["caps"] = DONGLE_CAPS_CMD_ACKS | DONGLE_CAPS_TIMED_PAUSE | DONGLE_CAPS_BCAST |
                 DONGLE_CAPS_BEAT_FLASH | DONGLE_CAPS_RADIO_POWER |
-                DONGLE_CAPS_POWER_CAP |
+                DONGLE_CAPS_POWER_CAP | (dcfg.switchlessBase ? 0 : DONGLE_CAPS_433_STOP) |
                 (isSx() ? (DONGLE_CAPS_SX_OTA | DONGLE_CAPS_RF_STAGE) : 0);
   // v44: radio power. pwr = TX dBm at the chip as applied, pcap = the most
   // this dongle allows, rxg = RX gain byte (omni_radio_power.h).
@@ -5098,6 +5454,7 @@ void emitStatusTick(uint64_t now) {
     doc["otamax"] = SX_OTA_CHUNK_MAX;
     doc["sxp"]    = omni_sx::config().profile;
     doc["ch"]     = omni_sx::appliedChannel();
+    doc["bch"]    = omni_sx::backupChannel();   // v53
   }
 
   uint32_t totalLat = 0; int avgLat = 0;
@@ -5127,6 +5484,7 @@ void emitStatusTick(uint64_t now) {
     ro["rt"] = receiverRetryAvgX10(&r);
     if (r.caps & RX_CAP_STATUS_FLAGS) ro["pf"] = r.stateFlags;
     addLinkQuality(ro, &r);
+    if (r.onBackup) ro["bk"] = 1;   // v53: reached on the backup channel
 
     // FW v16: include the cached receiver-side config when valid.
     // Skipped entirely on receivers we haven't queried yet so the
@@ -5197,7 +5555,7 @@ void loop() {
   serviceHostInput();
 
   checkGpioStatus();
-  updateLEDs();
+  if (!dcfg.switchlessBase) updateLEDs();
   updateConnectionLEDs();
 
   // Host input can register a node or change tsOffset during this pass.
@@ -5227,9 +5585,16 @@ void loop() {
   } else {
     serviceBroadcastRepeat();
     serviceRfSwitchBroadcast();
-    maybePollNextReceiver(now);
-    if (!isQueueEmpty()) dispatchOneCommand(now);
+    if (rf433MidCue()) {
+      // Keep a 433 cue's repeats close together: only STOP, PAUSE and
+      // MANUAL_FIRE go in between. Everything else goes between cues.
+      if (queueHeadIsPriority()) dispatchOneCommand(now);
+    } else {
+      maybePollNextReceiver(now);
+      if (!isQueueEmpty()) dispatchOneCommand(now);
+    }
   }
+  serviceRf433();
 
   // Per-second status JSON for the host (compact heartbeat during OTA; see
   // os4_dongle FW v14/v15 notes).

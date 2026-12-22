@@ -47,7 +47,14 @@ RESULT_NAMES = {
 DONGLE_CAP_CMD_ACKS = 0x01
 
 WINDOW = 16
+# How long the dongle may go without answering anything before the commands
+# it holds count as lost. Every answer restarts it for the rest, because the
+# dongle works through its queue in turn; MAX_WAIT_FACTOR caps the total, so
+# one lost K line can't hold a window slot for good.
 ACK_TIMEOUT_S = 2.0
+# LoRa: one unanswered command can take ~1.5 s with its repeats.
+ACK_TIMEOUT_LORA_S = 6.0
+MAX_WAIT_FACTOR = 8
 LEGACY_SPACING_S = 0.03
 
 
@@ -66,7 +73,7 @@ class CommandWindow:
         self._lock = threading.Condition()
         self._enabled = False
         self._next_seq = 1
-        # seq -> [cmd, future, deadline, counts_toward_window]
+        # seq -> [cmd, future, deadline, counts_toward_window, latest_deadline]
         self._outstanding = {}
         self._in_window = 0
         self._waiting = deque()   # (cmd, future)
@@ -173,7 +180,9 @@ class CommandWindow:
         stale = self._outstanding.pop(seq, None)
         if stale is not None:
             self._finish_locked(stale, RESULT_TIMEOUT)
-        self._outstanding[seq] = [cmd, fut, time.monotonic() + self.ack_timeout_s, counts]
+        now = time.monotonic()
+        self._outstanding[seq] = [cmd, fut, now + self.ack_timeout_s, counts,
+                                  now + self.ack_timeout_s * MAX_WAIT_FACTOR]
         if counts:
             self._in_window += 1
         try:
@@ -182,7 +191,7 @@ class CommandWindow:
             print(f"CommandWindow: send failed for {cmd!r}: {e}")
 
     def _finish_locked(self, entry, result):
-        cmd, fut, _deadline, counts = entry
+        fut, counts = entry[1], entry[3]
         if counts:
             self._in_window = max(0, self._in_window - 1)
         if not fut.done():
@@ -202,6 +211,9 @@ class CommandWindow:
             entry = self._outstanding.pop(seq, None)
             if entry is None:
                 return False
+            deadline = time.monotonic() + self.ack_timeout_s
+            for e in self._outstanding.values():
+                e[2] = max(e[2], min(deadline, e[4]))
             self._finish_locked(entry, result)
             self._pump_locked()
         return True

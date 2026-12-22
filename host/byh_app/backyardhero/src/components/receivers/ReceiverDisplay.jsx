@@ -423,7 +423,7 @@ function SingleReceiver({
           </span>
 
           {/* Connectivity indicator. With SX1280 link RSSI, coloured by the
-              weaker direction (green -20 dBm, yellow -60, red -80) with a
+              weaker direction (green to -75 dBm, amber, red from -88) with a
               compact ↓/↑ dBm readout beside it; otherwise tone-coloured by
               freshness like the segmented strip up top. */}
           {isConnectionGood ? (

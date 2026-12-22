@@ -1,6 +1,8 @@
 """Exercise the real driver thread and wire parser with an in-memory dongle."""
+import binascii
 import hashlib
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,11 +12,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pc_daemon"))
 from protocol_handler import OtaFlashDriver as ota  # noqa: E402
 
 
-def image(size=580):
+def image(size=580, version=b"byh-omni 48"):
     data = bytearray(size)
     data[0] = 0xE9
     data[32:36] = ota.ESP_APP_DESC_MAGIC.to_bytes(4, "little")
-    data[48:59] = b"byh-omni 48"
+    data[48:48 + len(version)] = version
     data[80:88] = b"byh_omni"
     data[288:] = (bytes(range(256)) * (size // 256 + 1))[288:size]
     return bytes(data)
@@ -74,6 +76,85 @@ def usb(link, monkeypatch):
     link.parent.dongle_link = "usb"
     monkeypatch.setattr(ota, "CHUNK_ACK_TIMEOUT_S", 0.05)
     return link
+
+
+@pytest.mark.parametrize("size,advertised,stride,chunk_count", [
+    (1062064, 702, 117, 9078),  # RX348, v52: previously 1513 six-frame commands
+    (3 * 117 + 25, 702, 117, 4),  # final command would be exactly 64 bytes with LF
+    (4 * 89, 89, 89, 4),  # a smaller limit still applies, even on full USB packets
+])
+def test_sx_usb_transfer(usb, tmp_path, size, advertised, stride, chunk_count):
+    usb.parent.dongle_radio = ota.RADIO_SX1280
+    usb.parent.dongle_ota_max = advertised
+    usb.parent.dongle_fw_version = 52
+    usb.parent.serial_addr = "/dev/cu.usbmodem01"
+    usb.parent.is_armed = False
+    usb.receivers["RX1"]["status"].update(radio=1, boardType=1, lmt=time.time() * 1000)
+    data = image(size, version=b"byh-omni 52 nrf24,sx1280")
+    path = tmp_path / "byh_omni_v52.bin"
+    path.write_bytes(data)
+    expected = dict(ident="RX1", version=52, product="omni", radio=1,
+                    role="receiver", sha256=hashlib.sha256(data).hexdigest())
+    received = bytearray()
+    first = []
+
+    def send(line):
+        cmd, *args = line.split()
+        if cmd == "flash_begin":
+            assert args == ["RX1", str(size), str(chunk_count), f"{binascii.crc32(data):08x}", "2"]
+            usb.process_serial_in('{"type":"ota","ident":"RX1","phase":"begin_ok","otamax":%d}' % advertised)
+        elif cmd == "flash_data":
+            idx = int(args[0])
+            wire = (line + "\n").encode("ascii")
+            assert len(wire) <= 252 and len(wire) % 64 != 0
+            if idx == 0:
+                first.append(wire)
+                if len(first) == 1:
+                    usb.process_serial_in("ON 0 0 0 0 0 65535 0 0")
+                    return
+            assert len(received) == idx * stride
+            received.extend(bytes.fromhex(args[1]))
+            usb.process_serial_in(f"OA {idx} 2 {len(received)} 1")
+        elif cmd == "flash_end":
+            assert received == data
+            usb.process_serial_in('{"type":"ota","phase":"done","ident":"RX1"}')
+        elif cmd == "rxcfg":
+            usb.process_serial_in('{"type":"rxcfg","i":"RX1","fw":52,"bt":1,"rd":1}')
+
+    usb.parent.send_serial_command = send
+    ok, why = usb.start_ota_flash("RX1", path, expected=expected)
+    assert ok, why
+    usb.ota_driver._thread.join(timeout=5)
+    state = usb.ota_driver.snapshot()
+    assert state["verified"], state
+    assert state["chunk_bytes"] == stride and state["max_in_flight"] == 1
+    assert state["chunks_acked"] == chunk_count and state["bytes_acked"] == size
+    assert state["chunks_retried"] == 1 and first[0] == first[1]
+
+
+def test_sx_usb_incorrect_byte_count_stops_before_next_chunk(usb):
+    usb.parent.dongle_radio = ota.RADIO_SX1280
+    driver = usb.ota_driver
+    commands = []
+
+    def send(line):
+        cmd = line.split()[0]
+        commands.append(cmd)
+        if cmd == "flash_begin":
+            usb.process_serial_in('{"type":"ota","phase":"begin_ok","otamax":702}')
+        elif cmd == "flash_data":
+            usb.process_serial_in("OA 0 2 149 1")  # 64 extra hex characters
+
+    usb.parent.send_serial_command = send
+    data = image(version=b"byh-omni 52 nrf24,sx1280")
+    ok, why = driver.start_job("RX1", data, expected_project="byh_omni",
+                               target_radio=ota.RADIO_SX1280, chunk_bytes=702)
+    assert ok, why
+    driver._thread.join(timeout=5)
+    state = driver.snapshot()
+    assert commands == ["flash_begin", "flash_data", "flash_abort"]
+    assert state["phase"] == "error" and state["bytes_acked"] == 0
+    assert "149 bytes, expected 117" in state["error"]
 
 
 @pytest.mark.parametrize("platform,port,fw,missing_data,missing_ack", [

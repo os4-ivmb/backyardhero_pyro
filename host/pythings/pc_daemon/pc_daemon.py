@@ -538,6 +538,8 @@ class FireworkDaemon:
         self.dongle_board_type = None
         self.dongle_board_type_reported = False
         self.dongle_board_version = None
+        # Optional Omni report, independent of switch levels and overrides.
+        self.dongle_sense_report = None
         # v37: the dongle's radio (`rd`: 0 nRF24, 1 SX1280; None until a
         # heartbeat reports it, which older firmware never does -> nRF24)
         # and its OTA chunk size (`otamax`, SX1280 dongles only).
@@ -954,6 +956,7 @@ class FireworkDaemon:
         (C3) rather than operating on a half-open socket.
         """
         with self._setup_serial_lock:
+            self.dongle_sense_report = None
             sock = None
             try:
                 if getattr(self, 'tcp_socket', None):
@@ -1020,6 +1023,7 @@ class FireworkDaemon:
             except Exception:
                 pass
         self.tcp_socket = None
+        self.dongle_sense_report = None
         self._reset_command_window()
         # A partial line from the dead connection must not be prepended to
         # data from the new one.
@@ -1063,7 +1067,12 @@ class FireworkDaemon:
         thread and the show thread is daemonized, so a bounded signal is enough
         and avoids stalling serial RX."""
         old = getattr(self, 'protocol_handler', None)
-        if old is not None and getattr(old, 'running_show', False):
+        # running_show is only set at T-0. A show still in its countdown must
+        # stop too, or the orphaned thread would send its 433 cues with no
+        # way for Abort to reach it.
+        starting = getattr(old, 'status', None) in (
+            START_SEQUENCE_STEPS.START_PENDING, START_SEQUENCE_STEPS.START_CONFIRMED)
+        if old is not None and (getattr(old, 'running_show', False) or starting):
             print("Stopping in-flight show before swapping protocol handler.")
             try:
                 old.schedule_stop_event.set()
@@ -1080,6 +1089,7 @@ class FireworkDaemon:
         # A successful reopen clears a "couldn't find the hub" error from
         # the previous attempt, even when this event is debounced away.
         self.link_error = None
+        self.dongle_sense_report = None
         self._reset_command_window()
         self.mark_state_dirty()
         now = time.monotonic()
@@ -1182,6 +1192,7 @@ class FireworkDaemon:
                                     try:
                                         tcpsrvmsg = json.loads(line)
                                         if('tcpstatus' in tcpsrvmsg):
+                                            self.dongle_sense_report = None
                                             bypass = True
                                             print("Special TCPserv Message")
                                             cfg = tcpsrvmsg.get('serial_config') or {}
@@ -2592,6 +2603,17 @@ class FireworkDaemon:
             self.write_error("No show is loaded. Cannot start.")
             return
 
+        if self.protocol_handler.status == START_SEQUENCE_STEPS.ABORTED:
+            # Receivers may have fired part of the show, or missed the stop.
+            # Only a fresh load puts them all back in a known state.
+            self.write_error("The last run was aborted. Unload and load the show again before starting.")
+            return
+
+        if self.protocol_handler.status == START_SEQUENCE_STEPS.STOPPED:
+            # Running a finished show again: leave "finished" so the UI
+            # offers Launch.
+            self.protocol_handler.status = START_SEQUENCE_STEPS.LOADED
+
         if (self.protocol_handler.running_show
                 and self.protocol_handler.schedule_pause_event.is_set()):
             # A paused show resumes rather than starting again. In delegated
@@ -2686,6 +2708,14 @@ class FireworkDaemon:
             t for t in self.command_timer_threads if t.is_alive()
         ]
         print("All schedules stopped.")
+
+    def _current_dongle_sense(self):
+        """Expire the 1 Hz base report even while other serial traffic continues."""
+        report = self.dongle_sense_report
+        if (report is None or self.tcp_socket is None or self.dongle_link != "usb"
+                or time.monotonic() - report[0] > 3.5):
+            return None
+        return report[1]
 
     def update_state_file(self, force_file=False):
         """Publish current daemon state.
@@ -2803,6 +2833,7 @@ class FireworkDaemon:
             "dongle_board_type": self.dongle_board_type,
             "dongle_board_type_reported": self.dongle_board_type_reported,
             "dongle_board_version": self.dongle_board_version,
+            "dongle_board_sense": self._current_dongle_sense(),
             "dongle_radio": self.dongle_radio,
             "dongle_ota_max": self.dongle_ota_max,
             "settings": {

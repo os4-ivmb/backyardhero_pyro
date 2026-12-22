@@ -7,12 +7,12 @@ import { flashActive, receiverUsbFiles } from '../src/util/firmwareVersion.js';
 const target = { port: 'COM9', token: 'f'.repeat(64), mode: 'app', product: 'receiver', source: 'upload' };
 const identity = { node: 17, ident: 'RX17', board: 10 };
 
-function image(product) {
+function image(product, omniVersion = 49) {
   const b = Buffer.alloc(512);
   b[0] = 0xe9;
   b[23] = 1;
   b.writeUInt32LE(0xabcd5432, 32);
-  b.write(product === 'omni' ? 'byh-omni 49 nrf24,sx1280' : 'byh-receiver 38', 48);
+  b.write(product === 'omni' ? `byh-omni ${omniVersion} nrf24,sx1280` : 'byh-receiver 38', 48);
   b.write(product === 'omni' ? 'byh_omni' : 'os4_receiver', 80);
   b.write(trust.digest(b.subarray(0, -32)), b.length - 32, 'hex');
   return b.toString('base64');
@@ -42,6 +42,13 @@ test('USB jobs reject wrong products, invalid targets and incomplete or modified
   await assert.rejects(prepareReceiverUsb(full, 'id'), /Missing bootloader/);
   full.images.bootloader = image('receiver');
   await assert.rejects(prepareReceiverUsb(full, 'id'), /Invalid bootloader/);
+});
+
+test('full install checks the Omni pin map even when both images support SX1280', async () => {
+  const full = { ...target, mode: 'full', product: 'omni', identity: { ...identity, board: 12 } };
+  const prepare = (version) => prepareReceiverUsb({ ...full, images: { app: image('omni', version) } }, 'id');
+  await assert.rejects(prepare(51), /board v12 requires firmware v52/);
+  await assert.rejects(prepare(52), /Missing bootloader/);
 });
 
 test('full selection requires the four matching files regardless of picker order', () => {

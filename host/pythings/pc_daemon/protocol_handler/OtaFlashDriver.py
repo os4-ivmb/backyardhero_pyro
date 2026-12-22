@@ -56,6 +56,11 @@ SINGLE_CHUNKS_AFTER_RETRY = 16
 # v37+ SX1280 dongle) takes `flash_data` chunks up to that many bytes and
 # relays them as windowed radio frames. Anything else gets 29-byte chunks.
 OTA_CHUNK_BYTES_MAX = 4096
+# Omni v52 advertises six SX frames (702 bytes), but long USB writes
+# repeated parts of the command on macOS, overflowing the line parser.
+# One OTA_DATA2 frame fits in 248..252 bytes including hex, index and LF.
+SX_USB_CHUNK_BYTES = 117
+USB_CDC_PACKET_BYTES = 64
 
 
 def image_radios(version: Optional[str]) -> frozenset:
@@ -204,7 +209,7 @@ class OtaState:
     error: Optional[str] = None
     rate: int = DEFAULT_DATA_RATE
     radio: Optional[int] = None
-    # Bytes per `flash_data` chunk (29, or the dongle's `otamax`).
+    # Actual bytes per `flash_data` chunk after applying transport limits.
     chunk_bytes: int = OTA_CHUNK_BYTES
     max_in_flight: int = 1
     bytes_per_second: float = 0.0
@@ -287,6 +292,7 @@ class OtaFlashDriver:
         self._last_pong: Optional[dict] = None
         self._last_heartbeat: Optional[dict] = None
         self._ack_timeout = CHUNK_ACK_TIMEOUT_S
+        self._sx_usb = False
         self._after_reopen = None
         self._remote_error: Optional[str] = None
         self._rejoined = False
@@ -419,13 +425,19 @@ class OtaFlashDriver:
         if chunk_bytes < OTA_CHUNK_BYTES or chunk_bytes > OTA_CHUNK_BYTES_MAX:
             chunk_bytes = OTA_CHUNK_BYTES
 
-        # SX already batches radio packets into large serial lines. Keep it
-        # and unrecognized/legacy bases on the single-command path.
+        # otamax is a ceiling. The SX base learns the byte stride from
+        # chunk 0, so choose it once, before computing the flash_begin count.
+        usb = getattr(self.parent, "dongle_link", "usb") == "usb"
+        dongle_radio = getattr(self.parent, "dongle_radio", None)
+        sx_usb = usb and (target_radio == RADIO_SX1280 or dongle_radio == RADIO_SX1280)
+        if sx_usb:
+            chunk_bytes = min(chunk_bytes, SX_USB_CHUNK_BYTES)
+
+        # Only supported nRF24 bases can pipeline commands.
         window = 1
         ack_timeout = CHUNK_ACK_TIMEOUT_S
         if (chunk_bytes == OTA_CHUNK_BYTES and target_radio == RADIO_NRF24
-                and getattr(self.parent, "dongle_radio", None) == RADIO_NRF24
-                and getattr(self.parent, "dongle_link", "usb") == "usb"
+                and dongle_radio == RADIO_NRF24 and usb
                 and (getattr(self.parent, "dongle_fw_version", None) or 0) >= NRF_USB_MIN_FW):
             # Docker Desktop runs this daemon on Linux. The serial bridge
             # reports the Mac's actual device path in its config reply.
@@ -457,6 +469,7 @@ class OtaFlashDriver:
             self._pending_events.clear()
             self._remote_error = None
             self._ack_timeout = ack_timeout
+            self._sx_usb = sx_usb
             self._last_heartbeat = None
             self._last_pong = None
             self._rejoined = False
@@ -645,7 +658,12 @@ class OtaFlashDriver:
     def _send_data(self, idx: int):
         size = self.state.chunk_bytes
         start = idx * size
-        self._send(f"flash_data {idx} {self._image[start:start + size].hex()}")
+        line = f"flash_data {idx} {self._image[start:start + size].hex()}"
+        # Exact packet multiples can repeat the last USB packet. The
+        # daemon adds LF and sxParseHex ignores trailing spaces.
+        if self._sx_usb and (len(line) + 1) % USB_CDC_PACKET_BYTES == 0:
+            line += " "
+        self._send(line)
 
     def _fill_window(self, limit: int):
         while True:
@@ -776,13 +794,18 @@ class OtaFlashDriver:
 
             evt = self._next_event(self._ack_timeout, idx, detect_gap=attempt == 0)
             if evt and evt["phase"] == "ack":
+                end = min(self.state.total_bytes, (idx + 1) * self.state.chunk_bytes)
+                # SX has one command in flight. A different byte offset
+                # means the base and host disagree on what was appended.
+                if self._sx_usb and evt.get("bytes") != end:
+                    raise ValueError(f"SX OTA chunk {idx}: receiver reported {evt.get('bytes')} "
+                                     f"bytes, expected {end}. Check the USB connection.")
                 with self._lock:
                     del self._in_flight[idx]
                     if idx >= self.state.chunks_acked:
                         self._last_progress = time.monotonic()
                         self.state.chunks_acked = idx + 1
-                        self.state.bytes_acked = min(self.state.total_bytes,
-                                                     (idx + 1) * self.state.chunk_bytes)
+                        self.state.bytes_acked = end
                         elapsed = self._last_progress - self._stream_started
                         if elapsed > 0:
                             self.state.bytes_per_second = round(self.state.bytes_acked / elapsed, 1)

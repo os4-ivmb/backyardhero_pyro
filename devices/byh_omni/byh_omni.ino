@@ -10,24 +10,64 @@
 #include "omni_version.h"
 #include "omni_dongle.h"
 #include "omni_radio_power.h"
+#include "omni_link.h"       // v53: backup channel, clock path delay
 #include "omni_proto_ext.h"  // v45 wire additions shared with omni_dongle.cpp
 #include "omni_rf2.h"        // v45: RF2 network key (T9)
 
 // BYH Omni firmware.
 //
-// The omni runs on receiver hardware and boots into one of three roles:
+// The omni runs on receiver hardware and selects its role at boot:
 //
 //   * Receiver (default): full parity with os4_receiver.ino FW v30. The
 //     vNN / H# tags referenced in comments below are documented in that
 //     file's FW_VERSION history.
-//   * Dongle: selected when the host (dongle) module is plugged into the
-//     output header. The module ties BOARD_CT to ground through 200k, which
-//     puts the board-count ADC at or above DONGLE_SENSE_ADC_MIN.
+//   * Dongle: the host promoter (200k to ground on BOARD_CT) and an open
+//     sense line both select this role at DONGLE_SENSE_ADC_MIN or above.
+//     An unterminated cue chain also leaves the sense line open.
 //     Behaves like os4_dongle.ino over USB serial; see omni_dongle.cpp.
+//   * Switchless base: a directly attached end cap grounds BOARD_CT.
+//     USB only, with no promoter inputs or expansion outputs.
 //   * Hub dongle: dongle mode with the base expansion board's hub switch closed at
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
 //
+// v56: A consistently grounded BOARD_CT selects a switchless USB base.
+//   Report switchless_base independently of the current board_sense_hint.
+//
+// v55: Dongle status and host_inputs report the boot average (bcadc_boot)
+//   and current sample (bcadc) of BOARD_CT. board_sense_hint is a diagnostic
+//   estimate only. An open line and the 200k promoter can both clip.
+//
+// v54: 2026-12-22 - Dongle roles: USB output never waits on a host that has
+//   stopped reading (omni_usb_tx.h).
+//   * A host that left the port open without reading it used to hang the
+//     loop until the watchdog rebooted the base, losing its clock and
+//     receiver table. Whole lines are now queued, or dropped if the queue
+//     is full, with room kept for command acks and switch reports.
+//   * The base tells a live USB session from a pulled cable, a sleeping
+//     computer or a host that stopped reading (3 s). The status LEDs go
+//     back to pulsing blue, and `INFO: USB link back after ...` is sent
+//     when it returns.
+//   * Switch changes the host didn't get are reported again.
+//   * Hub role mirrors lines longer than 63 bytes (status JSON) to USB.
+//
+// v53: 2026-12-22 - STOP / fire ordering, backup channel, timing. Update the
+//   dongle and the receivers together.
+//   * STOP switches off cues that are already energised.
+//   * Dongle: a STOP (unicast or broadcast) also drops queued MANUAL_FIREs
+//     and unsent 433 repeats. Unanswered commands take turns, one exchange
+//     at a time, so dead receivers don't delay a STOP for live ones.
+//   * Dongle: 433 cues send one repeat per loop pass; `433stop` cancels
+//     them (caps bit 0x100).
+//   * SX1280 backup channel, 35 MHz from the primary (omni_link.h): retries
+//     alternate, a receiver that hears nothing for ~3 s searches both.
+//     Config extension backupChannel; rxcfg / status `bch`, entry `bk`.
+//   * SX1280 receiver no longer acknowledges a command its queue has no
+//     room for.
+//   * SX1280 show loads merge into 24-cue frames again; FLRC preamble 32
+//     bits; bulk SPI transfers; CLOCK_SYNC delay follows the link profile.
+// v52: Board v12 GPIOs in all three roles. Blank boards wait for the
+//   PCB revision over USB before driving revision-dependent pins.
 // v51: Preserve nRF24 ACK payloads during retries. Receiver traces report
 //   queue state and write failures. The base reports what arrived.
 // v50: USB dongle role recovers a stalled CDC link during receiver OTA
@@ -263,15 +303,9 @@
 #define BOARD_TYPE_OMNI      1
 #define BOARD_TYPE           BOARD_TYPE_OMNI
 
-// The omni runs on the receiver v10 PCB; SETBOARD overrides per unit.
-#define DEFAULT_BOARD_VERSION 10
-uint8_t boardVersion = DEFAULT_BOARD_VERSION;
-
-// Board-count ADC (13-bit raw) at or above this boots the dongle role: the
-// base expansion board's 200k to ground reads above every cue-board count (1-8 boards
-// read below 5000). An empty header also reads high and boots as a dongle,
-// which is intended. setup() prints the raw reading for calibration.
-#define DONGLE_SENSE_ADC_MIN 7000
+// Pre-v12 installations with a node ID but no board_ver used v10 + probe.
+#define LEGACY_BOARD_VERSION 10
+uint8_t boardVersion = 0;
 
 // Base expansion board wiring. Inputs are bit indexes on the module's 74HC165
 // (index 0 = input A). They have pulldowns, so a closed switch reads high.
@@ -289,7 +323,8 @@ uint8_t boardVersion = DEFAULT_BOARD_VERSION;
 enum OmniRole : uint8_t {
   OMNI_ROLE_RECEIVER = 0,
   OMNI_ROLE_DONGLE,
-  OMNI_ROLE_HUB_DONGLE
+  OMNI_ROLE_HUB_DONGLE,
+  OMNI_ROLE_SWITCHLESS_BASE
 };
 OmniRole omniRole = OMNI_ROLE_RECEIVER;
 
@@ -414,7 +449,8 @@ uint32_t prevPollMs     = 0;
 #define DISCONNECT_GAP_MULTIPLIER 6UL
 
 Adafruit_NeoPixel strip(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
-Adafruit_NeoPixel statusStrip(STATUS_LED_COUNT, STATUS_LED_PIN, NEO_GRB + NEO_KHZ800);
+// GPIO17 is an input on v12. Bind the strip only after hardware selection.
+Adafruit_NeoPixel statusStrip(STATUS_LED_COUNT, -1, NEO_GRB + NEO_KHZ800);
 
 uint32_t COLOR_CONT_NEEDED = strip.Color(180, 0, 0);
 uint32_t COLOR_CONT_ACHIEVED = strip.Color(0, 175, 0);
@@ -826,13 +862,15 @@ static inline uint64_t receiverReadAddress() {
   return RF_ADDR_ENTROPY_MASK ^ (systemSalt() + RECEIVER_BASE + (uint64_t)NODE_ID);
 }
 
-// ADDITIONAL_CLOCK_TX_OFFSET (ms): empirical compensation for the time between
+// clockTxOffsetMs() (ms): empirical compensation for the time between
 // the dongle stamping the timestamp and the receiver applying it. Tune by
 // observing show-firing alignment between receivers.
 // With the min-delay clock filter (T23) this is the MINIMUM path delay
 // (stamp-to-apply on a first-attempt frame), not the average: ~1ms. Re-tune
 // on the bench with two receivers on a scope.
-const int64_t ADDITIONAL_CLOCK_TX_OFFSET = 1;
+// v53: on the SX1280 it follows the link profile (LoRa frames take ~9 ms on
+// air); 1 ms on the nRF24 and FLRC as before.
+static inline int64_t clockTxOffsetMs() { return isSx() ? omni_sx::clockPathMs() : 1; }
 
 int64_t clock_offset = 0;
 uint32_t targetTimes[257];
@@ -982,7 +1020,7 @@ void handleManualFire(ManualFireMessage* msg) {
 // and delay (a frame that got through on an auto-retry, loop latency) only
 // ever makes a candidate smaller. So the LARGEST recent candidate is the one
 // with the least delay. clock_offset = max(candidates younger than
-// SYNC_MAX_AGE_MS) + ADDITIONAL_CLOCK_TX_OFFSET. Relative crystal drift is
+// SYNC_MAX_AGE_MS) + clockTxOffsetMs(). Relative crystal drift is
 // ~1ms over the 20s window, so don't lengthen it.
 #define SYNC_WIN 8
 #define SYNC_MAX_AGE_MS 20000UL
@@ -1028,7 +1066,7 @@ void handleClockSync(ClockSyncMessage* msg, uint8_t msgSize, uint32_t rxMs) {
   syncCandNext = (syncCandNext + 1) % SYNC_WIN;
   if (syncCandCount < SYNC_WIN) syncCandCount++;
   if (!bestSyncCandidate(nowMs, &best)) best = cand;
-  clock_offset = best + ADDITIONAL_CLOCK_TX_OFFSET;
+  clock_offset = best + clockTxOffsetMs();
 }
 
 void handleStartLoad(StartLoadMessage* msg) {
@@ -1264,6 +1302,10 @@ void handleGeneric(GenericMessage* msg, uint8_t msgSize) {
       showStartTime = 0;
       showPauseTimeAcc = 0;
       beatFlashCount = 0;
+      // v53: end pulses already running instead of letting them time out.
+      memset(targetFiring, 0, sizeof(targetFiring));
+      fireChanged = false;
+      refreshFiring();
       break;
     case GENERIC_RESET:
       resetSystem();
@@ -2066,14 +2108,13 @@ void buildConfigResponse(ReceiverConfigResponseMessage* msg) {
 }
 
 // v45: the extension block that follows the 17-byte response
-// (RX_CAP_CONFIG_EXT). RF2 fields stay at their "none" values until those
-// features land.
+// (RX_CAP_CONFIG_EXT).
 void buildConfigExt(ReceiverConfigExt* ext) {
   memset(ext, 0, sizeof(*ext));
   ext->ver           = CONFIG_EXT_VERSION;
   ext->powerCapDbm   = isSx() ? sxPowerCapDbm : 127;
   ext->profile       = isSx() ? sxProfile : CONFIG_EXT_NONE;
-  ext->backupChannel = CONFIG_EXT_NONE;
+  ext->backupChannel = isSx() ? omni_sx::backupChannel() : CONFIG_EXT_NONE;   // v53
   ext->rfConfigGen   = rfGen;
   ext->rfPendingGen  = rfPendingGen;
 }
@@ -2220,6 +2261,8 @@ void notePollContact(uint32_t nowMs) {
     if (pollGapCount < POLL_GAP_SAMPLES) pollGapCount++;
   }
   prevPollMs = nowMs;
+  // v53: how long to wait before searching the backup channel.
+  if (isSx()) omni_sx::setHuntSilence(omniHuntSilenceMs(pollGapEstimateMs()));
 }
 
 // ---------------------------------------------------------------------------
@@ -2232,15 +2275,8 @@ void notePollContact(uint32_t nowMs) {
 // via the Arduino Preferences wrapper) so one binary serves all units;
 // commissioning is done after-the-fact over USB serial (receiver v14).
 
-void loadBoardVersionFromNVS() {
-  identityPrefs.begin(IDENTITY_NS, true);  // read-only
-  boardVersion = identityPrefs.getUChar(CONFIG_KEY_BOARD_VERSION, DEFAULT_BOARD_VERSION);
-  identityPrefs.end();
-  if (boardVersion == 0) boardVersion = DEFAULT_BOARD_VERSION;
-}
-
 bool saveBoardVersionToNVS(uint8_t newBoardVersion) {
-  if (newBoardVersion == 0) return false;
+  if (newBoardVersion == 0 || newBoardVersion > OMNI_PINS_V12.rev) return false;
   identityPrefs.begin(IDENTITY_NS, false);  // read/write
   size_t wrote = identityPrefs.putUChar(CONFIG_KEY_BOARD_VERSION, newBoardVersion);
   identityPrefs.end();
@@ -2255,6 +2291,8 @@ void loadIdentityFromNVS() {
   if (NODE_ID == 0) {
     NODE_ID = identityPrefs.getUChar(IDENTITY_KEY_ID, 0);
   }
+  boardVersion = identityPrefs.getUChar(CONFIG_KEY_BOARD_VERSION, 0);
+  if (!boardVersion && NODE_ID) boardVersion = LEGACY_BOARD_VERSION;
   size_t got = identityPrefs.getString(IDENTITY_KEY_IDENT, RECEIVER_IDENT, sizeof(RECEIVER_IDENT));
   if (got == 0) {
     strncpy(RECEIVER_IDENT, "RX???", sizeof(RECEIVER_IDENT));
@@ -2628,7 +2666,7 @@ bool handleProvisioningLine(const char* line) {
     Serial.print(boardVersion);
     // v37: flash_omni.py reads RADIO= to pick / guard the image.
     Serial.print(F(" RADIO="));
-    Serial.print(radioKind == OMNI_RADIO_SX1280 ? F("sx1280") : F("nrf24"));
+    Serial.print(!omniPins ? F("unknown") : isSx() ? F("sx1280") : F("nrf24"));
     Serial.print(F(" FW="));
     Serial.print(FW_VERSION);
     // v45: RF2 network key fingerprint (none = not provisioned).
@@ -2673,6 +2711,10 @@ bool handleProvisioningLine(const char* line) {
 
   // T26: RF channel / system ID. Must match the dongle's settings.
   if (strncmp(line, "GETRF", 5) == 0) {
+    if (!omniPins) {
+      Serial.println(F("ERR GETRF -- set board revision first"));
+      return true;
+    }
     Serial.print(F("RF_CHANNEL="));
     Serial.print(rfChannel);
     Serial.print(F(" RF_SYSTEM_ID="));
@@ -2703,11 +2745,15 @@ bool handleProvisioningLine(const char* line) {
   }
 
   // v37: radio override. 0 = auto (NVS board version, then probe),
-  // 1 = force nRF24 pins, 2 = force SX1280 (v11) pins.
+  // 1 = force nRF24 pins on legacy boards, 2 = force SX1280.
   if (strncmp(line, "SETRADIO ", 9) == 0) {
     int v = -1;
     if (sscanf(line + 9, "%d", &v) != 1 || v < 0 || v > 2) {
       Serial.println(F("ERR SETRADIO -- usage: SETRADIO <0 auto|1 nrf24|2 sx1280>"));
+      return true;
+    }
+    if (v == 1 && boardVersion == OMNI_PINS_V12.rev) {
+      Serial.println(F("ERR SETRADIO -- board v12 requires SX1280"));
       return true;
     }
     if (!saveRadioOverrideToNVS((uint8_t)v)) {
@@ -2781,8 +2827,8 @@ bool handleProvisioningLine(const char* line) {
   if (strncmp(line, "SETBOARD ", 9) == 0) {
     int newBoardVersion = -1;
     int n = sscanf(line + 9, "%d", &newBoardVersion);
-    if (n != 1 || newBoardVersion < 1 || newBoardVersion > 255) {
-      Serial.println(F("ERR SETBOARD -- usage: SETBOARD <1-255>"));
+    if (n != 1 || newBoardVersion < 1 || newBoardVersion > OMNI_PINS_V12.rev) {
+      Serial.println(F("ERR SETBOARD -- usage: SETBOARD <1-12>"));
       return true;
     }
     if (!saveBoardVersionToNVS((uint8_t)newBoardVersion)) {
@@ -2811,9 +2857,13 @@ bool handleProvisioningLine(const char* line) {
     int newBoardVersion = -1;
     char newIdent[sizeof(RECEIVER_IDENT)] = {0};
     int n = sscanf(line + 6, "%d %15s %d", &newId, newIdent, &newBoardVersion);
+    if (n == 2 && !omniPins) {
+      Serial.println(F("ERR SETID -- include the board revision: SETID <node_id> <ident> <board_version>"));
+      return true;
+    }
     if ((n != 2 && n != 3) || newId < 1 || newId > 65535 ||
-        (n == 3 && (newBoardVersion < 1 || newBoardVersion > 255))) {
-      Serial.println(F("ERR SETID -- usage: SETID <1-65535> <ident> [board_version 1-255]"));
+        (n == 3 && (newBoardVersion < 1 || newBoardVersion > OMNI_PINS_V12.rev))) {
+      Serial.println(F("ERR SETID -- usage: SETID <1-65535> <ident> [board_version 1-12]"));
       return true;
     }
     // The status frame carries at most 8 ident characters (the 10th byte
@@ -3176,22 +3226,26 @@ void updateStatusLEDs() {
 }
 
 // Averaged so a single noisy sample can't flip the boot role.
-int readBoardCountRaw() {
+OmniBoardSense readBoardSense() {
   const int SAMPLES = 8;
   int32_t sum = 0;
+  OmniBoardSense sense = {0, 8191, 0};
   for (int i = 0; i < SAMPLES; i++) {
-    sum += analogRead(BOARD_CT_PIN);
+    const int raw = analogRead(BOARD_CT_PIN);
+    if (raw < sense.minimum) sense.minimum = raw;
+    if (raw > sense.maximum) sense.maximum = raw;
+    sum += raw;
     delay(2);
   }
-  return (int)(sum / SAMPLES);
+  sense.average = sum / SAMPLES;
+  return sense;
 }
 
-bool boardCountIndicatesDongleModule(int raw) {
-  return raw >= DONGLE_SENSE_ADC_MIN;
-}
-
+// Each cue board adds a series resistor (R18, 1k on cue v3/v4/v4.1).
+// The end cap grounds the far end. Exclude ground from the one-board band.
 void setBoardCount(int targetY) {
-  if      (targetY < 1100) NUM_BOARDS = 1;
+  if      (targetY <= END_CAP_ADC_MAX) NUM_BOARDS = 0;
+  else if (targetY < 1100) NUM_BOARDS = 1;
   else if (targetY < 1900) NUM_BOARDS = 2;
   else if (targetY < 2500) NUM_BOARDS = 3;
   else if (targetY < 3150) NUM_BOARDS = 4;
@@ -3372,20 +3426,21 @@ void handleInputMode() {
   displayInputStates(shiftInput);
 }
 
-void setup() {
-  // Board version changes pin mappings and output-enable polarity, so it must
-  // be loaded before any hardware is initialized.
-  loadBoardVersionFromNVS();
-  loadRadioConfigFromNVS();
-  // v37: settle the hardware revision (radio, BOARD_CT and BATT pins)
-  // before any pin is driven or the board-count ADC is read. See omni_hw.h.
-  omniSelectHardware(boardVersion, radioOverride, &radioProbeRan, &radioProbeFound);
+void setupBoardPins() {
+  if (!omniSelectHardware(boardVersion, radioOverride, &radioProbeRan, &radioProbeFound)) return;
   radioKind = omniPins->radio;
-  // A v11 board still on the default board version reports 11 (not saved).
-  if (isSx() && boardVersion < 11) boardVersion = 11;
+  if (isSx()) boardVersion = omniPins->rev;
 
   pinMode(SHIFT_OUT_OE, OUTPUT);
   setCueOutputsEnabled(false);
+  if (omniPins->oeSense != OMNI_PIN_NONE) {
+    pinMode(omniPins->oeSense, INPUT);  // external divider, no internal pulls
+  }
+  if (omniPins == &OMNI_PINS_V12) {
+    pinMode(OMNI_V12_AUXOUT, INPUT);
+    pinMode(OMNI_V12_RF_DIO3, INPUT);
+    pinMode(OMNI_V12_RF_DIO2, INPUT);
+  }
 
   pinMode(SHIFT_OUT_CLOCK, OUTPUT);
   pinMode(SHIFT_OUT_LATCH, OUTPUT);
@@ -3398,6 +3453,38 @@ void setup() {
   // (writeOutputShiftRegister); the dongle roles turn it on once the role
   // is known, below, because the host module keys 433 MHz through the chain.
 
+  pinMode(SHIFT_IN_CLOCK, OUTPUT);
+  pinMode(SHIFT_IN_LATCH, OUTPUT);
+  pinMode(SHIFT_IN_DATA, INPUT);
+  statusStrip.setPin(STATUS_LED_PIN);
+}
+
+// setupBoardPins() has already disabled the output chain. Only the legacy
+// high-band path needs the promoter shift registers. Never promote a single
+// low sample, or count an intermittently grounded line as a cue board.
+void selectBootRole(const OmniBoardSense& sense, uint8_t& hostInputs) {
+  hostInputs = 0;
+  if (sense.maximum <= END_CAP_ADC_MAX) {
+    omniRole = OMNI_ROLE_SWITCHLESS_BASE;
+  } else if (sense.minimum <= END_CAP_ADC_MAX) {
+    omniRole = OMNI_ROLE_RECEIVER;
+    setBoardCount(0);  // no usable boards
+  } else if (sense.average >= DONGLE_SENSE_ADC_MIN) {
+    hostInputs = omni_dongle::readHostInputs();
+    omniRole = (hostInputs & (1 << HOST_IN_HUB_INDEX)) ? OMNI_ROLE_HUB_DONGLE
+                                                       : OMNI_ROLE_DONGLE;
+    setCueOutputsEnabled(true);
+  } else {
+    omniRole = OMNI_ROLE_RECEIVER;
+    setBoardCount(sense.average);
+  }
+}
+
+void setup() {
+  loadIdentityFromNVS();
+  loadRadioConfigFromNVS();
+  setupBoardPins();
+
   // Dongle mode pipelines OTA `flash_data` lines over USB; the default 256B
   // CDC RX buffer drops bytes between loop iterations. Must precede begin().
   Serial.setRxBufferSize(2048);
@@ -3407,48 +3494,41 @@ void setup() {
   Serial.setTxTimeoutMs(50);
   delay(100);
 
+  loadRfKeyFromNVS();
+  if (!omniPins) {
+    Serial.println(F("Board revision required. Use SETBOARD or SETID with the PCB revision."));
+    return;
+  }
 
   // H7: pin the ADC to 13-bit so calculateBatteryLevel / setBoardCount
   // thresholds (raw up to ~7400 / ~5000) aren't silently broken by a core
   // default of 12-bit (which caps raw at 4095 -> battery always reads min).
   analogReadResolution(13);
 
-  loadIdentityFromNVS();
   loadFireDurationFromNVS();
   loadRfConfigFromNVS();
-  loadRfKeyFromNVS();
   loadRfGenFromNVS();
 
-  pinMode(SHIFT_IN_CLOCK, OUTPUT);
-  pinMode(SHIFT_IN_LATCH, OUTPUT);
-  pinMode(SHIFT_IN_DATA, INPUT);
-
-  int boardCountRaw = readBoardCountRaw();
+  const OmniBoardSense sense = readBoardSense();
   uint8_t hostInputs = 0;
-  if (boardCountIndicatesDongleModule(boardCountRaw)) {
-    hostInputs = omni_dongle::readHostInputs();
-    omniRole = (hostInputs & (1 << HOST_IN_HUB_INDEX)) ? OMNI_ROLE_HUB_DONGLE
-                                                       : OMNI_ROLE_DONGLE;
-  } else {
-    setBoardCount(boardCountRaw);
-  }
-  // v46: dongle roles keep the old always-on OE (433 MHz keying shifts out
-  // through omni_dongle.cpp without touching OE). Receivers stay off.
-  if (omniRole != OMNI_ROLE_RECEIVER) setCueOutputsEnabled(true);
+  selectBootRole(sense, hostInputs);
+  const bool switchlessBase = omniRole == OMNI_ROLE_SWITCHLESS_BASE;
 
   Serial.print(F("Board Version: ")); Serial.println(boardVersion);
   Serial.print(F("Radio: "));
   Serial.print(isSx() ? F("SX1280") : F("nRF24"));
-  if (radioOverride != 0) Serial.print(F(" (NVS override)"));
+  if (radioOverride == 1 && isSx()) Serial.print(F(" (ignored nRF24 override)"));
+  else if (radioOverride != 0) Serial.print(F(" (NVS override)"));
   else if (radioProbeRan)  Serial.print(radioProbeFound ? F(" (probe found SX1280)") : F(" (probe: none)"));
   Serial.println();
   Serial.print(F("FW Version: "));    Serial.println(FW_VERSION);
-  Serial.print(F("Board-count ADC: ")); Serial.println(boardCountRaw);
-  if (omniRole != OMNI_ROLE_RECEIVER) {
+  Serial.print(F("Board-count ADC: ")); Serial.println(sense.average);
+  if (omniRole == OMNI_ROLE_DONGLE || omniRole == OMNI_ROLE_HUB_DONGLE) {
     Serial.print(F("Host inputs: 0b")); Serial.println(hostInputs, BIN);
   }
   Serial.print(F("Role: "));
-  if (omniRole == OMNI_ROLE_HUB_DONGLE)  Serial.println(F("hub dongle"));
+  if (switchlessBase)                    Serial.println(F("switchless USB base"));
+  else if (omniRole == OMNI_ROLE_HUB_DONGLE) Serial.println(F("hub dongle"));
   else if (omniRole == OMNI_ROLE_DONGLE) Serial.println(F("dongle"));
   else                                   Serial.println(F("receiver"));
   Serial.print(F("Ident: "));         Serial.println(RECEIVER_IDENT);
@@ -3464,6 +3544,8 @@ void setup() {
   if (omniRole != OMNI_ROLE_RECEIVER) {
     OmniDongleConfig cfg;
     cfg.boardVersion       = boardVersion;
+    cfg.boardCountAdcBoot  = sense.average;
+    cfg.switchlessBase     = switchlessBase;
     cfg.radio              = radioKind;
     cfg.sxProfile          = sxProfile;
     cfg.sxPowerDbm         = sxPowerDbm;
@@ -3588,6 +3670,11 @@ void setup() {
 }
 
 void loop() {
+  if (!omniPins) {
+    serviceSerialProvisioning();
+    delay(10);
+    return;
+  }
   if (omniRole != OMNI_ROLE_RECEIVER) {
     omni_dongle::loop();
     return;

@@ -1,12 +1,31 @@
 #include "omni_hw.h"
 
-//                              rev radio              sck miso mosi cs  ce/rst busy           dio1           rxen           txen           ct batt
-const OmniPinSet OMNI_PINS_PRE_V6 = { 1, OMNI_RADIO_NRF24,  36, 37,  35,  33, 34, OMNI_PIN_NONE, OMNI_PIN_NONE, OMNI_PIN_NONE, OMNI_PIN_NONE, 2, 3 };
-const OmniPinSet OMNI_PINS_V6_V10 = { 6, OMNI_RADIO_NRF24,  35, 33,  34,  36, 37, OMNI_PIN_NONE, OMNI_PIN_NONE, OMNI_PIN_NONE, OMNI_PIN_NONE, 2, 3 };
-const OmniPinSet OMNI_PINS_V11    = { 11, OMNI_RADIO_SX1280, 34, 36,  35,  33, 21, 38,            37,            1,             2,             3, 4 };
+// Each row groups SPI + CE/reset, SX control, then the board GPIOs.
+// rev, radio,           SCK MISO MOSI CS CE/RST
+//   BUSY DIO1 RXEN TXEN
+//   CT BATT OE CONT_IN STATUS_LED OE_SENSE
+const OmniPinSet OMNI_PINS_PRE_V6 = {
+  1, OMNI_RADIO_NRF24,   36, 37, 35, 33, 34,
+  OMNI_PIN_NONE, OMNI_PIN_NONE, OMNI_PIN_NONE, OMNI_PIN_NONE,
+  2, 3, 13, 12, 17, OMNI_PIN_NONE
+};
+const OmniPinSet OMNI_PINS_V6_V10 = {
+  6, OMNI_RADIO_NRF24,   35, 33, 34, 36, 37,
+  OMNI_PIN_NONE, OMNI_PIN_NONE, OMNI_PIN_NONE, OMNI_PIN_NONE,
+  2, 3, 13, 12, 17, OMNI_PIN_NONE
+};
+const OmniPinSet OMNI_PINS_V11 = {
+  11, OMNI_RADIO_SX1280, 34, 36, 35, 33, 21,
+  38, 37, 1, 2,
+  3, 4, 13, 12, 17, OMNI_PIN_NONE
+};
+const OmniPinSet OMNI_PINS_V12 = {
+  12, OMNI_RADIO_SX1280, 34, 36, 35, 33, 21,
+  40, 39, 1, 2,
+  4, 3, 14, 13, 12, 17
+};
 
-// Default until omniSelectHardware() runs: matches the pre-v11 behaviour.
-const OmniPinSet* omniPins = &OMNI_PINS_V6_V10;
+const OmniPinSet* omniPins = nullptr;
 
 // Bit-banged SPI mode 0 on the v11 pins, MSB first. ~1 MHz; only used for
 // the probe, which moves a handful of bytes.
@@ -85,11 +104,18 @@ const OmniPinSet* omniSelectHardware(uint8_t nvsBoardVersion, uint8_t radioOverr
   if (probed) *probed = false;
   if (probeFound) *probeFound = false;
 
-  if (radioOverride == 2) {
+  if (nvsBoardVersion == 0 || nvsBoardVersion > OMNI_PINS_V12.rev) {
+    // An SX1280 probe cannot distinguish v11 from v12. GPIO13 changes
+    // direction, so wait for a known board before configuring either map.
+    omniPins = nullptr;
+  } else if (nvsBoardVersion == OMNI_PINS_V12.rev) {
+    // A stale nRF24 bench override must never remap the v12 outputs.
+    omniPins = &OMNI_PINS_V12;
+  } else if (radioOverride == 2) {
     omniPins = &OMNI_PINS_V11;
   } else if (radioOverride == 1) {
     omniPins = (nvsBoardVersion < 6) ? &OMNI_PINS_PRE_V6 : &OMNI_PINS_V6_V10;
-  } else if (nvsBoardVersion >= 11) {
+  } else if (nvsBoardVersion == 11) {
     omniPins = &OMNI_PINS_V11;
   } else if (nvsBoardVersion < 6) {
     omniPins = &OMNI_PINS_PRE_V6;

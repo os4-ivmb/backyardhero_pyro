@@ -7,6 +7,7 @@ import { inventoryUsageRows } from "@/util/showInventoryUsage";
 import { formatShowCreatedAt } from "@/util/showStats";
 import { asyncAlert, asyncConfirm } from "@/components/common/AsyncPrompt";
 import CurrentlyFiring from "./CurrentlyFiring";
+import BaseSwitchStatus from "./BaseSwitchStatus";
 
 // Collapsible details drawer. Replaces the always-visible MultiShowSection
 // tab strip. Holds:
@@ -90,9 +91,12 @@ export default function ShowDetails({
             {tab === "firing" ? (
               <CurrentlyFiring show={show} timeCursor={timeCursor} />
             ) : tab === "status" ? (
-              <p className="text-fg-secondary leading-relaxed">
-                {explainer || "No active status."}
-              </p>
+              <>
+                <BaseSwitchStatus />
+                <p className="text-fg-secondary leading-relaxed">
+                  {explainer || "No active status."}
+                </p>
+              </>
             ) : tab === "actions" ? (
               <ShowActions show={show} />
             ) : hasErrors ? (

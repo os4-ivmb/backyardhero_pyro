@@ -5,8 +5,22 @@
 
 #include "omni_pins.h"
 
+// 13-bit BOARD_CT. The high band includes both an open line and a promoter.
+// Reserve just the bottom ~0.8% for a directly grounded end cap. A short
+// or a failed ADC can look identical, so keep local outputs disabled.
+constexpr int END_CAP_ADC_MAX = 64;
+constexpr int DONGLE_SENSE_ADC_MIN = 7000;
+
+struct OmniBoardSense {
+  int average;
+  int minimum;
+  int maximum;
+};
+
 struct OmniDongleConfig {
   uint8_t  boardVersion;
+  uint16_t boardCountAdcBoot;  // 13-bit average used for role selection
+  bool     switchlessBase;     // fixed at boot, independent of later ADC samples
   // v37: radio fitted to this board (omniSelectHardware()) and the stored
   // SX1280 link settings (NVS sx_prof / sx_pwr / sx_pcap, SETSX).
   OmniRadioKind radio;

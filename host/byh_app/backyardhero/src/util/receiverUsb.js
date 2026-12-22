@@ -41,6 +41,8 @@ export async function prepareReceiverUsb(body, job) {
   // An unidentified Omni must get the dual-radio build. No assumption about
   // the radio on the base (which may not even be connected).
   const checked = checkImage(app, product, null, release);
+  if (product === 'omni' && identity?.board === 12 && checked.version < 52)
+    throw new Error('Omni board v12 requires firmware v52 or later. Earlier builds use the v11 GPIOs.');
   if (checked.sha256 === trust.legacy[product][2]) throw new Error('Select a current receiver build.');
   const stem = PRODUCT_BIN_PREFIX[product] + '_v' + checked.version;
   const expected = { job_id: job, product, version: checked.version, port, token,

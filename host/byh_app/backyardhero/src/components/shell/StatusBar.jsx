@@ -97,6 +97,7 @@ export default function StatusBar() {
     isManualFire,
     daemonActive,
     deviceRunning,
+    switchlessBase,
     deviceIsTransmitting,
     wsAlive,
     isShowLoaded,
@@ -148,6 +149,7 @@ export default function StatusBar() {
     };
     socket.onerror = () => {};
     socket.onclose = () => {
+      useStateAppStore.getState().clearBaseSense();
       setIsConnected(false);
       socketRef.current = null;
       scheduleReconnect();
@@ -429,7 +431,7 @@ export default function StatusBar() {
                 tone={dongleTone}
                 pulse={dongleTone === "armed" || dongleTone === "live"}
               />
-              <span className="eyebrow">Base</span>
+              <span className="eyebrow">{linkOk && switchlessBase ? "Switchless base" : "Base"}</span>
               {/* Distinct TX pulse — only visible while the daemon reports
                   the device transmitting. Lives next to the dongle stat
                   because that's the signal it qualifies. */}

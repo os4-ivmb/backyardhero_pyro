@@ -39,7 +39,8 @@ const SYNC_NUDGE_MS = 50;
 //   Staged, not loaded, start sw on     → Primary: "Start switch ON"  (danger, disabled)
 //   Staged, not loaded                  → Primary: "Load"             Secondary: Unstage / Preview
 //   Loaded, errors                      → Primary: "Resolve errors"   Secondary: Unload
-//   Loaded, post-show (STOPPED/ABORTED) → Primary: "Show finished"    hint: cycle switch / unload
+//   Loaded, finished (STOPPED)          → Primary: "Show finished"    hint: cycle switch / unload
+//   Loaded, aborted (ABORTED)           → Primary: "Show aborted"     hint: unload and load again
 //   Loaded, awaiting client start       → Primary: "Launch"           Secondary: Abort
 //   Loaded, ok, ARM off, start on       → Primary: "ARM switch is OFF" (danger)
 //   Loaded, ok, not armed               → Primary: "Awaiting ARM"     hint: "Turn the key on the box"
@@ -710,9 +711,14 @@ export default function ShowControl({
         icon: aborted
           ? <FaTriangleExclamation aria-hidden />
           : <FaCircleCheck aria-hidden />,
-        hint: startSwActive
-          ? "Cycle the start switch off to run again, or unload."
-          : "Run again, or unload to stage another show.",
+        // The daemon refuses to start an aborted show until it's reloaded.
+        hint: aborted
+          ? (startSwActive
+            ? "Turn the start switch off, then unload and load the show again."
+            : "Unload and load the show again before running it.")
+          : startSwActive
+            ? "Cycle the start switch off to run again, or unload."
+            : "Run again, or unload to stage another show.",
       };
     }
     if (waitingClientStart && dstc) return {

@@ -156,6 +156,9 @@ def test_show_runs_normally_without_suspend(handler_env):
     assert fired == [0.0, 1.0, 2.0, 5.0]
     assert not stops
     assert not errors
+    # The console shows "Show finished" on STOPPED.
+    assert h.status == phm.START_SEQUENCE_STEPS.STOPPED
+    assert h.running_show is False
 
 
 def test_monotonic_jump_aborts_without_burst(handler_env):

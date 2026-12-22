@@ -1,5 +1,6 @@
 #include "omni_sx.h"
 #include "omni_radio_power.h"
+#include "omni_link.h"
 
 #include <SPI.h>
 #include <RadioLib.h>
@@ -44,8 +45,9 @@ namespace omni_sx {
 #define SX_SPI_HZ 8000000
 
 // FLRC preamble length in bits, as passed to beginFLRC (also used by
-// flrcAirUs below).
-#define SX_FLRC_PREAMBLE_BITS 16
+// airTimeUs below). v53: 32, the longest the chip takes (was 16), for more
+// AGC settling time; +25 us a frame at 650 kb/s.
+#define SX_FLRC_PREAMBLE_BITS 32
 // Dongle: time allowed, on top of the reply's time on air, for the
 // receiver to finish receiving the request, wake its task, read the frame
 // and start transmitting. Only spent in full when no reply comes.
@@ -90,7 +92,7 @@ class OmniHal : public RadioLibHal {
   void spiBegin() override {}   // SPI.begin() is done once with the board pins
   void spiBeginTransaction() override { spi_.beginTransaction(settings_); }
   void spiTransfer(uint8_t* out, size_t len, uint8_t* in) override {
-    for (size_t i = 0; i < len; i++) in[i] = spi_.transfer(out[i]);
+    spi_.transferBytes(out, in, len);   // v53: was one call per byte
   }
   void spiEndTransaction() override { spi_.endTransaction(); }
   void spiEnd() override {}
@@ -121,7 +123,9 @@ class OmniSx1280 : public SX1280 {
 static Module*     mod = nullptr;
 static OmniSx1280* radio = nullptr;
 static Config   cfg;
-static uint8_t  chApplied = SX_CH_DEFAULT;
+static uint8_t  chApplied = SX_CH_DEFAULT;   // primary channel
+static uint8_t  chTuned = SX_CH_DEFAULT;     // where the chip is now (v53)
+static uint8_t  clockPath = 1;               // clockPathMs()
 static int8_t   pwrApplied = SX_PWR_DEFAULT_DBM;
 static uint8_t  rxgApplied = RF_RXG_SX_DEFAULT;
 static uint16_t selfNode = 0;
@@ -141,6 +145,10 @@ static uint16_t lastCrc = 0;
 static uint32_t lastSeqMs = 0;
 static bool     haveLastSeq = false;
 static uint32_t lastRxMs = 0;
+// v53 backup channel search (omni_link.h). The silence limit is set by the
+// main loop, the rest belongs to the radio task (under the lock).
+static OmniHunt hunt;
+static volatile uint32_t huntSilenceMs = HUNT_SILENCE_MIN_MS;
 static volatile uint32_t dropped = 0;
 // micros() at the last DIO1 rising edge (receiver ISR).
 static volatile uint32_t dio1Us = 0;
@@ -180,6 +188,14 @@ static inline void unlock() { if (spiMutex) xSemaphoreGive(spiMutex); }
 
 uint8_t effectiveChannel(uint8_t requested) {
   return (requested >= SX_CH_MIN && requested <= SX_CH_MAX) ? requested : SX_CH_DEFAULT;
+}
+
+static inline uint8_t backupChannelNow() { return omniBackupChannel(chApplied); }
+
+// Move the chip to a channel. Caller holds the lock; standby only.
+static void tune(uint8_t ch) {
+  if (ch == chTuned) return;
+  if (radio->setFrequency(2400.0f + (float)ch) == RADIOLIB_ERR_NONE) chTuned = ch;
 }
 
 int8_t clampPower(int8_t requestedDbm, int8_t capDbm) {
@@ -286,6 +302,9 @@ static int16_t setupModem() {
   // Reply window: the receiver needs to finish receiving our frame, wake
   // its task, read it and transmit a full-size reply.
   replyTimeoutUs = airTimeUs(SX_HDR_LEN + 40) + SX_REPLY_TURNAROUND_US;
+  clockPath = omniClockPathMs(airTimeUs(SX_HDR_LEN + 10));   // CLOCK_SYNC is 10 bytes
+  chTuned = chApplied;
+  hunt.reset(millis());
 #if SX_FAST_PATH
   fastInit();
 #endif
@@ -456,6 +475,7 @@ static void handleRxFrame(const uint8_t* buf, size_t len, uint32_t rxMs, uint32_
   uint8_t flags = buf[H_FLAGS];
   if ((flags & 0xF0) != SXF_VER) return;
   if (flags & SXF_REPLY) return;   // another receiver's reply
+  hunt.heard(rxMs);                // the dongle is on this channel
   uint16_t node = (uint16_t)buf[H_NODE] | ((uint16_t)buf[H_NODE + 1] << 8);
   bool bcast = (node == SX_NODE_BROADCAST);
   if (!bcast && node != selfNode) return;
@@ -466,6 +486,10 @@ static void handleRxFrame(const uint8_t* buf, size_t len, uint32_t rxMs, uint32_
     uint8_t seq = buf[H_SEQ];
     uint16_t c = crc16(pl, plen);
     bool dup = haveLastSeq && seq == lastSeq && c == lastCrc && (rxMs - lastSeqMs) < DUP_WINDOW_MS;
+    // v53: never acknowledge a command that can't be delivered. Without a
+    // reply or a recorded seq, the dongle's retry gets another chance. This
+    // task is the queue's only writer, so the space can't vanish.
+    if (!dup && plen > 0 && uxQueueSpacesAvailable(rxQueue) == 0) { dropped++; return; }
     sendReplyFrame(seq, (flags & SXF_LQ) != 0);
     lastSeq = seq;
     lastCrc = c;
@@ -526,11 +550,20 @@ static void serviceRadioIrq() {
 #endif
 }
 
+// v53: look for the dongle on the other channel after a silence.
+static void serviceHunt() {
+  if (!isStarted || !hunt.due(millis(), huntSilenceMs)) return;
+  radio->standby();
+  tune(hunt.onBackup ? backupChannelNow() : chApplied);
+  startRx();
+}
+
 static void rxTaskMain(void*) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
     lock();
     serviceRadioIrq();
+    serviceHunt();
     unlock();
   }
 }
@@ -619,6 +652,8 @@ bool reconfigure(const Config& c) {
     chApplied = effectiveChannel(cfg.channel);
     pwrApplied = clampPower(cfg.powerDbm, cfg.powerCapDbm);
     st = radio->setFrequency(2400.0f + (float)chApplied);
+    chTuned = chApplied;
+    hunt.reset(millis());
     if (st == RADIOLIB_ERR_NONE) st = radio->setOutputPower(pwrApplied);
     if (st == RADIOLIB_ERR_NONE && cfg.profile != PROFILE_LORA_SF7) {
       uint8_t sw[4];
@@ -637,6 +672,9 @@ bool reconfigure(const Config& c) {
 
 const Config& config() { return cfg; }
 uint8_t appliedChannel() { return chApplied; }
+uint8_t backupChannel() { return backupChannelNow(); }
+uint8_t clockPathMs() { return clockPath; }
+void setHuntSilence(uint32_t ms) { huntSilenceMs = ms; }
 int8_t appliedPowerDbm() { return pwrApplied; }
 uint8_t appliedRxGain() { return rxgApplied; }
 
@@ -663,8 +701,8 @@ static inline void putHeader(uint8_t* f, uint8_t flags, uint8_t seq, uint16_t no
 bool transact(uint16_t node, const void* req, uint8_t len,
               uint8_t* reply, uint8_t replyCap,
               uint8_t retries, uint16_t gapUs,
-              TxResult* res, StampFn stamp) {
-  TxResult r = { false, 0, 0, 0, SX_LQ_NONE, SX_LQ_NONE, SX_LQ_NONE, SX_LQ_NONE, 0, 0 };
+              TxResult* res, StampFn stamp, ChannelPlan plan) {
+  TxResult r = { false, 0, 0, 0, SX_LQ_NONE, SX_LQ_NONE, SX_LQ_NONE, SX_LQ_NONE, 0, 0, false };
   if (!isStarted || len > SX_MAX_PAYLOAD) { if (res) *res = r; return false; }
   uint8_t f[SX_MAX_FRAME];
   uint8_t seq = ++txSeq;
@@ -677,6 +715,9 @@ bool transact(uint16_t node, const void* req, uint8_t len,
     memcpy(f + SX_HDR_LEN, req, len);
     if (stamp) stamp(f + SX_HDR_LEN, len);
     r.tries++;
+    bool onBackup = plan == CH_BACKUP_FIRST;
+    if (plan != CH_PRIMARY_ONLY && omniAttemptOnOther(attempt)) onBackup = !onBackup;
+    tune(onBackup ? backupChannelNow() : chApplied);
     uint32_t txDone = 0;
 #if SX_FAST_PATH
     if (!fastTx(f, SX_HDR_LEN + len, &txDone)) continue;
@@ -719,6 +760,7 @@ bool transact(uint16_t node, const void* req, uint8_t len,
         }
         r.replyLen = pl;
         r.ok = true;
+        r.backup = onBackup;
         r.txDoneUs = txDone;
         r.rxDoneUs = rxDone;
         break;
@@ -735,7 +777,7 @@ bool transact(uint16_t node, const void* req, uint8_t len,
   return r.ok;
 }
 
-bool sendNoReply(uint16_t node, const void* buf, uint8_t len) {
+bool sendNoReply(uint16_t node, const void* buf, uint8_t len, bool onBackup) {
   if (!isStarted || len > SX_MAX_PAYLOAD) return false;
   uint8_t f[SX_MAX_FRAME];
   putHeader(f, 0, ++txSeq, node);
@@ -743,8 +785,11 @@ bool sendNoReply(uint16_t node, const void* buf, uint8_t len) {
   lock();
 #if SX_FAST_PATH
   radio->standby();
+  tune(onBackup ? backupChannelNow() : chApplied);
   bool ok = fastTx(f, SX_HDR_LEN + len, nullptr);
 #else
+  radio->standby();
+  tune(onBackup ? backupChannelNow() : chApplied);
   bool ok = radio->transmit(f, SX_HDR_LEN + len) == RADIOLIB_ERR_NONE;
 #endif
   unlock();
@@ -753,7 +798,7 @@ bool sendNoReply(uint16_t node, const void* buf, uint8_t len) {
 
 float sampleRssi(uint8_t ch, uint16_t dwellUs) {
   radio->standby();
-  radio->setFrequency(2400.0f + (float)ch);
+  tune(ch);
   radio->startReceive();
   delayMicroseconds(dwellUs);
   float v = radio->getRSSI(false);
@@ -763,7 +808,7 @@ float sampleRssi(uint8_t ch, uint16_t dwellUs) {
 
 void restoreChannel() {
   radio->standby();
-  radio->setFrequency(2400.0f + (float)chApplied);
+  tune(chApplied);
 #if SX_FAST_PATH
   fastInit();   // sampleRssi went through RadioLib's startReceive
 #endif

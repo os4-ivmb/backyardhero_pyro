@@ -6,20 +6,21 @@
 // Hardware-revision selection, run first thing in setup() before any pin
 // is driven or the board-count ADC is read.
 //
-//   nvsBoardVersion >= 11   -> v11 (SX1280) pins, no probe
-//   nvsBoardVersion <  6    -> pre-v6 (nRF24) pins, no probe
-//   otherwise (6..10, which includes the default 10 an unprovisioned v11
-//   board reads) -> probe for an SX1280 on the v11 pins, else v6-v10 pins.
+//   0 or unknown -> no map, USB provisioning only
+//   12           -> v12 SX1280 pins, even with a stale radio override
+//   11           -> v11 SX1280 pins, no probe
+//   1..5         -> pre-v6 nRF24 pins, no probe
+//   6..10        -> legacy probe for a v11 SX1280, else v6-v10 nRF24
 //
 // radioOverride (NVS "radio"): 0 = auto, 1 = force nRF24, 2 = force SX1280.
-// The override picks the pin set without probing (bench use).
+// On legacy boards the override picks the pin set without probing.
 //
 // Returns the selected set and stores it in `omniPins`. *probed is set
 // when the probe ran, *probeFound when it found an SX1280.
 const OmniPinSet* omniSelectHardware(uint8_t nvsBoardVersion, uint8_t radioOverride,
                                      bool* probed, bool* probeFound);
 
-// The probe itself. Safe on every revision:
+// The legacy probe runs only on revisions 6..10:
 //   * GPIO36 is held as INPUT_PULLUP: on v6-v10 that is the nRF24 CSN, so
 //     the nRF never drives GPIO33 (its MISO); on v11 it is the SX1280 MISO.
 //   * GPIO21 (v11 NRESET, v10 unused LED_BUILTIN2 line) gets one 1ms low

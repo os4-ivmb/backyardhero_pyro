@@ -13,7 +13,10 @@ from config_loader import load_system_config
 from .OtaFlashDriver import (
     OtaFlashDriver, OTA_CHUNK_BYTES, RADIO_NRF24, RADIO_SX1280, image_radios,
 )
-from .CommandWindow import RESULT_NAMES
+from .CommandWindow import (
+    ACK_TIMEOUT_LORA_S, ACK_TIMEOUT_S, RESULT_DROPPED, RESULT_NAMES,
+    RESULT_TIMEOUT, result_ok,
+)
 from .firmware_confirmation import report
 from .DongleFlashDriver import DongleFlashDriver
 from .beat_flash import beat_flash_plan
@@ -157,6 +160,10 @@ RX_CAP_RADIO_POWER = 0x40
 # the receiver's cap and link profile (pcap / sxp) when the receiver reports
 # them (RX_CAP_CONFIG_EXT).
 DONGLE_CAP_POWER_CAP = 0x40
+# SX1280 link profile 3 (status tick `sxp`): LoRa SF7, the slow robust one.
+SX_PROFILE_LORA = 3
+# byh_omni v53: `433stop` drops 433 repeats that haven't gone out yet.
+DONGLE_CAP_433_STOP = 0x100
 RX_CAP_CONFIG_EXT = 0x80
 # The SX1280 drive limit before the RFX2401C (omni_sx.h SX_PWR_HARD_MAX_DBM)
 # and the lowest setting; the firmware clamps to these too.
@@ -175,6 +182,12 @@ def chunk_list(lst, n):
     """Yield successive n-sized chunks from lst."""
     for i in range(0, len(lst), n):
         yield lst[i:i + n]
+
+def battery_percent(level):
+    """Receivers report battery as a 5-253 byte, not a percentage. Same
+    conversion as the receiver cards, so the start check and the screen
+    agree. None when the receiver hasn't reported one."""
+    return None if level is None else int(level) * 100 // 256
 
 class START_SEQUENCE_STEPS(Enum):
     STANDBY = 0
@@ -1780,6 +1793,7 @@ class BYHProtocolHandler:
 
     def process_serial_in(self, msg):
         if msg.startswith("INFO: reset_reason="):
+            self.parent.dongle_sense_report = None
             # The bridge also reopens after a plain USB reconnect. Preserve
             # the boot marker in non-debug reports to tell the two apart.
             print(f"Dongle boot: {msg}")
@@ -1949,6 +1963,16 @@ class BYHProtocolHandler:
                     except (TypeError, ValueError):
                         self.parent.dongle_board_type = 0
                     self.parent.dongle_board_type_reported = 'bt' in msg_obj
+                    # Only an explicit Omni boot mode can describe the switch
+                    # source. Never infer it from idle GPIOs or an ADC reading.
+                    switchless = msg_obj.get('switchless_base')
+                    if self.parent.dongle_board_type == 1 and isinstance(switchless, bool):
+                        self.parent.dongle_sense_report = (time.monotonic(), {
+                            "switchless_base": switchless,
+                            "hint": msg_obj.get('board_sense_hint'),
+                        })
+                    else:
+                        self.parent.dongle_sense_report = None
                     # v37: radio and OTA chunk size. No `rd` = nRF24.
                     try:
                         self.parent.dongle_radio = int(msg_obj.get('rd', RADIO_NRF24))
@@ -2024,6 +2048,11 @@ class BYHProtocolHandler:
                     window = self._window()
                     if window is not None:
                         window.note_caps(msg_obj.get('caps', 0))
+                        window.ack_timeout_s = (
+                            ACK_TIMEOUT_LORA_S
+                            if self.parent.dongle_radio == RADIO_SX1280
+                            and self.parent.dongle_sx_profile == SX_PROFILE_LORA
+                            else ACK_TIMEOUT_S)
                     try:
                         self.parent.dongle_caps = int(msg_obj.get('caps', 0) or 0)
                     except (TypeError, ValueError):
@@ -2091,6 +2120,31 @@ class BYHProtocolHandler:
     def _rf433_repetition(self):
         return clamp_rf433_repeat(getattr(self.parent, "rf433_repetition", RF433_REPEAT_DEFAULT))
 
+    def _send_manual_fire(self, dev_id, zone, target):
+        """Send one native manual fire and report it if it doesn't arrive.
+
+        Never waits and never re-sends: the dongle already retried, and a
+        repeat after a lost answer could fire the cue a second time."""
+        cmd = f"fire {dev_id} {target - 1}"
+        window = self._window()
+        if window is None or self._cmd_targets_ignored(cmd):
+            self.parent.send_serial_command(cmd)
+            return
+
+        def report(fut):
+            res = fut.result()
+            if result_ok(res):
+                return
+            if res == RESULT_TIMEOUT:
+                why = "the base did not confirm it. It may have fired; check before retrying"
+            elif res == RESULT_DROPPED:
+                why = "cancelled by a stop, or the base's queue was full"
+            else:
+                why = RESULT_NAMES.get(res, res)
+            self.parent.write_error(f"Manual fire {zone}:{target} on {dev_id}: {why}.")
+
+        window.submit(cmd, priority=True).add_done_callback(report)
+
     def fire_item(self, item):
         print(f"Issuing fire command for {item['id']} at {item['startTime']} with async_fire:{item['async_fire']}")
         if(item['async_fire']):
@@ -2136,7 +2190,7 @@ class BYHProtocolHandler:
                     self.parent.write_error("Can not manually fire Bilusocn as the zone/target couldnt be parsed... did you put a letter in a zone?")
             else:
                 if(self.receiver_is_connected(dev_id)):
-                    self.parent.send_serial_command(f"fire {dev_id} {target - 1}")
+                    self._send_manual_fire(dev_id, zone, target)
                 else:
                     self.parent.write_error("Manual fire failed as device is not connected")
                     return False
@@ -2309,6 +2363,7 @@ class BYHProtocolHandler:
                 cmds.append(startload)
             cmds.extend(chunks)
         failures = self._send_batch(cmds, retry=0, abort_event=abort)
+        self._note_load_sent(plan)
         if not failures or abort.is_set():
             return
         # Retry once. A receiver whose START_LOAD failed gets its whole load
@@ -2323,10 +2378,19 @@ class BYHProtocolHandler:
             else:
                 retry_cmds.extend(c for c in chunks if c in failed_cmds)
         failures = self._send_batch(retry_cmds, retry=0, abort_event=abort)
+        self._note_load_sent(plan)
         if failures:
             # The supervisor re-sends on its timer and fails the load if a
             # receiver never completes; just log what the dongle reported.
             print(f"Load: frames not delivered: {self._describe_failures(failures)}")
+
+    def _note_load_sent(self, plan):
+        """Count the supervisor's quiet time from when the frames went out,
+        not from when they were queued (seconds apart on a slow link)."""
+        now = time.monotonic()
+        for ident, _startload, _chunks in plan:
+            if ident in self._load_state:
+                self._load_state[ident]["last_send"] = now
 
     #Figure out which ones we need to preload (native) and which we fire via. daemon (433 Bilusocn).. or if we have zones+targets that we cant fire. Annotates firing array.
     def load_targets_to_devices(self, firing_array, showId):
@@ -2402,6 +2466,9 @@ class BYHProtocolHandler:
             print("Waiting for receivers to report loaded.")
             return False
         else:
+            # Only 433 MHz cues: no receiver to wait for, so this is the
+            # whole load (_complete_load() never runs).
+            self.show_loaded = True
             self.status = START_SEQUENCE_STEPS.LOADED
             return True
 
@@ -2509,12 +2576,16 @@ class BYHProtocolHandler:
         self._last_stop_all_mono = time.monotonic()
         self._stop_generation += 1
         gen = self._stop_generation
+        # 433 cues have no receiver to stop, so the dongle drops the repeats
+        # it hasn't sent (also with no receivers registered at all).
+        if int(getattr(self.parent, 'dongle_caps', 0) or 0) & DONGLE_CAP_433_STOP:
+            self.parent.send_serial_command("433stop")
         idents = self._nrf_receiver_idents(self.async_load_targets)
         if not idents:
             return
         print(f"stop_all ({reason}): {len(idents)} receiver(s)")
-        # One broadcast reaches every receiver within a few ms (T27, opt-in);
-        # the unicast passes below still go to each receiver.
+        # One broadcast reaches every receiver within a few ms (T27, see
+        # _broadcast_enabled); the unicast passes below still go to each one.
         self._broadcast(BCAST_STOP)
         self._send_stop_pass(idents)
         threading.Thread(
@@ -2524,19 +2595,28 @@ class BYHProtocolHandler:
             daemon=True,
         ).start()
 
-    def _broadcast_enabled(self):
-        """Broadcast control (T27) is opt-in: the dongle must support it and
-        the protocol config must set `use_broadcast_control` (it depends on
-        every nRF24 module in the fleet honouring no-ACK frames, which needs
-        a bench test first)."""
-        caps = int(getattr(self.parent, 'dongle_caps', 0) or 0)
-        return bool(caps & DONGLE_CAP_BCAST) and bool(self.config.get('use_broadcast_control', False))
+    def _broadcast_enabled(self, op):
+        """Whether to send control `op` as a broadcast too (T27). The dongle
+        must support it.
+
+        `use_broadcast_control` in the protocol config turns on every op. It
+        is off by default because it depends on every nRF24 module in the
+        fleet honouring no-ACK frames, which needs a bench test first. The
+        SX1280 link has no such dependency, so STOP and PAUSE always
+        broadcast there. SHOW_START and PLAY don't: a broadcast also reaches
+        receivers the operator has ignored, and those must not start."""
+        if not int(getattr(self.parent, 'dongle_caps', 0) or 0) & DONGLE_CAP_BCAST:
+            return False
+        if self.config.get('use_broadcast_control', False):
+            return True
+        return (op in (BCAST_STOP, BCAST_PAUSE)
+                and getattr(self.parent, 'dongle_radio', None) == RADIO_SX1280)
 
     def _broadcast(self, op, show_id=0, at_ms=0):
         """Send one broadcast control command ahead of the unicast fan-out.
         Additive: the unicast commands still follow, so a receiver that
         missed the broadcast is covered either way. Returns True if sent."""
-        if not self._broadcast_enabled():
+        if not self._broadcast_enabled(op):
             return False
         self._send_batch([f"bcast {int(op)} {int(show_id or 0)} {int(at_ms or 0)}"],
                          priority=True, legacy_spacing_s=0, retry=0, wait=False)
@@ -2719,7 +2799,8 @@ class BYHProtocolHandler:
     def run_precheck(self):
         """
         Verify for the current firing_array that:
-         - Every receiver's battery >= min_battery_to_fire_pct
+         - Every native receiver's battery >= min_battery_to_fire_pct
+           (433 MHz receivers are receive-only and never report one)
          - For async_fire entries, the continuity bit for that cue is present
         Returns a list of error messages (empty list means precheck passed).
         """
@@ -2744,14 +2825,15 @@ class BYHProtocolHandler:
             status = self.receivers.get(dev_id, {}).get('status', {})
 
             # --- Battery check ---
-            batt = status.get('battery')
-            if batt is None:
-                errors.append(f"Precheck: No battery info for receiver '{dev_id}'.")
-            elif batt < min_batt_pct:
-                errors.append(
-                    f"Precheck: Receiver '{dev_id}' battery at {batt}% "
-                    f"(below minimum {min_batt_pct}%)."
-                )
+            if entry.get('type') != "BILUSOCN_433_TX_ONLY":
+                batt_pct = battery_percent(status.get('battery'))
+                if batt_pct is None:
+                    errors.append(f"Precheck: No battery info for receiver '{dev_id}'.")
+                elif batt_pct < min_batt_pct:
+                    errors.append(
+                        f"Precheck: Receiver '{dev_id}' battery at {batt_pct}% "
+                        f"(below minimum {min_batt_pct}%)."
+                    )
 
             # --- Continuity check (only if async and required) ---
             if require_cont and entry.get('async_fire'):
@@ -3170,5 +3252,7 @@ class BYHProtocolHandler:
         print("Show grace period complete.")
         self.running_show = False
         self.parent.led_handler.update("show_run_state", RUN_STATE.OFF.value)
-        self.status = START_SEQUENCE_STEPS.LOADED
+        # Finished, and still loaded. start_schedule() moves this back to
+        # LOADED when the operator starts it again.
+        self.status = START_SEQUENCE_STEPS.STOPPED
         return

@@ -35,8 +35,8 @@ Four modes:
 
 `--node N`, `--ident NAME`, and `--board-version N` skip the prompts.
 
-From v49 the standard image supports both radios. Archived images are
-checked against the board when a specific file is selected.
+From v49 the standard image supports both radios. Board v12 requires
+firmware v52 or later. Use --full --board-version 12 for a new v12 unit.
 
 Dependencies are installed automatically into devices/utils/.venv on
 first run (pyserial + esptool). No manual pip install needed; macOS
@@ -142,6 +142,7 @@ from serial.tools.list_ports_common import ListPortInfo  # noqa: E402
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKETCH_DIR = (SCRIPT_DIR / ".." / "byh_omni").resolve()
 BIN_DIR = SKETCH_DIR / "bin"
+V12_MIN_FW = 52
 
 # Per-version artifact filenames produced by build_omni.sh:
 #   byh_omni_v<N>.bin             -- app, flashed at 0x10000
@@ -298,13 +299,12 @@ def prompt_ident(default: str) -> str:
 
 
 def prompt_board_version() -> int:
-    # No default: a wrong board version picks the wrong pins (v11 = SX1280).
-    # Read it off the PCB silkscreen.
+    # v11 and v12 share a radio but use different GPIOs.
     while True:
-        raw = input("Omni board version, as printed on the PCB (e.g. 10, 11): ").strip()
-        if raw.isdigit() and 1 <= int(raw) <= 255:
+        raw = input("Omni board version, as printed on the PCB (e.g. 10, 11, 12): ").strip()
+        if raw.isdigit() and 1 <= int(raw) <= 12:
             return int(raw)
-        print("  must be an integer from 1-255")
+        print("  must be an integer from 1-12")
 
 
 # ---------------------------------------------------------------------------
@@ -552,7 +552,8 @@ def read_until_any(ser: serial.Serial, needles: list[str], timeout_s: float) -> 
 
 # Replies to the GETID / GETRF provisioning commands. Anchored to a line
 # start so "OK SETID NODE_ID=..." (the pre-restart ack) never matches.
-GETID_RE = re.compile(r"(?m)^NODE_ID=(\d+) IDENT=(\S*) BOARD_VERSION=(\d+)(?: RADIO=(\w+))?")
+GETID_RE = re.compile(r"(?m)^NODE_ID=(\d+) IDENT=(\S*) BOARD_VERSION=(\d+)"
+                      r"(?: RADIO=(\w+))?(?: FW=(\d+))?(?: [^\r\n]*)?\r?\n")
 GETRF_RE = re.compile(r"(?m)^RF_CHANNEL=(\d+) RF_SYSTEM_ID=(\d+)")
 
 
@@ -616,13 +617,20 @@ def poll_command(
     return None
 
 
-def wait_for_identity(port: str, *, timeout_s: float = 20.0) -> tuple[int, str, int] | None:
+def check_board_firmware(board: int, version: int) -> None:
+    if board == 12 and version < V12_MIN_FW:
+        raise SystemExit(f"[flash_omni] board v12 needs Omni firmware v{V12_MIN_FW} or later")
+
+
+def wait_for_identity(port: str, *, timeout_s: float = 20.0, target_board: int | None = None) -> tuple[int, str, int] | None:
     """Poll GETID until the omni answers. Returns (node_id, ident,
     board_version), or None on timeout. node_id 0 = unprovisioned."""
     log(f"waiting for omni on {port} to answer GETID...")
     m = poll_command(port, "GETID", GETID_RE, timeout_s=timeout_s)
     if m is None:
         return None
+    if target_board is not None:
+        check_board_firmware(target_board, int(m[5] or 0))
     return int(m.group(1)), m.group(2), int(m.group(3))
 
 
@@ -645,8 +653,8 @@ def _send_restarting_command(port: str, command: str, ok: str, err_tag: str) -> 
     time.sleep(1.5)
 
 
-def _require_alive(port: str) -> tuple[int, str, int]:
-    seen = wait_for_identity(port)
+def _require_alive(port: str, target_board: int | None = None) -> tuple[int, str, int]:
+    seen = wait_for_identity(port, target_board=target_board)
     if seen is None:
         raise SystemExit(
             f"[flash_omni] omni on {port} never answered GETID.\n"
@@ -678,7 +686,7 @@ def send_setid_and_confirm(port: str, node_id: int, ident: str, board_version: i
 
 def set_board_version_and_confirm(port: str, board_version: int) -> None:
     """Set only the persisted hardware board version and verify the restart."""
-    _require_alive(port)
+    _require_alive(port, board_version)
     _send_restarting_command(port, f"SETBOARD {board_version}", "OK SETBOARD", "ERR SETBOARD")
     seen = wait_for_identity(port)
     seen_board = seen[2] if seen else None
@@ -763,7 +771,7 @@ def post_flash_confirm_identity(port: str) -> tuple[int | None, str | None, int 
 def post_flash_provision(port: str, node_id: int, ident: str, board_version: int) -> None:
     """After a --full or --set-id flash: wait for the omni to answer, then
     send SETID and confirm the new identity after the restart."""
-    seen_id, seen_ident, _ = _require_alive(port)
+    seen_id, seen_ident, _ = _require_alive(port, board_version)
     log(f"omni is up (currently NODE_ID={seen_id} IDENT={seen_ident or '-'}); provisioning...")
     send_setid_and_confirm(port, node_id, ident, board_version)
 
@@ -828,10 +836,13 @@ def parse_args() -> argparse.Namespace:
         "--dual", action="store_true", help=argparse.SUPPRESS,
     )
     p.add_argument(
-        "--board-version", type=int,
-        help="omni hardware board version (1-255). Skips the prompt for --full / --set-id / --set-board.",
+        "--board-version", type=int, choices=range(1, 13), metavar="REV",
+        help="omni hardware board version (1-12). Skips the prompt for --full / --set-id / --set-board.",
     )
-    return p.parse_args()
+    args = p.parse_args()
+    if args.board_version is not None and not (args.full or args.set_id or args.set_board):
+        p.error("--board-version requires --full, --set-id or --set-board")
+    return args
 
 
 def collect_identity_prompts(args: argparse.Namespace) -> tuple[int, str, int]:
@@ -846,8 +857,6 @@ def collect_identity_prompts(args: argparse.Namespace) -> tuple[int, str, int]:
         if args.board_version is not None
         else prompt_board_version()
     )
-    if not (1 <= board_version <= 255):
-        raise SystemExit(f"[flash_omni] board version out of range: {board_version}")
     return node_id, ident, board_version
 
 
@@ -889,8 +898,6 @@ def _main(args: argparse.Namespace) -> int:
             if args.board_version is not None
             else prompt_board_version()
         )
-        if not (1 <= board_version <= 255):
-            raise SystemExit(f"[flash_omni] board version out of range: {board_version}")
         port = args.port = args.port or prompt_port()
         set_board_version_and_confirm(port, board_version)
         return 0
@@ -940,18 +947,12 @@ def _main(args: argparse.Namespace) -> int:
     log(f"using port: {port}")
 
 
-    if args.full:
+    if args.full or args.set_id:
         node_id, ident, board_version = collect_identity_prompts(args)
+        check_board_firmware(board_version, wanted)
         port = args.port = run_esptool_flash(port, flash_pairs)
         # Send SETID with the hardware board version in one
         # transaction/restart once the omni answers GETID.
-        post_flash_provision(port, node_id, ident, board_version)
-        confirm_version("omni", port, wanted)
-        return 0
-
-    if args.set_id:
-        node_id, ident, board_version = collect_identity_prompts(args)
-        port = args.port = run_esptool_flash(port, flash_pairs)
         post_flash_provision(port, node_id, ident, board_version)
         confirm_version("omni", port, wanted)
         return 0

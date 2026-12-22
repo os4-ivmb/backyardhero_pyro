@@ -1,6 +1,6 @@
 #pragma once
 
-// SX1280 link layer for omni v11 (RadioLib SX1280 + RFX2401C PA/LNA).
+// SX1280 link layer for Omni v11 and v12 (RadioLib SX1280 + RFX2401C PA/LNA).
 //
 // The nRF24 gave the protocol hardware auto-ACK with ACK payloads, auto
 // retransmit, hardware duplicate suppression and per-pipe addressing. This
@@ -18,6 +18,8 @@
 //   * Software retries on the dongle; every retry carries the same seq and
 //     the receiver answers a duplicate again without re-delivering it, so a
 //     retried MANUAL_FIRE never fires twice.
+//   * v53: retries alternate with a backup channel, and a receiver that
+//     stops hearing the dongle searches both (omni_link.h).
 //   * Broadcast (node 0xFFFF) and no-reply unicast frames are never
 //     answered.
 //   * DIO1 (RX / TX done) drives the receiver task by interrupt; the dongle
@@ -87,7 +89,10 @@ bool started();
 // change re-runs the modem setup.
 bool reconfigure(const Config& cfg);
 const Config& config();          // as requested
-uint8_t appliedChannel();
+uint8_t appliedChannel();        // primary
+uint8_t backupChannel();         // v53: derived from it (omni_link.h)
+// v53: transmit-to-receive delay of a CLOCK_SYNC on this profile, ms.
+uint8_t clockPathMs();
 int8_t  appliedPowerDbm();
 uint8_t appliedRxGain();
 // One GetStatus round trip; false if the chip doesn't answer sanely.
@@ -110,6 +115,8 @@ bool pop(RxFrame& f);
 // Restart reception (disconnect recovery).
 void rearm();
 uint32_t droppedFrames();
+// v53: search the backup channel after this long without the dongle.
+void setHuntSilence(uint32_t ms);
 // Link quality of the last frame this receiver received (SX_LQ_NONE if
 // none yet): RSSI dBm at the chip, SNR dB x4 (LoRa only).
 int8_t lastRxRssi();
@@ -134,16 +141,22 @@ struct TxResult {
   // v45 (T8): micros() when the answered request finished transmitting and
   // when its reply finished arriving (0 if none). For time sync (T11).
   uint32_t txDoneUs, rxDoneUs;
+  bool     backup;      // v53: answered on the backup channel
 };
+
+// v53: which channels an exchange may use. Only receivers that report a
+// backup channel (config extension) listen there.
+enum ChannelPlan : uint8_t { CH_PRIMARY_ONLY, CH_PRIMARY_FIRST, CH_BACKUP_FIRST };
 
 // Request / reply exchange with up to `retries` retransmissions spaced by
 // gapUs. reply may be null. Returns true when a reply arrived.
 bool transact(uint16_t node, const void* req, uint8_t len,
               uint8_t* reply, uint8_t replyCap,
               uint8_t retries, uint16_t gapUs,
-              TxResult* res, StampFn stamp = nullptr);
+              TxResult* res, StampFn stamp = nullptr,
+              ChannelPlan plan = CH_PRIMARY_ONLY);
 // Unacknowledged frame (node may be SX_NODE_BROADCAST).
-bool sendNoReply(uint16_t node, const void* buf, uint8_t len);
+bool sendNoReply(uint16_t node, const void* buf, uint8_t len, bool onBackup = false);
 // Instantaneous RSSI (dBm) on a channel, for the spectrum scan. Leaves the
 // radio in standby; call reconfigure()/restore afterwards.
 float sampleRssi(uint8_t ch, uint16_t dwellUs);

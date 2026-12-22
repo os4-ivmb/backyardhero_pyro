@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import useStateAppStore from "@/store/useStateAppStore";
+import { switchlessBaseStatus } from "@/util/dongleLink";
 
 // ---------------------------------------------------------------------------
 // useAppMode
@@ -162,6 +163,7 @@ export default function useAppMode() {
   }, [mode.id]);
 
   // Sub-flags returned for legitimate finer-grained branches.
+  const wsAlive = !!clientRxAt && Date.now() - clientRxAt < 4500;
   return {
     mode,
     isArmed: !!fw.device_is_armed,
@@ -179,9 +181,8 @@ export default function useAppMode() {
     daemonActive: !!fw.daemon_active,
     deviceRunning: !!fw.device_running,           // dongle heartbeat in last 10s
     deviceIsTransmitting: !!fw.device_is_transmitting, // dongle sent traffic in last 10s
-    wsAlive:
-      !!clientRxAt &&
-      Date.now() - clientRxAt < 4500,
+    wsAlive,
+    switchlessBase: switchlessBaseStatus(fw, wsAlive),
     activeProtocol: fw.active_protocol || null,
     fwCursor: stateData?.fw_cursor ?? null,
   };

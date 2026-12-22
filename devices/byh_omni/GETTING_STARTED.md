@@ -43,10 +43,34 @@ If the board does not show up as a serial device, force boot flash mode by:
 4. Release both buttons - the board should now appear in bootloader mode
 
 
-### Board v11 (SX1280 radio)
-Board v11 replaces the nRF24L01+ with an SX1280 behind the RFX2401C PA/LNA. The v49+ image supports both radios. Older files may support only one radio. Check the embedded descriptor before using archived builds.
+### Board v12 requires Omni firmware v52 or later
 
-- **Provisioning:** set the board version to 11 (`flash_omni.py --set-board --board-version 11`, or `SETBOARD 11` over serial). A v11 board left at the default 10 is still detected at boot by an SX1280 probe, and the boot log says `Radio: SX1280 (probe found SX1280)`. `WIPEID` keeps the board version.
+Use the standard Omni image for receivers, USB dongles and Wi-Fi hubs. **Select board revision 12 during the first USB install.** Older firmware accepts the number 12 but drives the v11 GPIOs. Both revisions have an SX1280, so the radio alone cannot identify the PCB.
+
+From the repository root, build and provision a new v12 board with
+
+```bash
+devices/utils/build_omni.sh
+devices/utils/flash_omni.py --full --board-version 12
+```
+
+The installer prompts for a node number. In the host's USB **Full install** screen, the equivalent is to select all four v52 files and enter **12** as the board revision. A blank board waits on USB with the status LEDs off until the board revision is set. For a base without a node ID, send `SETBOARD 12` over USB serial at 115200 after installing v52. Check that `GETID` reports `BOARD_VERSION=12 RADIO=sx1280 FW=52` for this build. Routine updates and `WIPEID` retain the saved revision.
+
+| Signal | v11 GPIO | v12 GPIO |
+| --- | --- | --- |
+| Battery ADC / board-count ADC | 4 / 3 | 3 / 4 |
+| Status LEDs | 17 | 12 |
+| Continuity and host inputs | 12 | 13 |
+| Output enable | 13 | 14 |
+| Output-enable sense | absent | 17, input only |
+| Radio DIO1 / BUSY | 37 / 38 | 39 / 40 |
+
+On v12, GPIO37 and GPIO38 carry DIO3 and DIO2. Both stay inputs, as does unused AUXOUT on GPIO8. Firmware v52 reserves the sense input without adding fault detection.
+
+### Boards v11 and v12 (SX1280 radio)
+Board v11 replaces the nRF24L01+ with an SX1280 behind the RFX2401C PA/LNA. The v49+ image supports both radios. Board v12 needs the GPIO assignments added in v52.
+
+- **Provisioning v11** — set the board version to 11 with `flash_omni.py --set-board --board-version 11` or `SETBOARD 11` over serial. Existing units with a node ID and no stored revision retain the legacy v10 default and SX1280 probe. The probe selects v11 when it finds an SX1280.
 - **One radio per system:** SX1280 receivers only talk to an SX1280 base, and nRF24 receivers to an nRF24 base. The status JSON, `rxcfg` and the host UI show the radio (`rd`: 0 nRF24, 1 SX1280).
 - **Channel:** the stored `rf_ch` / host `rf_channel` uses the same numbering (2400 + ch MHz). The SX1280 uses the stored channel as given (0..100 = 2400..2500 MHz) and defaults to 85 (2485 MHz) like the nRF24 fleet.
 - **Link settings:** `SETSX <profile> <power_dbm> [cap_dbm]` over serial. Profile 0 = FLRC 1.3M, 1 = FLRC 650k (default), 2 = FLRC 325k, 3 = LoRa SF7/BW800; it must match the base's (host JSON `rf_profile`). Power at the SX1280 pin defaults to -10 dBm (about +15 dBm after the PA) and is capped at -3 dBm, or lower with `cap_dbm` (EU: -7). `GETRF` prints the values in use.
@@ -54,7 +78,7 @@ Board v11 replaces the nRF24L01+ with an SX1280 behind the RFX2401C PA/LNA. The 
 - **Power cap (v45):** Settings → Receivers → Radio power → Power cap sets the most TX power any SX1280 in the system may use (dBm at the chip; the RFX2401C adds about 25 dB). It goes to the base and every connected receiver, is kept in NVS, and lowers any TX power above it. Set it to what your region allows.
 - **Changing channel or profile (v45):** Settings → Receivers → Radio power → Channel and link profile moves the base and every connected SX1280 receiver together: *Prepare*, wait for every receiver to show ready, then *Switch now*. A receiver that loses the base afterwards returns to the old settings within 8 s. Refused while armed or with a show loaded. A receiver that was off during the change keeps the old settings until moved.
 - **Network key (v45):** the host makes a 128-bit key on first start (`$BYH_CONFIG_DIR/rf_network_key`, mode 0600). `flash_omni.py --rf-key auto` (or `--set-key`) stores it in a board over USB (`SETKEY`); Settings → Receivers → Radio power → *Give base the key* does the same for the base. Boards and the UI only ever show its 4-digit fingerprint (`GETID` ` KEYFP=`). It is groundwork for authenticated RF2 frames, which are not on air yet.
-- **Bench override:** `SETRADIO 0|1|2` (auto / nRF24 / SX1280) skips detection.
+- **Bench override** — `SETRADIO 0|1|2` selects auto, nRF24 or SX1280. Board v12 always uses its own SX1280 map and rejects the nRF24 override.
 
 ### Status Lights
 There are 3 status lights located by the output port.
@@ -91,7 +115,7 @@ With the base expansion board plugged into the output header, the omni boots as 
 The startup sequence is the same, except the third fade is **yellow** instead of purple.
 
 **USB dongle (hub switch open at boot):** the omni waits for the host to open its USB serial port and then speaks the same protocol as `os4_dongle`.
-- **Pulsing blue**: waiting for the host
+- **Pulsing blue**: waiting for the host. From v54 it also returns to this when the cable is pulled, the computer sleeps, or the host stops reading for 3 seconds
 - **Solid green**: host connected
 
 **Hub dongle (hub switch closed at boot):** the omni starts a WiFi access point instead of waiting for USB, on the channel farthest from the nRF24 channel last used.

@@ -31,11 +31,21 @@ On a third attempt, progress slowed to about one chunk per second, then stopped 
 
 The daemon now uses the single-chunk Windows pacing on macOS, including a Linux container connected to a Mac serial port. This change works with the existing v49 base. Omni v50 also brings the dedicated base's USB recovery to the Omni USB role. If a full restart is still necessary, the boot message can include `cause=ota_usb_tx_stall` or `cause=ota_usb_connect_failed`.
 
+## RX348 on macOS, December 22
+
+Both SX1280 Omnis ran v52. After `begin_ok`, the USB base reported `WARN: Serial buffer overflow` and `C?NFS`. Its heartbeats and pongs still showed zero data attempts when the host retried chunk 0. The USB recovery and 30-second timeout followed the overflow.
+
+The base advertised `otamax=702`. The first hex command took 1,418 bytes including LF, within the 1,536-byte parser buffer. A read-only identity query of the same length reproduced the overflow through the Mac bridge. Batches of read-only queries in long writes produced extra replies. Writes ending exactly on a 64-byte boundary also produced a second command fragment. These tests did not isolate which USB component repeated data.
+
+The host now caps SX USB chunks at one 117-byte radio frame before calculating the count for `flash_begin`. Full commands take 248–252 bytes, a range that returned the expected number of replies in the USB tests. The host adds a trailing space if a line including LF would fill an exact number of 64-byte packets. The base ignores this space when decoding hex. Each SX acknowledgement must match the expected byte offset. Existing v52 bases accept the shorter commands.
+
+An offline replay through the bridge and compiled Omni data handlers delivered all 9,078 chunks of the 1,062,064-byte v52 image, including recovery from a lost radio frame and a missing USB reply. The bytes and CRC32 (`00941a10`) matched. The hardware checks used read-only commands. Reinstalling v52 over v52 still yields an unconfirmed version because both builds report the same number.
+
 ## Measuring transfer speed
 
 The panel reports average firmware bytes acknowledged per second from the start of streaming through the most recent progress. The estimate excludes the handshake, reboot and version check. The radio bit rate only describes the time spent sending bits over the air.
 
-Check the daemon's `OTA: starting job` log for the window size. Windows and macOS use `window=1`. Other hosts can queue four 29-byte chunks with a USB nRF24 base on firmware v15 or newer. They drain the queue every 64 chunks to let the base service its heartbeat. SX1280 already batches frames. It and unknown or older bases use `window=1`.
+Check the daemon's `OTA: starting job` log for the window size. Windows and macOS use `window=1`. Other hosts can queue four 29-byte chunks with a USB nRF24 base on firmware v15 or newer. They drain the queue every 64 chunks to let the base service its heartbeat. SX1280 and unknown or older bases use `window=1`.
 
 The host counts only contiguous, individually acknowledged chunks. If a later reply arrives first, the host asks the base to replay the missing acknowledgement. After a retry, the host drains outstanding work and sends the next 16 chunks individually. The retry count covers host requests. The base can make multiple radio attempts without incrementing that count.
 

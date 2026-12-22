@@ -1,4 +1,5 @@
 import useStateFields from "@/store/useStateFields";
+import useAppMode from "@/design/useAppMode";
 import React, { useEffect, useState } from "react";
 import axios from "axios";
 import { FaTriangleExclamation } from "react-icons/fa6";
@@ -55,7 +56,7 @@ function HardwareBadge({ on }) {
   );
 }
 
-function OverrideRow({ def, gpio, onCommit }) {
+function OverrideRow({ def, gpio, onCommit, switchlessBase }) {
   const ov = gpio?.overrides?.[def.key] || {};
   const hardwareOn = !!gpio?.hardware?.[def.key];
   const upstreamActive = !!ov.active;
@@ -104,7 +105,7 @@ function OverrideRow({ def, gpio, onCommit }) {
 
       <div className="flex items-center gap-2">
         <span className="eyebrow">Hardware</span>
-        <HardwareBadge on={hardwareOn} />
+        {switchlessBase ? <Badge tone="neutral">No switch</Badge> : <HardwareBadge on={hardwareOn} />}
       </div>
 
       {/* Desired value the override forces. */}
@@ -135,6 +136,7 @@ function OverrideRow({ def, gpio, onCommit }) {
 }
 
 export default function GpioOverridePanel() {
+  const { switchlessBase } = useAppMode();
   const stateData = useStateFields(["fw_state.gpio"]);
   const gpio = stateData?.fw_state?.gpio || {};
 
@@ -174,7 +176,7 @@ export default function GpioOverridePanel() {
       </div>
 
       {SWITCHES.map((def) => (
-        <OverrideRow key={def.key} def={def} gpio={gpio} onCommit={commit} />
+        <OverrideRow key={def.key} def={def} gpio={gpio} switchlessBase={switchlessBase} onCommit={commit} />
       ))}
 
       {anyActive ? (
