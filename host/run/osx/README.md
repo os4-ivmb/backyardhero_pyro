@@ -10,7 +10,7 @@ plugged into USB.
 | `start.sh` | Prod launcher: pulls `os4ivmb/backyardhero:latest`, starts the bridge + Docker stack. |
 | `start-dev.sh` | Dev launcher: builds locally from `host/Dockerfile`, bind-mounts source for hot reload. |
 | `docker-compose.yml` | Prod compose. Maps host port 1776 (not 80 -- mac dev boxes often have other things on 80). |
-| `docker-compose-dev.yml` | Dev compose. Same port layout, source bind-mounted, builds from `host/Dockerfile`. |
+| `docker-compose-dev.yml` | Dev compose. Adds a loopback port for MCP, mounts source and builds from `host/Dockerfile`. |
 | `build_and_push_docker.sh` | Multi-arch (`linux/amd64,linux/arm64`) build + push to Docker Hub. This is how the prebuilt image the Pi consumes gets cut. |
 
 ## Prereqs
@@ -32,6 +32,11 @@ cd host/run/osx
 ```
 
 Open <http://localhost:1776/> when it's up.
+
+For MCP development, open <http://127.0.0.1:1777/> to use the local UI,
+including pending inventory reviews. **Settings → AI agents** shows the
+same local MCP URL on both ports. The dev stack publishes 1777 exclusively
+on host loopback. Port 1776 still serves other devices on the LAN.
 
 Ctrl-C in the launcher terminal stops both the bridge and the Docker
 stack.

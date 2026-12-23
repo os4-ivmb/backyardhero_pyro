@@ -1,5 +1,5 @@
-import React, { useMemo } from "react";
-import { Field, inputClass, selectClass } from "@/design";
+import React, { useMemo, useRef } from "react";
+import { Button, Field, inputClass, selectClass } from "@/design";
 
 const fmtDuration = (s) => {
   if (!s || !Number.isFinite(s)) return "0:00";
@@ -19,8 +19,12 @@ export default function Step3Finalize({
   protocol,
   onProtocolChange,
   protocols,
+  audio,
+  onAudioChange,
+  track,
   saveError,
 }) {
+  const fileInput = useRef(null);
   const summary = useMemo(() => {
     const cues = conversion?.cues || [];
     const duration = cues.length
@@ -36,6 +40,10 @@ export default function Step3Finalize({
   }, [conversion]);
 
   const protocolKeys = protocols || [];
+  // The cues were timed to one recording. Another edit of the song would play
+  // out of step with them.
+  const audioMismatch = track?.duration_s && audio?.durationSec
+    && Math.abs(track.duration_s - audio.durationSec) > 1;
 
   return (
     <div className="flex flex-col gap-4">
@@ -89,6 +97,34 @@ export default function Step3Finalize({
             placeholder="Protocol"
           />
         )}
+      </Field>
+
+      <Field
+        label="Audio"
+        htmlFor="import-audio"
+        hint={track ? `This draft was timed to ${track.name}${track.duration_s ? ` (${fmtDuration(track.duration_s)})` : ""}.` : "Optional. You can also add it later in the Editor."}
+        error={audioMismatch
+          ? `This file is ${fmtDuration(audio.durationSec)} long, but the draft was timed to a ${fmtDuration(track.duration_s)} track.`
+          : null}
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <Button id="import-audio" size="sm" variant="outline" onClick={() => fileInput.current?.click()}>
+            {audio ? "Change file" : "Choose file"}
+          </Button>
+          <span className="min-w-0 truncate text-sm text-fg-secondary">{audio?.file.name || "No file chosen"}</span>
+          {audio ? <Button size="sm" variant="ghost" onClick={() => onAudioChange(null)}>Remove</Button> : null}
+        </div>
+        <input
+          ref={fileInput}
+          type="file"
+          accept="audio/*"
+          hidden
+          onChange={(e) => {
+            const chosen = e.target.files?.[0];
+            e.target.value = "";
+            if (chosen) onAudioChange(chosen);
+          }}
+        />
       </Field>
 
       {saveError ? (

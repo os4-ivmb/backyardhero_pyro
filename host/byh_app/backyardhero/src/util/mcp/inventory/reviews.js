@@ -1,0 +1,173 @@
+import { z } from "zod";
+import { inventoryStore } from "../../../data/sqlite/mcpInventory.js";
+import { getSegments } from "../../segments.js";
+import { videoReference } from "../../simulation/video.js";
+import { proposeDmx } from "./dmx.js";
+import { proposeShellPack } from "./shellPack.js";
+import { proposeVisual } from "./visual.js";
+import { describeItem, revision } from "./read.js";
+
+const target = ({ shell_number, segment_id, block_index }) => ({ shell_number, segment_id, block_index });
+const stale = "The original record changed. Request a new proposal.";
+const equal = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+
+function plan(store, kind, requests) {
+  const [first] = requests;
+  if (kind === "dmx_propose") return proposeDmx(store.types(), first);
+  const before = first.id ? store.item(first.id) : null;
+  if (first.id && !before) throw new Error("Inventory item not found.");
+  if (kind === "shell_pack_propose") {
+    const result = proposeShellPack(before, first);
+    const { name, metadata } = result.after;
+    if (name && (!before || !equal(before.name, name))) {
+      for (const row of store.list()) {
+        if (row.type !== "AERIAL_SHELL" || row.id === before?.id || !equal(name, row.name)) continue;
+        const maker = describeItem(row).manufacturer;
+        if (!maker || !metadata.manufacturer || equal(maker, metadata.manufacturer)) {
+          result.blockers.push(`Pack #${row.id} already uses this name. Check the manufacturer or propose an update by ID.`);
+        }
+      }
+    }
+    return result;
+  }
+  if (!["visual_propose", "visual_preview"].includes(kind)) throw new Error("Unsupported inventory proposal.");
+  const draft = { before, after: before, warnings: [], blockers: [], targets: requests.map(target) };
+  for (const request of requests) {
+    const preview = kind === "visual_preview";
+    const alternative = request.description != null || request.effect != null;
+    const proposal = proposeVisual(draft.after, preview ? { ...request, replace_existing: alternative } : request);
+    const showSaved = preview && !alternative && proposal.effect && proposal.blockers.length;
+    if (!showSaved) draft.blockers.push(...proposal.blockers);
+    draft.warnings.push(...proposal.warnings);
+    draft.after = proposal.after;
+    if (preview) draft.effect = proposal.effect;
+  }
+  return draft;
+}
+
+// The queue stores just the validated request and revision, never a serialized
+// copy of private item metadata. Rebuild the candidate from the same source
+// on review and inside the decision transaction.
+export function enqueue(store, client, kind, requests) {
+  const grouped = new Map();
+  for (const request of requests) {
+    if (!grouped.has(request.id)) grouped.set(request.id, []);
+    grouped.get(request.id).push(request);
+  }
+  const entries = Array.from(grouped.values(), group => {
+    const { before, after } = plan(store, kind, group);
+    const base = revision(before);
+    if (group.some(r => r.expected_revision != null && r.expected_revision !== base)) throw new Error(stale);
+    return { requests: group, base, status: kind === "visual_preview" ? "preview" : "pending",
+      label: after.name || [after.manufacturer, after.model].filter(Boolean).join(" ") || "New pack" };
+  });
+  return store.enqueue(client, kind, entries);
+}
+
+function deviceView(type) {
+  if (!type) return null;
+  const { id, manufacturer, model, kind, modes } = type;
+  return { id, manufacturer, model, kind, modes };
+}
+
+function itemView(row) {
+  if (!row) return null;
+  const item = describeItem(row, true);
+  const segments = getSegments(row);
+  const video = videoReference(row);
+  return {
+    ...item, youtube_link: video?.videoId, youtube_link_start_sec: video?.start,
+    metadata: { manufacturer: item.manufacturer, simulation3d: item.simulation3d,
+      pack_shell_data: { shells: item.shells }, simulationVideo: video,
+      segments: item.sections.map((s, i) => ({ ...s, simulationRange: segments[i].simulationRange })) },
+  };
+}
+
+function inspect(store, kind, entry, local) {
+  const { status, requests, label, record_id } = entry;
+  if (!requests) return { label, status, record_id };
+  let result;
+  try {
+    result = plan(store, kind, requests);
+    if (revision(result.before) !== entry.base) return { label, status: "stale" };
+  } catch {
+    return { label, status: "stale" };
+  }
+  const { before, after, warnings, blockers, unresolved, evidence, targets, effect } = result;
+  const pack = kind === "shell_pack_propose";
+  const project = kind === "dmx_propose" ? deviceView : itemView;
+  return {
+    label, status, blockers, warnings: [...new Set(warnings)], unresolved, targets,
+    ...(pack && before && { references: store.references(before.id) }),
+    ...(status === "preview" && { effect }),
+    ...(local && { before: project(before), after: project(after), evidence }),
+  };
+}
+
+export function reviewSummary(store, review, local = false) {
+  if (!review) throw new Error("Review not found or expired.");
+  const items = review.entries.map(entry => inspect(store, review.kind, entry, local));
+  return { change_id: review.id, kind: review.kind, expires_at: new Date(review.expires).toISOString(), items,
+    ...(local && { revision: revision(review.entries) }) };
+}
+
+const indices = z.array(z.int().nonnegative()).min(1).max(50);
+const reviewVersion = z.string().length(64);
+const shellEdit = z.strictObject({
+  name: z.string().trim().min(1).max(250).optional(),
+  fuse_delay: z.number().nonnegative().optional(), lift_delay: z.number().nonnegative().optional(),
+  shells: z.array(z.strictObject({ number: z.int().min(1).max(24), description: z.string().trim().max(2000) })).max(24).optional(),
+});
+const decision = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.enum(["apply", "decline"]), revision: reviewVersion, indices }),
+  z.strictObject({ action: z.literal("edit_pack"), revision: reviewVersion, patch: shellEdit }),
+  z.strictObject({ action: z.literal("edit_rest"), revision: reviewVersion, mode: z.string(),
+    channel: z.int().min(1).max(512), rest: z.int().min(0).max(255) }),
+]);
+
+function revise(kind, entry, edit) {
+  const [request] = entry.requests;
+  if (kind === "shell_pack_propose" && edit.action === "edit_pack") {
+    const { shells, ...fields } = edit.patch;
+    Object.assign(request, fields);
+    for (const change of shells || []) {
+      const existing = request.shells.find(row => row.number === change.number);
+      if (existing) existing.description = change.description;
+      else request.shells.push(change);
+    }
+    if (request.name) entry.label = request.name;
+  } else if (kind === "dmx_propose" && edit.action === "edit_rest") {
+    const mode = request.modes.find(m => equal(m.name, edit.mode));
+    const row = mode?.channels[edit.channel - 1];
+    if (!row || row.rest != null) throw new Error("Only an unknown resting value can be filled here.");
+    row.rest = edit.rest;
+  } else throw new Error("Invalid review edit.");
+}
+
+// Browser-only. No tool is registered for a decision. No client-provided
+// inventory object, SQL, or arbitrary metadata patch is ever accepted.
+export function decideReview(db, id, body) {
+  const parsed = decision.safeParse(body);
+  if (!parsed.success) throw new Error("Invalid review action.");
+  const edit = parsed.data;
+  const store = inventoryStore(db);
+  const updated = store.decide(id, review => {
+    if (revision(review.entries) !== edit.revision) throw new Error("This review changed. Reload it before continuing.");
+    for (const index of new Set(edit.indices ?? [0])) {
+      const entry = review.entries[index];
+      if (entry?.status !== "pending") throw new Error("Select a pending proposal.");
+      if (edit.action === "decline") {
+        review.entries[index] = { label: entry.label, status: "declined" };
+        continue;
+      }
+      if (edit.action !== "apply") revise(review.kind, entry, edit);
+      const result = plan(store, review.kind, entry.requests);
+      if (revision(result.before) !== entry.base) throw new Error(stale);
+      if (edit.action !== "apply") continue;
+      if (result.blockers.length) throw new Error(result.blockers[0]);
+      const record_id = store.apply(review.kind, result);
+      review.entries[index] = { label: entry.label, status: "applied", record_id };
+    }
+  });
+  return reviewSummary(store, updated, true);
+}

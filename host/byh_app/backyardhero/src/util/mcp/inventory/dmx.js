@@ -58,6 +58,7 @@ export const dmxSearchSchema = z.strictObject({
 });
 
 export const dmxProposeSchema = z.strictObject({
+  expected_revision: z.string().min(1).optional(),
   id: text(400).optional().describe('Omit for new types. An existing ID updates that same model, replacing only the complete named modes supplied here.'),
   manufacturer: text(), model: text(), kind,
   manual: text(400).optional().describe('Manual title, revision or source reference for review only. No fetch.'),
@@ -81,6 +82,7 @@ export function searchDmx(types, input) {
 }
 
 const service = /\b(?:reset|reboot|restart|calibrat(?:e|ion)|service|factory defaults?|lamp (?:on|off))\b/i;
+const serviceAction = label => service.test(label.replace(/\bno (?:reset|reboot|restart)\b/ig, ''));
 const touches = (c, from, to = from) => c.ranges.some(r => r.risky && from <= r.to && to >= r.from);
 
 function readChannel(c, i, modeName, { warnings, blockers }) {
@@ -91,11 +93,11 @@ function readChannel(c, i, modeName, { warnings, blockers }) {
   const ranges = [...(c.ranges || [])].sort((a, b) => a.from - b.from).map((r, index, sorted) => {
     if (r.to < r.from) throw new Error(`${where} has a reversed range.`);
     if (index && sorted[index - 1].to >= r.from) throw new Error(`${where} has overlapping ranges.`);
-    if (!r.risky && !service.test(r.label)) return r;
+    if (!r.risky && !serviceAction(r.label)) return r;
     warnings.push(`${where} reserves ${r.from}–${r.to} (${r.label}) for service.`);
     return { ...r, step: true, risky: true };
   });
-  if (service.test(c.name) && !ranges.some(r => r.risky)) blockers.push(`${where} needs its service ranges identified.`);
+  if (serviceAction(c.name) && !ranges.some(r => r.risky)) blockers.push(`${where} needs its service ranges identified.`);
   if (ranges.length && ranges.reduce((n, r) => n + r.to - r.from + 1, 0) < 256) {
     warnings.push(`${where} has undocumented values. Check the gaps against the manual.`);
   }
@@ -117,9 +119,16 @@ function checkGroups({ name, channels, groups }, blockers) {
       if (c.does === 'fog' && !g.holdRequired) blockers.push(`${where} needs a timed level for fog output.`);
     };
     for (const o of g.opens || []) check(o.channel, o.value);
-    if (g.type === 'choice') for (const o of g.options) check(g.channel, o.value);
-    else if (g.type === 'level') check(g.channel, g.from, g.to);
-    else for (const n of refs) check(n, 0, 255);
+    if (g.type === 'choice') {
+      for (const o of g.options) {
+        check(g.channel, o.value);
+        if (serviceAction(o.label)) blockers.push(`${where} offers a service command as a choice.`);
+      }
+    } else if (g.type === 'level') {
+      check(g.channel, g.from, g.to);
+    } else {
+      for (const n of refs) check(n, 0, 255);
+    }
   }
 }
 
@@ -127,8 +136,9 @@ function transcribe(m, review) {
   const { warnings, blockers } = review;
   if (m.page) warnings.push(`${m.name} is from page ${m.page}.`);
   const countInName = m.name.match(/^(\d+)\s*-?\s*(?:ch|channels?)$/i);
-  const expected = m.channelCount ?? Number(countInName?.[1]);
-  if (expected && expected !== m.channels.length) blockers.push(`${m.name} lists ${expected} channels but has ${m.channels.length} rows.`);
+  for (const expected of new Set([m.channelCount, Number(countInName?.[1])])) {
+    if (expected && expected !== m.channels.length) blockers.push(`${m.name} lists ${expected} channels but has ${m.channels.length} rows.`);
+  }
   const channels = m.channels.map((c, i) => readChannel(c, i, m.name, review));
   const groups = m.groups ?? suggestGroups(channels, m.channels.map(c => c.section));
   if (!m.groups) {
@@ -136,13 +146,7 @@ function transcribe(m, review) {
     if (groups.some(g => g.type === 'position')) warnings.push(`${m.name} uses default travel limits. Verify the degrees in the manual.`);
   }
   if (!groups.length) warnings.push(`${m.name} has no control groups for the show editor.`);
-  const result = { name: m.name, channels, groups };
-  // Check structure even for a draft whose unknown rest bytes prevent saving.
-  const checked = { ...result, channels: channels.map(c => ({ ...c, rest: c.rest ?? 0 })) };
-  const problem = validateDeviceType({ manufacturer: 'BYH', model: 'Draft', modes: [checked] });
-  if (problem) throw new Error(problem);
-  checkGroups(result, blockers);
-  return result;
+  return { name: m.name, channels, groups };
 }
 
 export function proposeDmx(types, input) {
@@ -158,24 +162,31 @@ export function proposeDmx(types, input) {
   const warnings = manual ? [`Manual for review — ${manual}`] : [];
   const blockers = unknowns.map(u => `Resolve before saving — ${u}`);
   const modes = [...(before?.modes || [])];
-  const seen = new Set();
+  const submitted = new Map();
   for (const m of proposal.modes) {
     const name = m.name.toLowerCase();
-    if (seen.has(name)) throw new Error(`Duplicate mode ${m.name}.`);
-    seen.add(name);
+    if (submitted.has(name)) throw new Error(`Duplicate mode ${m.name}.`);
     const index = modes.findIndex(old => old.name.toLowerCase() === name);
     const next = transcribe(m, { warnings, blockers });
     if (index < 0) modes.push(next);
     else {
       warnings.push(`Replacing ${modes[index].name} changes the map for receivers using this mode. Existing shows keep their own copies.`);
-      modes[index] = { ...next, name: modes[index].name };
+      next.name = modes[index].name;
+      modes[index] = next;
     }
+    submitted.set(name, next);
   }
   const after = { rdm: null, ...before, id: id || key, manufacturer, model, kind, modes };
   if (modes.length > 64 || new TextEncoder().encode(JSON.stringify(after)).length > maxDeviceTypeBytes) {
     throw new Error('The proposed DMX type exceeds the library size limit.');
   }
-  const problem = validateDeviceType(after);
-  if (problem && !blockers.length) throw new Error(problem);
+  // BYH's structural validator expects a byte in every row. Keep unresolved
+  // rest values null in the actual preview and validate the rest of the draft.
+  const checked = modes.map(m => submitted.get(m.name.toLowerCase()) === m ? {
+    ...m, channels: m.channels.map(c => c.rest == null ? { ...c, rest: 0 } : c),
+  } : m);
+  const problem = validateDeviceType({ ...after, modes: checked });
+  if (problem) throw new Error(problem);
+  for (const m of submitted.values()) checkGroups(m, blockers);
   return { before, after, warnings, blockers: [...new Set(blockers)] };
 }

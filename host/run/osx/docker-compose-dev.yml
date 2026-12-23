@@ -48,12 +48,15 @@ services:
       - ../../supervisord.dev.conf:/etc/supervisor/conf.d/supervisord.conf
     ports:
       - "1776:1776"  # Next.js app
+      # Local MCP and review pages. Never publish the relay on a LAN address.
+      - "127.0.0.1:1777:1777"
       - "8090:8090"  # WebSocket server
     environment:
       - SERIAL_PORT=${SERIAL_PORT:-/dev/tty.usbmodem01}
       - SERIAL_BAUD=115200
       - LED_STATE_FILE=/data/ledstate
       - NODE_ENV=development
+      - BYH_DEV_LOOPBACK=1
     privileged: true
 
 # Reused across dev runs so node_modules / .next aren't re-created (and

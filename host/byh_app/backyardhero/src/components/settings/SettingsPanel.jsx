@@ -9,6 +9,7 @@ import {
   MdUsb,
   MdStorage,
   MdOutlineCloudSync,
+  MdOutlineSmartToy,
 } from "react-icons/md";
 import { Section, Card, CardHeader, cn } from "@/design";
 import useAppStore from "@/store/useAppStore";
@@ -32,6 +33,7 @@ import AccessPointSettings from "./AccessPointSettings";
 import UpdateSettings from "./UpdateSettings";
 import DataSettings from "./DataSettings";
 import CloudSyncPanel from "./CloudSyncPanel";
+import AgentSettings from "./AgentSettings";
 import VersionFooter from "./VersionFooter";
 
 // The rail and content pane share the same list of available sections.
@@ -61,6 +63,11 @@ const TABS = [
   {
     key: "cloud", label: "Cloud", icon: <MdOutlineCloudSync />, Panel: CloudTab,
     description: "Push inventory, receivers, and shows to your cloud editor.",
+  },
+  {
+    key: "agents", label: "AI agents", icon: <MdOutlineSmartToy />, Panel: AgentsTab,
+    description: "Let Claude or Codex search inventory, propose changes and draft shows for review.",
+    visible: (_, caps) => caps?.hardware === true,
   },
   {
     key: "debug", label: "Debug", icon: <MdOutlineBugReport />, Panel: DebugTab,
@@ -100,7 +107,7 @@ function handleTabKeyDown(event) {
 }
 
 export default function SettingsPanel() {
-  const [tab, setTab] = useState("dongle");
+  const [tab, setTab] = useState(() => useAppStore.getState().settingsTab ?? "dongle");
   const contentRef = useRef(null);
   const host = useAppStore((s) => s.systemConfig?.host);
   const caps = useAppStore((s) => s.systemConfig?.caps);
@@ -109,6 +116,9 @@ export default function SettingsPanel() {
   const visibleTabs = TABS.filter((t) => !t.visible || t.visible(host, caps));
   const activeTab = visibleTabs.find((t) => t.key === tab) ?? visibleTabs[0];
   const { Panel } = activeTab;
+
+  // Another screen can ask for a section once.
+  useEffect(() => { useAppStore.setState({ settingsTab: null }); }, []);
 
   // Keep the fallback selected if host capabilities change again.
   useEffect(() => {
@@ -235,6 +245,16 @@ function CloudTab() {
     <div className="grid grid-cols-1 gap-4">
       <SettingCard title="Cloud sync" eyebrow="Push to cloud editor">
         <CloudSyncPanel />
+      </SettingCard>
+    </div>
+  );
+}
+
+function AgentsTab() {
+  return (
+    <div className="grid grid-cols-1 gap-4">
+      <SettingCard title="Agent access" eyebrow="This computer">
+        <AgentSettings />
       </SettingCard>
     </div>
   );

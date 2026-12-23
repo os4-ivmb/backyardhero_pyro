@@ -7,7 +7,7 @@ import { cn } from "@/design";
 // steps — fills the connector with a determinate progress bar.
 //
 // Props:
-//   steps:    [{ id, label }]
+//   steps:    [{ id, label, number? }] (number defaults to id)
 //   current:  active step id
 //   progress: 0-100 while processing (drives the connector fill), or null
 export default function StepsHeader({ steps, current, progress = null }) {
@@ -31,7 +31,7 @@ export default function StepsHeader({ steps, current, progress = null }) {
                   !isDone && !isActive && "border-border text-fg-muted",
                 )}
               >
-                {isDone ? <FaCheck className="w-3 h-3" /> : step.id}
+                {isDone ? <FaCheck className="w-3 h-3" /> : step.number ?? step.id}
               </span>
               <span
                 className={cn(

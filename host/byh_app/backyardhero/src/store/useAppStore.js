@@ -160,6 +160,28 @@ const useAppStore = create(persist((set, get) => ({
       console.error('Failed to fetch shows:', error);
     }
   },
+  // Drafts from the local agent helper (host/mcp), waiting for review.
+  agentDrafts: [],
+  fetchAgentDrafts: async () => {
+    try {
+      const { data } = await axios.get('/api/agent/drafts');
+      set({ agentDrafts: data });
+    } catch (error) {
+      console.error('Failed to fetch agent drafts:', error);
+    }
+  },
+  discardAgentDraft: async (id) => {
+    try {
+      await axios.delete(`/api/agent/drafts/${encodeURIComponent(id)}`);
+    } catch (error) {
+      if (error.response?.status !== 404) {
+        console.error('Failed to discard agent draft:', error);
+        return false;
+      }
+    }
+    set((state) => ({ agentDrafts: state.agentDrafts.filter((d) => d.id !== id) }));
+    return true;
+  },
   fetchShowDetail: async (row) => {
     if (!row?.summary) return row;
     const { id } = row;
@@ -483,6 +505,7 @@ const useAppStore = create(persist((set, get) => ({
     }));
   },
   systemConfig: {},
+  settingsTab: null, // The section Settings opens on next, if a screen asked for one.
 
   fetchSystemConfig: async () => {
     try {

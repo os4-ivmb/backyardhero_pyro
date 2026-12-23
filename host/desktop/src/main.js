@@ -184,6 +184,8 @@ function buildEnv(userPaths, runtimeCfg) {
     // actual self-update is handled by electron-updater in this process.
     BYH_HOST_VERSION: app.getVersion(),
     BYH_DESKTOP: '1',
+    // Shown in Settings so the user can point an agent at the bundled helper.
+    BYH_MCP_HELPER: resources.mcpHelper,
     BYH_INSTANCE_TOKEN: INSTANCE_TOKEN,
     // In-app support ticket signing secret + cloud gateway URL. Baked at build
     // time (CI) into resources/runtime-config.json; the Next /api/support route

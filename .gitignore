@@ -32,6 +32,7 @@ devices/byh_omni/.build-dual/
 devices/os4_dongle/.build/
 host/data/backyardhero.db.backup*
 host/data/last_scan.json
+host/data/agent_drafts/
 **/.build-check
 
 

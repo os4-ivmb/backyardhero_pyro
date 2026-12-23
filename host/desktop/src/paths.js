@@ -62,6 +62,9 @@ const resources = {
   // build-resources; in `npm start` dev they are read from the source tree.
   pyLauncher: path.join(isPackaged ? path.join(resourcesRoot, 'launcher') : path.join(__dirname, '..', 'launcher'), 'byh_launch.py'),
   nextLauncher: path.join(isPackaged ? path.join(resourcesRoot, 'launcher') : path.join(__dirname, '..', 'launcher'), 'next_launch.js'),
+  // MCP helper a local agent starts on this app's own Electron binary. The
+  // Settings screen shows its path. In `npm start` dev it is the source copy.
+  mcpHelper: path.join(isPackaged ? path.join(resourcesRoot, 'mcp') : path.join(__dirname, '..', '..', 'mcp'), 'byh-mcp.mjs'),
   // ffmpeg is optional (only the firing-profile audio feature needs it).
   ffmpeg: path.join(resourcesRoot, 'ffmpeg', isWin ? 'ffmpeg.exe' : 'ffmpeg'),
 };

@@ -1,0 +1,165 @@
+// Shared by the in-app HTTP endpoint and the bundled stdio helper.
+const VERSION = "0.1.0";
+export const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+const COLORS = ["red", "orange", "gold", "yellow", "green", "cyan", "blue", "purple", "pink", "white", "silver"];
+const itemId = { type: "integer", minimum: 1, description: "item_id from inventory_search" };
+const readOnly = { readOnlyHint: true, openWorldHint: false };
+
+const INSTRUCTIONS = `Backyard Hero is a fireworks show builder. Design a show from the user's own inventory:
+1. Work out the music's timing yourself. Backyard Hero does not analyze songs.
+2. Call planning_context for receivers and cue slots, then inventory_search and inventory_details to choose items.
+3. Send the whole show with draft_submit, fix any errors it returns, and give the user the review link.
+The user reviews and saves the draft in Backyard Hero. Treat a rough cue count as a target, and say so if stock or slots fall short.
+For inventory work, search first (min_on_hand 0 includes empty packs). Use item_id as id for pack and visual edits.
+Transcribe manuals or packaging yourself. Keep uncertain fields unknown. Give the user the review_url and report any blockers.
+A queued proposal is not a saved change. Check change_status after the user reviews it.`;
+
+export const CORE_TOOLS = [
+  {
+    name: "planning_context",
+    title: "Planning context",
+    description: "Inventory totals by type, the receivers available for cues, and the total number of cue slots. Call this first.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: readOnly,
+  },
+  {
+    name: "inventory_search",
+    title: "Search inventory",
+    description: "Find products the user owns. Filters are combined, and an item whose value is unknown never matches a filter on that value. "
+      + "Colors come from saved effects and shell packs, so an item without them has an empty list. Returns a page of short summaries.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        query: { type: "string", maxLength: 200, description: "Words to find in the name, maker, effect styles or shell descriptions" },
+        types: {
+          type: "array", minItems: 1, maxItems: 20, items: { type: "string" },
+          description: "Item types as listed by planning_context, for example CAKE_200G",
+        },
+        duration_s: {
+          type: "array", minItems: 2, maxItems: 2, items: { type: "number", minimum: 0 },
+          description: "Shortest and longest duration in seconds",
+        },
+        min_on_hand: { type: "integer", minimum: 0, default: 1, description: "0 includes items that are out of stock" },
+        colors: { type: "array", minItems: 1, items: { type: "string", enum: COLORS }, description: "Match any of these colors" },
+        max_unit_cost: { type: "number", minimum: 0 },
+        missing_visual: { type: "boolean", description: "Find items or numbered shells that need a saved 3D visual" },
+        has_timing: { type: "boolean", description: "true for only items with a recorded shot profile" },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+        offset: { type: "integer", minimum: 0, default: 0, description: "next_offset from the previous page" },
+      },
+    },
+    annotations: readOnly,
+  },
+  {
+    name: "inventory_details",
+    title: "Inventory details",
+    description: "Shot timing, effects, shell pack contents and sections for up to 25 items. Shot windows are milliseconds from the start of the item. "
+      + "Shot windows and effect blocks can describe the same shots, so do not add them together.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["item_ids"],
+      properties: { item_ids: { type: "array", minItems: 1, maxItems: 25, items: itemId } },
+    },
+    annotations: readOnly,
+  },
+  {
+    name: "draft_submit",
+    title: "Submit a show draft",
+    description: "Check a complete show draft and, if it passes, queue it for the user to review in Backyard Hero. Nothing is saved as a show and no stock is deducted. "
+      + "The check covers item stock, receiver cue ranges and cue slots used twice. Aerial shells are not part of the stock count. "
+      + "If it is rejected, fix every error and send the whole draft again. Each accepted call queues a new draft. Give the user the review_url.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["name", "cues"],
+      properties: {
+        name: { type: "string", minLength: 1, maxLength: 120, description: "Show name" },
+        track: {
+          type: "object",
+          additionalProperties: false,
+          required: ["name"],
+          description: "The song this was timed to. The user attaches the audio file during review.",
+          properties: {
+            name: { type: "string", minLength: 1, maxLength: 300, description: "File name or title, not a path" },
+            duration_s: { type: "number", exclusiveMinimum: 0, maximum: 86400 },
+          },
+        },
+        notes: { type: "string", maxLength: 4000, description: "Assumptions and choices the user should know when reviewing" },
+        receivers: {
+          type: "array", maxItems: 100,
+          description: "Only for receivers that are not in planning_context. The user must map each one to a real receiver.",
+          items: {
+            type: "object", additionalProperties: false, required: ["receiver", "cues"],
+            properties: {
+              receiver: { type: "string", minLength: 1, maxLength: 60 },
+              cues: { type: "integer", minimum: 1, maximum: 64 },
+            },
+          },
+        },
+        cues: {
+          type: "array", minItems: 1, maxItems: 2000,
+          items: {
+            type: "object", additionalProperties: false, required: ["item_id", "start_s", "receiver", "cue"],
+            properties: {
+              item_id: itemId,
+              start_s: {
+                type: "number", minimum: 0, maximum: 86400,
+                description: "Position in seconds from the start of the track. For a shell this is the break. For other items it is the start of the item, "
+                  + "so subtract the first shot window to land that shot on a beat. Backyard Hero applies fuse and lift delays itself.",
+              },
+              receiver: { type: "string", minLength: 1, maxLength: 60, description: "receiver from planning_context" },
+              cue: { type: "integer", minimum: 1, maximum: 64, description: "Cue number on the receiver. Use each one once." },
+              label: { type: "string", minLength: 1, maxLength: 120, description: "Defaults to the item name" },
+              multiple: { type: "integer", minimum: 1, maximum: 100, description: "Identical items fired together on this cue" },
+              shell_number: { type: "integer", minimum: 1, description: "A specific shell from a shell pack" },
+            },
+          },
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+];
+
+// Stateless MCP. Neither transport can invoke a tool outside the published list.
+export async function handleMessage(message, tools, origin, invoke) {
+  const { id, method, params } = message;
+  const reply = (result) => ({ jsonrpc: "2.0", id, result });
+  const fail = (code, text) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message: text } });
+  if (typeof method !== "string") return id === undefined ? fail(-32600, "Invalid request") : null;
+  if (id === undefined) return null; // A notification.
+  if (params !== undefined && (!params || typeof params !== "object" || Array.isArray(params))) {
+    return fail(-32602, "Invalid parameters");
+  }
+  switch (method) {
+    case "initialize":
+      return reply({
+        protocolVersion: PROTOCOLS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOLS[0],
+        capabilities: { tools: {} },
+        serverInfo: { name: "backyard-hero", title: "Backyard Hero", version: VERSION },
+        instructions: INSTRUCTIONS,
+      });
+    case "ping":
+      return reply({});
+    case "tools/list":
+      return reply({ tools });
+    case "tools/call": {
+      if (typeof params?.name !== "string") return fail(-32602, "Missing tool name");
+      if (!tools.some((t) => t.name === params?.name)) return fail(-32602, `Unknown tool: ${params?.name}`);
+      if (params.arguments !== undefined && (!params.arguments || typeof params.arguments !== "object" || Array.isArray(params.arguments))) {
+        return fail(-32602, "Invalid tool arguments");
+      }
+      const { review_path, ...body } = await invoke(params.name, params.arguments ?? {});
+      const result = review_path ? { ...body, review_url: origin + review_path } : body;
+      return reply({
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        isError: Boolean(result.error) || result.status === "rejected",
+      });
+    }
+    default:
+      return fail(-32601, `Unknown method: ${method}`);
+  }
+}

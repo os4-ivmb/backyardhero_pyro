@@ -36,6 +36,38 @@ So the SQLite DB is `…/data/backyardhero.db` and config is
 These same env vars default to `/data`, `/config`, `/tmp` when unset, so the
 **Docker image and Raspberry Pi deployment are unchanged**.
 
+### Connect a local AI agent
+
+Open **Settings → AI agents** and turn on **Allow agents to connect (MCP)**.
+Keep the app open and access enabled while using your agent on the same
+computer. The installed app includes everything needed for MCP, so users
+need neither a separate Node.js installation nor a source checkout.
+
+Copy the **Local MCP URL** `http://127.0.0.1:1776/api/mcp` into your client's
+Streamable HTTP settings, or run the command for your client once and start
+a new session.
+
+**Claude Code**
+
+```bash
+claude mcp add --transport http --scope user backyard-hero http://127.0.0.1:1776/api/mcp
+```
+
+**Codex**
+
+```bash
+codex mcp add backyard-hero --url http://127.0.0.1:1776/api/mcp
+```
+
+The app handles stateless MCP requests at `POST /api/mcp` on port 1776.
+Both the connection's peer address and the HTTP `Host` header must identify
+loopback. LAN connections are rejected.
+
+**Claude Desktop** uses the bundled stdio helper. Run Backyard Hero from its
+permanent installation location, expand **Claude Desktop setup** in
+**Settings → AI agents**, and copy the generated JSON. See the
+[MCP guide](../mcp/README.md) for configuration and review instructions.
+
 ### Serial auto-detection
 
 On launch the app probes the bundled Python's `pyserial` for the dongle

@@ -12,6 +12,7 @@ import { Button } from "@/design";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
 import useCloudSession, { SIGN_IN_URL } from "@/util/useCloudSession";
 import { HARDWARE } from "@/util/clientEnv";
+import { asyncAlert } from "@/components/common/AsyncPrompt";
 import useReceiverScopeSync from "@/util/useReceiverScopeSync";
 import AppShell from "./shell/AppShell";
 import TopBar from "./shell/TopBar";
@@ -42,6 +43,7 @@ const ShowLoadout = dynamic(() => import("./receivers/ShowLoadout"), { ssr: fals
 // shows (ShowPicker); the cloud profile hides Console, so we surface the same
 // picker as a dedicated "Shows" tab there.
 const ShowPicker = dynamic(() => import("./console/ShowPicker"), { ssr: false, loading });
+const ImportShowModal = dynamic(() => import("./console/import/ImportShowModal"), { ssr: false });
 const SupportTicketModal = dynamic(() => import("./support/SupportTicketModal"), { ssr: false });
 
 import MobileMainNav from "./mobile/MobileMainNav";
@@ -78,6 +80,15 @@ function DesktopMainNav() {
   useEffect(() => {
     if (!HARDWARE && new URLSearchParams(window.location.search).get("tab") === "inventory") setCurrTab("inventory");
   }, []);
+  // The local agent helper links to a draft it has submitted: /?draft=<id>.
+  const [draftId, setDraftId] = useState(null);
+  useEffect(() => {
+    if (HARDWARE) setDraftId(new URLSearchParams(window.location.search).get("draft"));
+  }, []);
+  const closeDraft = () => {
+    setDraftId(null);
+    window.history.replaceState(window.history.state, "", window.location.pathname);
+  };
   const [supportOpen, setSupportOpen] = useState(false);
   const hasStagedShow = Boolean(stagedShow?.id);
   const { mode } = useAppMode();
@@ -210,6 +221,15 @@ function DesktopMainNav() {
       {currTab === "loadout"   && <ShowLoadout setCurrentTab={setCurrTab} />}
       {currTab === "manual"    && <ManualFiring />}
       {currTab === "setting"   && <SettingsPanel />}
+      {draftId ? (
+        <ImportShowModal
+          isOpen
+          draftId={draftId}
+          onClose={closeDraft}
+          // The show list may be hidden behind a staged show.
+          onImported={() => asyncAlert("The show was created and is in your show list. It has not been staged.")}
+        />
+      ) : null}
       <SupportTicketModal isOpen={supportOpen} onClose={() => setSupportOpen(false)} />
     </AppShell>
   );

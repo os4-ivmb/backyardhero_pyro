@@ -12,6 +12,7 @@
  *   resources/bridge/   tcp_serial_bridge + flash_server
  *   resources/devices/utils/  shared esptool helpers (dongle_flasher.py) the
  *                       flash_server imports for UI-driven dongle flashing
+ *   resources/mcp/      MCP helper that a local agent starts (byh-mcp.mjs)
  *   resources/config/   default systemcfg.json seed
  *   resources/launcher/ desktop-only launchers that stop each service when the
  *                       Electron main process goes away (byh_launch.py,
@@ -231,6 +232,11 @@ async function copySources() {
   const launcherOut = path.join(RES, 'launcher');
   await rm(launcherOut, { recursive: true, force: true });
   await cp(path.join(DESKTOP_DIR, 'launcher'), launcherOut, { recursive: true, filter: skipPy });
+
+  // Outside the asar: agents start this file themselves.
+  const mcpOut = path.join(RES, 'mcp');
+  await rm(mcpOut, { recursive: true, force: true });
+  await cp(path.join(HOST_DIR, 'mcp'), mcpOut, { recursive: true });
 
   const cfgOut = path.join(RES, 'config');
   await mkdir(cfgOut, { recursive: true });

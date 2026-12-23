@@ -9,11 +9,11 @@ import { timelineEntries } from "../../simulation/scene.js";
 
 // Let BYH's own versioned validator check the effect. This keeps older visuals
 // readable and lets the caller see which fields an editor round trip would drop.
-export const visualEffectSchema = z.record(z.string(), z.unknown())
+export const visualEffectSchema = z.looseObject({})
   .describe("A BYH v1 effect or v2 timeline object. See visual_schema for the catalog and limits.");
 
 export const visualInputSchema = z.strictObject({
-  id: z.int().positive(),
+  id: z.int().positive().describe("item_id from inventory_search."),
   expected_revision: z.string().min(1).optional(),
   shell_number: z.int().positive().optional().describe("Printed number on an existing shell in this pack."),
   segment_id: z.string().min(1).optional().describe("Stable ID of an existing section."),
@@ -70,7 +70,11 @@ export function normalizeVisualEffect(raw) {
 }
 
 function checkedMetadata(raw) {
-  const metadata = typeof raw === "string" && raw ? JSON.parse(raw) : raw ?? {};
+  let metadata = raw ?? {};
+  if (typeof metadata === "string") {
+    try { metadata = JSON.parse(metadata); }
+    catch { throw new Error("Repair invalid inventory metadata before changing the visual."); }
+  }
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
     throw new Error("Inventory metadata must be a JSON object.");
   }
@@ -113,12 +117,14 @@ function editSection(item, segment, timeline, effect) {
   if (next && inserted.at(-1).at > next.at) throw new Error("The replacement extends into the next section.");
   const entries = [...timeline.slice(0, start), ...inserted, ...timeline.slice(end + 1)];
   const delta = entries.length - timeline.length;
-  const metadata = withCuts(item, entries, chunks.map((c, i) => i <= index ? c : { ...c, start: c.start + delta }));
+  const adjusted = chunks.map((c, i) => i <= index ? c : { ...c, start: c.start + delta });
+  const metadata = withCuts(item, entries, adjusted);
   // Older saves may contain an explicit end before the next section starts.
   // Do not silently absorb unassigned blocks when rewriting the cuts.
-  for (const { segment: other } of chunks) {
-    if (other.id === segment.id) continue;
-    if (JSON.stringify(savedEffect(item, other)) !== JSON.stringify(savedEffect({ ...item, metadata }, other))) {
+  const updated = sectionChunks(metadata.simulation3d.timeline, metadata.segments);
+  for (const [i, chunk] of updated.entries()) {
+    const expectedEnd = chunks[i].end + (i >= index ? delta : 0);
+    if (chunk.segment.id !== adjusted[i].segment.id || chunk.start !== adjusted[i].start || chunk.end !== expectedEnd) {
       throw new Error("This edit would change another section. Review the section ranges in Inventory.");
     }
   }
@@ -130,6 +136,7 @@ export function proposeVisual(existing, input) {
   try {
     const request = visualInputSchema.parse(input);
     if (existing?.id !== request.id) throw new Error("Select an existing inventory item.");
+    if (existing.type === "FUSE") throw new Error("Select a piece with a visual preview.");
     const item = { ...existing, metadata: checkedMetadata(existing.metadata) };
     result.after = item;
     const { shell_number, segment_id, block_index, replace_existing, description } = request;
@@ -162,6 +169,7 @@ export function proposeVisual(existing, input) {
       const source = segment ? { ...item, duration: segment.duration } : item;
       effect = validateEffect(description ? generateEffect(source, description) :
         segment ? generateSectionEffect(item, segment) : generateEffect(item, undefined, shell));
+      if (block_index != null) effect = { ...effect, shots: 1 };
       result.warnings.push("Estimated from text and inventory defaults. Review the appearance and timing.");
     }
     if (block_index != null) {

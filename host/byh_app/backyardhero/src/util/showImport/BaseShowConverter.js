@@ -20,6 +20,9 @@
 //     Rail Address like "A"). It is matched against the operator's real
 //     receivers in the resolve step; it is NOT a DB receiver id.
 //   - target is the cue number on that receiver.
+//   - itemId (optional) is the exact inventory id, for a source that knows it;
+//     label matching is then skipped. Such a cue may also carry `multiple` and
+//     `shellNumber`, as in the builder.
 //   - neededCues is maxTarget ceiled to a supported receiver cue count
 //     (a multiple of 8) — the size we'll provision the show receiver at.
 
@@ -207,6 +210,7 @@ export class BaseShowConverter {
     protocol,
     itemMatches,
     inventoryById,
+    audioFile,
   }) {
     const res = resolutions || {};
     const matches = itemMatches || {};
@@ -216,14 +220,17 @@ export class BaseShowConverter {
     const display = (conversion?.cues || []).map((c, i) => {
       const startTime = Number.isFinite(c.startTime) ? c.startTime : 0;
       const zone = res[c.receiverKey] || "";
-      const matchedId = matches[c.label];
+      const matchedId = c.itemId ?? matches[c.label];
       const inv = matchedId != null ? invById[matchedId] : null;
+      if (c.itemId != null && !inv) {
+        throw new Error(`"${c.label}" is no longer in your inventory.`);
+      }
 
       if (inv) {
         // A single shot without an explicit duration gets one second on the timeline.
         const invDuration = inv.duration != null && inv.duration !== "" ? Number(inv.duration) : NaN;
         const sourceDuration = Number.isFinite(c.duration) ? c.duration : 0;
-        const duration = isSingleShot(inv.type) && !(invDuration > 0)
+        const duration = c.itemId != null ? sourceDuration : isSingleShot(inv.type) && !(invDuration > 0)
           ? (sourceDuration > 0 ? sourceDuration : 1)
           : Number.isFinite(invDuration) ? invDuration : sourceDuration;
         return {
@@ -236,6 +243,8 @@ export class BaseShowConverter {
           delay: inventoryDelay(inv),
           zone,
           target: c.target,
+          ...(c.multiple > 1 ? { multiple: c.multiple } : {}),
+          ...(c.shellNumber != null ? { shellNumber: c.shellNumber } : {}),
           importSource,
         };
       }
@@ -272,6 +281,7 @@ export class BaseShowConverter {
       authorization_code,
       protocol,
       show_receivers: JSON.stringify(show_receivers),
+      ...(audioFile ? { audioFile } : {}),
     };
   }
 }

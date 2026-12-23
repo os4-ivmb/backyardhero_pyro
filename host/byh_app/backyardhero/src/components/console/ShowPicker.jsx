@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from "react";
 import { FaMusic, FaTrashAlt, FaArrowDown } from "react-icons/fa";
 import { FiPlay, FiDownload, FiChevronDown, FiRotateCcw } from "react-icons/fi";
+import { MdOutlineSmartToy } from "react-icons/md";
 
 import useAppStore from "@/store/useAppStore";
 import {
@@ -14,6 +15,9 @@ import { isImportedShow } from "@/util/showImport/isImportedShow";
 import { isManualSequenceShow } from "@/util/showConfig";
 import ImportShowModal from "@/components/console/import/ImportShowModal";
 import { applySegmentToCue } from "@/util/segments";
+import { HARDWARE } from "@/util/clientEnv";
+import { agentAccess } from "@/util/agent/access";
+import AgentDrafts from "./AgentDrafts";
 
 const statColumns = [
   { key: "cues", label: "Cues" },
@@ -31,12 +35,15 @@ const formatDuration = (s) => {
 
 export default function ShowPicker({
   onStaged,
+  openSettings,
   title = "Stage a show",
   description = "Pick a saved show to stage. Staging arms the timeline and reveals the load workflow.",
   stageLabel = "Stage",
   emptyHint = "No shows yet. Build one in the Editor.",
 } = {}) {
   const { shows, deleteShow, unarchiveShow, setStagedShow, inventoryById, loadedShow } = useAppStore();
+  const systemConfig = useAppStore((s) => s.systemConfig);
+  const offerAgent = openSettings && systemConfig?.caps?.hardware && !agentAccess(systemConfig);
   const [filter, setFilter] = useState("");
   const [importOpen, setImportOpen] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
@@ -125,9 +132,15 @@ export default function ShowPicker({
             >
               Import Show
             </Button>
+            {offerAgent ? (
+              <Button size="md" variant="outline" leading={<MdOutlineSmartToy />} onClick={() => openSettings("agents")}>
+                Design with AI
+              </Button>
+            ) : null}
           </div>
         }
       >
+        {HARDWARE ? <AgentDrafts /> : null}
         {filtered.length === 0 ? (
           <Card padding="lg" tone="neutral" className="text-center">
             <p className="text-fg-secondary">

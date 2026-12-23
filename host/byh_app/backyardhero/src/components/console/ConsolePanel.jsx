@@ -39,7 +39,7 @@ import { fixtureIndex, lightReceiverIds } from "@/util/dmx";
 // When no show is staged → ShowPicker takes the whole canvas.
 // ---------------------------------------------------------------------------
 
-export default function ConsolePanel() {
+export default function ConsolePanel({ setCurrentTab }) {
   const {
     stagedShow, shows, setStagedShow, setLoadedShow, inventory, inventoryById, systemConfig,
     simulationDefault, receivers, saveConsoleSettings,
@@ -353,7 +353,7 @@ export default function ConsolePanel() {
   // -------------------------------------------------------------------------
   // Render
   // -------------------------------------------------------------------------
-  if (!stagedShow?.items) return <ShowPicker />;
+  if (!stagedShow?.items) return <ShowPicker openSettings={(tab) => { useAppStore.setState({ settingsTab: tab }); setCurrentTab("setting"); }} />;
   if (manual) return <ManualSequenceConsole key={stagedShow.id} />;
 
   const playPreview = (play) => {

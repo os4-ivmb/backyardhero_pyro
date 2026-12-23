@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Modal, Button } from "@/design";
 import useAppStore from "@/store/useAppStore";
 
@@ -9,6 +9,7 @@ import Step3MatchItems from "./Step3MatchItems";
 import Step3Finalize from "./Step3Finalize";
 import CueListModal from "./CueListModal";
 import ResolveItemsModal from "./ResolveItemsModal";
+import DraftSummary from "./DraftSummary";
 
 import {
   IMPORT_SOURCES,
@@ -18,6 +19,8 @@ import {
 } from "@/util/showImport/registry";
 import { BaseShowConverter } from "@/util/showImport/BaseShowConverter";
 import { autoMatchLabels } from "@/util/showImport/itemMatch";
+import { readAudioDuration, uploadShowAudio } from "@/util/showImport/audio";
+import { apiUrl } from "@/util/clientEnv";
 
 const STEPS = [
   { id: 1, label: "Select & upload" },
@@ -26,6 +29,20 @@ const STEPS = [
   { id: 4, label: "Confirm" },
 ];
 
+// An agent's draft already names its inventory items, so it starts at the
+// receivers and has nothing to match.
+const DRAFT_STEPS = [
+  { id: 2, number: 1, label: "Review & map receivers" },
+  { id: 4, number: 2, label: "Confirm" },
+];
+
+async function loadDraft(id) {
+  const response = await fetch(apiUrl(`/api/agent/drafts/${encodeURIComponent(id)}`));
+  const body = await response.json().catch(() => null);
+  if (!response.ok || !body) throw new Error(body?.error || "Could not open the draft.");
+  return body;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const deriveName = (filename) =>
@@ -33,12 +50,15 @@ const deriveName = (filename) =>
     .replace(/\.[^.]+$/, "")
     .trim() || "Imported show";
 
-export default function ImportShowModal({ isOpen, onClose, onImported }) {
+// `draftId` opens a draft from the local agent helper instead of a file.
+export default function ImportShowModal({ isOpen, onClose, onImported, draftId = null }) {
   const dbReceivers = useAppStore((s) => s.receivers);
   const createShow = useAppStore((s) => s.createShow);
   const systemConfig = useAppStore((s) => s.systemConfig);
   const inventory = useAppStore((s) => s.inventory);
   const inventoryById = useAppStore((s) => s.inventoryById);
+  const fetchInventory = useAppStore((s) => s.fetchInventory);
+  const discardAgentDraft = useAppStore((s) => s.discardAgentDraft);
 
   const protocolKeys = useMemo(
     () => Object.keys(systemConfig?.protocols || {}),
@@ -70,10 +90,17 @@ export default function ImportShowModal({ isOpen, onClose, onImported }) {
   const [itemMatches, setItemMatches] = useState({});
   const [resolveOpen, setResolveOpen] = useState(false);
 
+  const [draft, setDraft] = useState(null);
+  const [draftError, setDraftError] = useState(null);
+  const [audio, setAudio] = useState(null); // { file, durationSec }
+  const audioChoice = useRef(null);
+  // Kept across a failed save, so a retry does not upload the song again.
+  const uploaded = useRef(null);
+
   // Reset everything whenever the modal (re)opens.
   useEffect(() => {
     if (!isOpen) return;
-    setStep(1);
+    setStep(draftId ? 2 : 1);
     setSourceId(null);
     setTypeId(null);
     setFile(null);
@@ -90,7 +117,22 @@ export default function ImportShowModal({ isOpen, onClose, onImported }) {
     setCueModal({ open: false, key: null });
     setItemMatches({});
     setResolveOpen(false);
-  }, [isOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+    setDraft(null);
+    setDraftError(null);
+    setAudio(null);
+    audioChoice.current = null;
+    uploaded.current = null;
+    if (!draftId) return;
+    let current = true;
+    loadDraft(draftId).then((loaded) => {
+      if (!current) return;
+      setDraft(loaded);
+      setConversion(loaded.conversion);
+      setResolutions(loaded.check.resolutions);
+      setName(loaded.draft.name);
+    }).catch((e) => { if (current) setDraftError(e.message); });
+    return () => { current = false; };
+  }, [isOpen, draftId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const source = getImportSource(sourceId);
   const type = getImportType(sourceId, typeId);
@@ -173,6 +215,14 @@ export default function ImportShowModal({ isOpen, onClose, onImported }) {
     setItemMatches((prev) => ({ ...prev, [label]: id }));
   };
 
+  const handleSelectAudio = async (chosen) => {
+    audioChoice.current = chosen;
+    setAudio(chosen ? { file: chosen, durationSec: null } : null);
+    if (!chosen) return;
+    const durationSec = await readAudioDuration(chosen);
+    if (audioChoice.current === chosen) setAudio({ file: chosen, durationSec });
+  };
+
   const goToMatch = () => setStep(3);
 
   const goToFinalize = () => {
@@ -184,6 +234,21 @@ export default function ImportShowModal({ isOpen, onClose, onImported }) {
     setSaving(true);
     setSaveError(null);
     try {
+      let items = inventoryById;
+      if (draftId) {
+        // Stock or receivers may have changed since the draft was opened.
+        const latest = await loadDraft(draftId);
+        if (!latest.check.ok) {
+          setDraft(latest);
+          setStep(2);
+          return;
+        }
+        await fetchInventory();
+        items = useAppStore.getState().inventoryById;
+      }
+      if (audio && uploaded.current?.file !== audio.file) {
+        uploaded.current = { file: audio.file, field: await uploadShowAudio(audio.file, audio.durationSec) };
+      }
       const payload = BaseShowConverter.buildShowPayload({
         conversion,
         resolutions,
@@ -191,7 +256,8 @@ export default function ImportShowModal({ isOpen, onClose, onImported }) {
         authorization_code: authCode.trim(),
         protocol,
         itemMatches,
-        inventoryById,
+        inventoryById: items,
+        audioFile: audio ? uploaded.current.field : null,
       });
       const id = await createShow(payload);
       if (!id) {
@@ -199,6 +265,8 @@ export default function ImportShowModal({ isOpen, onClose, onImported }) {
         setSaving(false);
         return;
       }
+      // The show is saved, so a leftover draft is only clutter.
+      if (draftId) await discardAgentDraft(draftId);
       onImported?.(id);
       onClose?.();
     } catch (e) {
@@ -238,10 +306,14 @@ export default function ImportShowModal({ isOpen, onClose, onImported }) {
       ) : null}
       {step === 2 ? (
         <>
-          <Button variant="outline" onClick={() => setStep(1)}>
-            Back
+          <Button variant="outline" onClick={draftId ? onClose : () => setStep(1)}>
+            {draftId ? "Cancel" : "Back"}
           </Button>
-          <Button variant="primary" onClick={goToMatch} disabled={!allResolved}>
+          <Button
+            variant="primary"
+            onClick={draftId ? goToFinalize : goToMatch}
+            disabled={!allResolved || (draftId && !draft?.check.ok)}
+          >
             Continue
           </Button>
         </>
@@ -258,7 +330,7 @@ export default function ImportShowModal({ isOpen, onClose, onImported }) {
       ) : null}
       {step === 4 ? (
         <>
-          <Button variant="outline" onClick={() => setStep(3)} disabled={saving}>
+          <Button variant="outline" onClick={() => setStep(draftId ? 2 : 3)} disabled={saving}>
             Back
           </Button>
           <Button
@@ -267,7 +339,7 @@ export default function ImportShowModal({ isOpen, onClose, onImported }) {
             loading={saving}
             disabled={!name.trim() || !authCode.trim() || !protocol || saving}
           >
-            Create imported show
+            {draftId ? "Create show" : "Create imported show"}
           </Button>
         </>
       ) : null}
@@ -279,13 +351,13 @@ export default function ImportShowModal({ isOpen, onClose, onImported }) {
       <Modal
         isOpen={isOpen}
         onClose={onClose}
-        title="Import a show"
+        title={draftId ? "Review a show draft" : "Import a show"}
         size="2xl"
         footer={footer}
       >
         <div className="flex flex-col gap-5">
           <StepsHeader
-            steps={STEPS}
+            steps={draftId ? DRAFT_STEPS : STEPS}
             current={step}
             progress={processing ? progress : null}
           />
@@ -306,7 +378,9 @@ export default function ImportShowModal({ isOpen, onClose, onImported }) {
             />
           ) : null}
 
-          {step === 2 ? (
+          {step === 2 && draftId ? <DraftSummary draft={draft} error={draftError} /> : null}
+
+          {step === 2 && (!draftId || draft?.check.ok) ? (
             <Step2ResolveReceivers
               conversion={conversion}
               resolutions={resolutions}
@@ -335,6 +409,9 @@ export default function ImportShowModal({ isOpen, onClose, onImported }) {
               protocol={protocol}
               onProtocolChange={setProtocol}
               protocols={protocolKeys}
+              audio={audio}
+              onAudioChange={handleSelectAudio}
+              track={draft?.draft.track}
               saveError={saveError}
             />
           ) : null}

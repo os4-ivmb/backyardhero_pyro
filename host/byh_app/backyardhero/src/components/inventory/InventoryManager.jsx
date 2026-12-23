@@ -10,6 +10,7 @@ import useAppStore from "@/store/useAppStore";
 import { Section, Button, IconButton, Card, cn } from "@/design";
 
 import InventoryList, { DMX_TAB } from "./InventoryList";
+import McpInventoryReviews from "./McpInventoryReviews";
 import SegmentsEditor from "./SegmentsEditor";
 import { isSegmentableType } from "@/util/segments";
 import { saveSectionCuts } from "@/util/simulation/effects";
@@ -499,6 +500,7 @@ export default function InventoryManager() {
         description="Manage multishot items, single shots, artillery packs, fuse and DMX lights."
         actions={activeTab === DMX_TAB ? null : <Button variant="primary" onClick={startNewItem}>Add item</Button>}
       >
+        {PROFILE === "local" && <McpInventoryReviews />}
         <InventoryList
           activeTab={activeTab}
           setActiveTab={setActiveTab}
