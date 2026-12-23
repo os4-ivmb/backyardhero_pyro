@@ -19,15 +19,16 @@
  *                       next_launch.js)
  *
  * Runs on macOS, Windows, and Linux. Designed to be the single command a CI
- * job (or a developer) invokes before electron-builder. Platform/arch are
- * taken from the host running this script (PyInstaller-style native builds
- * can't cross-compile, so CI uses one runner per target -- see
- * .github/workflows/build-desktop.yml).
+ * job (or a developer) invokes before electron-builder. The platform is always
+ * the host's. So is the arch, except that a Mac can build for the other Mac
+ * arch with BYH_TARGET_ARCH: CI builds the arm64 app on Intel runners, see
+ * .github/workflows/build-desktop.yml.
  */
 
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, rm, cp, access, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, cp, access, readFile, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
@@ -43,6 +44,13 @@ const RES = path.join(DESKTOP_DIR, 'resources');
 
 const isWin = process.platform === 'win32';
 const INCLUDE_AUDIO = process.env.BYH_INCLUDE_AUDIO !== '0';
+const TARGET_ARCH = process.env.BYH_TARGET_ARCH || process.arch;
+const isCross = TARGET_ARCH !== process.arch;
+if (isCross && process.platform !== 'darwin') {
+  throw new Error(`BYH_TARGET_ARCH=${TARGET_ARCH} on ${process.platform}/${process.arch}: only macOS can cross-build`);
+}
+// Newest macOS whose wheels a cross-build accepts (pip also takes older ones).
+const CROSS_MACOS = '15_0';
 
 // python-build-standalone release coordinates. Override via env if a newer
 // build is needed; the URL can be fully overridden with BYH_PYTHON_URL.
@@ -122,6 +130,7 @@ async function buildNext() {
     '@electron/rebuild',
     '--version', electronVersion,
     '--module-dir', APP_SRC,
+    '--arch', TARGET_ARCH,
     '--only', 'better-sqlite3',
     '--force',
   ], { cwd: APP_SRC });
@@ -154,51 +163,114 @@ async function buildNext() {
   if (await exists(path.join(APP_SRC, 'public'))) {
     await cp(path.join(APP_SRC, 'public'), path.join(appOut, 'public'), { recursive: true });
   }
+  if (isCross) await swapSharp(appOut);
   log('Next app -> resources/app');
 }
 
+// npm installs sharp's prebuilt binaries for the host arch only. Replace them
+// with the target's, at the version and checksum in the app's lockfile.
+async function swapSharp(appOut) {
+  const imgDir = path.join(appOut, 'node_modules', '@img');
+  if (!(await exists(imgDir))) return;
+  const { packages } = JSON.parse(await readFile(path.join(APP_SRC, 'package-lock.json'), 'utf8'));
+  const hostSuffix = `-${process.platform}-${process.arch}`;
+  for (const name of await readdir(imgDir)) {
+    if (!name.endsWith(hostSuffix)) continue;
+    const wanted = name.slice(0, -hostSuffix.length) + `-${process.platform}-${TARGET_ARCH}`;
+    const locked = packages[`node_modules/@img/${wanted}`];
+    if (!locked?.integrity?.startsWith('sha512-')) throw new Error(`@img/${wanted} is not in package-lock.json`);
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'byh-sharp-'));
+    const tgz = path.join(tmp, 'package.tgz');
+    await download(locked.resolved, tgz);
+    const sum = createHash('sha512').update(await readFile(tgz)).digest('base64');
+    if (`sha512-${sum}` !== locked.integrity) throw new Error(`Checksum mismatch for @img/${wanted}`);
+    const out = path.join(imgDir, wanted);
+    await mkdir(out, { recursive: true });
+    run('tar', ['-xzf', tgz, '-C', out, '--strip-components', '1']);
+    await rm(path.join(imgDir, name), { recursive: true, force: true });
+    await rm(tmp, { recursive: true, force: true });
+    log(`@img/${name} -> @img/${wanted}`);
+  }
+}
+
 // --- 2. Embedded Python ----------------------------------------------------
-async function buildPython() {
-  const key = `${process.platform}-${process.arch}`;
+// Downloads the standalone CPython for `arch` into destDir/python.
+async function fetchPython(arch, destDir) {
+  const key = `${process.platform}-${arch}`;
   const triple = PY_TRIPLES[key];
   if (!triple) throw new Error(`No python-build-standalone triple mapped for ${key}`);
 
   const url =
-    process.env.BYH_PYTHON_URL ||
+    (arch === TARGET_ARCH && process.env.BYH_PYTHON_URL) ||
     `https://github.com/astral-sh/python-build-standalone/releases/download/${PY_TAG}/cpython-${PY_VER}+${PY_TAG}-${triple}-install_only.tar.gz`;
 
-  const pyOut = path.join(RES, 'python');
-  await rm(pyOut, { recursive: true, force: true });
-  await mkdir(RES, { recursive: true });
-
-  const tmp = path.join(os.tmpdir(), `byh-python-${Date.now()}.tar.gz`);
+  const tmp = path.join(os.tmpdir(), `byh-python-${arch}-${Date.now()}.tar.gz`);
   await download(url, tmp);
 
   // `tar` is available on macOS, Linux, and Windows 10+ (bsdtar). The archive
   // extracts to a top-level `python/` dir.
-  log('Extracting Python…');
-  run('tar', ['-xzf', tmp, '-C', RES]);
+  log(`Extracting Python (${arch})…`);
+  run('tar', ['-xzf', tmp, '-C', destDir]);
   await rm(tmp, { force: true });
 
   const pyBin = isWin
-    ? path.join(pyOut, 'python.exe')
-    : path.join(pyOut, 'bin', 'python3');
+    ? path.join(destDir, 'python', 'python.exe')
+    : path.join(destDir, 'python', 'bin', 'python3');
   if (!(await exists(pyBin))) throw new Error(`Embedded python missing at ${pyBin}`);
+  return pyBin;
+}
+
+// The embedded interpreter cannot run on this machine, so the same CPython
+// build for the host arch installs the target's wheels into it.
+async function crossInstall(hostPy, reqFiles) {
+  const [major, minor] = PY_VER.split('.');
+  const site = path.join(RES, 'python', 'lib', `python${major}.${minor}`, 'site-packages');
+  const wheels = await mkdtemp(path.join(os.tmpdir(), 'byh-wheels-'));
+
+  // esptool is published as source only, and pip refuses source packages for
+  // another platform. Build the bridge's own requirements into wheels first;
+  // they are pure Python, so the host's wheels are good for any arch.
+  run(hostPy, ['-m', 'pip', 'wheel', '--no-deps', '-w', wheels,
+    '-r', path.join(HOST_DIR, 'tcp_serial_bridge', 'requirements.txt')]);
+  const native = (await readdir(wheels)).filter((f) => !f.endsWith('-none-any.whl'));
+  if (native.length) throw new Error(`Cannot cross-build, not pure Python: ${native.join(', ')}`);
+
+  run(hostPy, ['-m', 'pip', 'install',
+    '--target', site,
+    '--platform', `macosx_${CROSS_MACOS}_${TARGET_ARCH === 'x64' ? 'x86_64' : TARGET_ARCH}`,
+    '--python-version', `${major}.${minor}`,
+    '--implementation', 'cp',
+    '--only-binary=:all:',
+    '--find-links', wheels,
+    ...reqFiles.flatMap((f) => ['-r', f])]);
+  // Command-line wrappers that point at the host interpreter. The app starts
+  // everything with `python -m`.
+  await rm(path.join(site, 'bin'), { recursive: true, force: true });
+  await rm(wheels, { recursive: true, force: true });
+}
+
+// Returns an interpreter that runs on this machine, for compileBytecode().
+async function buildPython() {
+  const pyOut = path.join(RES, 'python');
+  await rm(pyOut, { recursive: true, force: true });
+  await mkdir(RES, { recursive: true });
+  const pyBin = await fetchPython(TARGET_ARCH, RES);
+  const hostPy = isCross
+    ? await fetchPython(process.arch, await mkdtemp(path.join(os.tmpdir(), 'byh-hostpy-')))
+    : pyBin;
 
   log('Installing Python requirements into the embedded interpreter…');
-  run(pyBin, ['-m', 'pip', 'install', '--upgrade', 'pip']);
+  run(hostPy, ['-m', 'pip', 'install', '--upgrade', 'pip']);
 
-  const reqArgs = ['-m', 'pip', 'install'];
-  if (INCLUDE_AUDIO) {
+  const reqFiles = INCLUDE_AUDIO
     // Full set: services + bridge + firing-profile audio stack.
-    reqArgs.push('-r', path.join(HOST_DIR, 'pythings', 'requirements.txt'));
-    reqArgs.push('-r', path.join(HOST_DIR, 'tcp_serial_bridge', 'requirements.txt'));
-  } else {
+    ? [path.join(HOST_DIR, 'pythings', 'requirements.txt'), path.join(HOST_DIR, 'tcp_serial_bridge', 'requirements.txt')]
     // Lean set: just what the always-on services + bridge need.
-    reqArgs.push('-r', path.join(DESKTOP_DIR, 'requirements-core.txt'));
-  }
-  run(pyBin, reqArgs);
+    : [path.join(DESKTOP_DIR, 'requirements-core.txt')];
+  if (isCross) await crossInstall(hostPy, reqFiles);
+  else run(hostPy, ['-m', 'pip', 'install', ...reqFiles.flatMap((f) => ['-r', f])]);
   log('Python -> resources/python');
+  return hostPy;
 }
 
 // --- 3. Python sources + config seed --------------------------------------
@@ -277,8 +349,7 @@ async function writeRuntimeConfig() {
 // the NSIS uninstaller would not know about). Ship the bytecode instead, so
 // the first start is not slowed by compiling every module. unchecked-hash
 // .pyc files stay valid even though packaging changes the source mtimes.
-function compileBytecode() {
-  const pyBin = isWin ? path.join(RES, 'python', 'python.exe') : path.join(RES, 'python', 'bin', 'python3');
+function compileBytecode(pyBin) {
   const targets = [path.join(RES, 'python'), path.join(RES, 'pythings'), path.join(RES, 'bridge'), path.join(RES, 'launcher'), path.join(RES, 'devices', 'utils')];
   const args = ['-m', 'compileall', '-q', '-j', '0', '--invalidation-mode', 'unchecked-hash', ...targets];
   log('$', pyBin, args.join(' '));
@@ -290,12 +361,12 @@ function compileBytecode() {
 }
 
 async function main() {
-  log(`Platform ${process.platform}/${process.arch}, audio=${INCLUDE_AUDIO}`);
+  log(`Platform ${process.platform}/${process.arch}, target ${TARGET_ARCH}, audio=${INCLUDE_AUDIO}`);
   await mkdir(RES, { recursive: true });
   await buildNext();
-  await buildPython();
+  const hostPy = await buildPython();
   await copySources();
-  compileBytecode();
+  compileBytecode(hostPy);
   await writeRuntimeConfig();
   log('Done. Now run: npx electron-builder');
 }

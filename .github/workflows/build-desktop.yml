@@ -1,9 +1,11 @@
 name: Build desktop installers
 
 # Builds the "ready to go" Backyard Hero desktop installers for macOS
-# (Apple Silicon) and Windows. Native pieces (embedded CPython,
-# better-sqlite3) can't cross-compile, so each target builds on a matching
-# runner. Artifacts are uploaded per job; wire signing/notarization secrets
+# (Apple Silicon) and Windows. The Mac app is cross-built on an Intel runner:
+# GitHub is short of free Apple silicon runners and often cancels their jobs
+# after 15 minutes in the queue, whatever the label (macos-15, macos-26,
+# macos-latest). See https://github.com/actions/runner-images/issues/15291.
+# Artifacts are uploaded per job; wire signing/notarization secrets
 # (see env below) to get installable, gatekeeper-clean builds.
 
 on:
@@ -16,19 +18,18 @@ on:
 
 jobs:
   build:
-    name: ${{ matrix.os == 'macos-15' && 'macOS (arm64)' || 'Windows (x64)' }}
+    name: ${{ matrix.os == 'macos-15-intel' && 'macOS (arm64)' || 'Windows (x64)' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         # The host calls this once per platform so queueing one cannot
         # block the other. Manual installer builds still build both.
-        # Pin Apple silicon (no llvmlite wheel for Intel Macs) and VS
-        # 2022 (the bundled node-gyp cannot detect VS 18).
+        # Pin VS 2022 (the bundled node-gyp cannot detect VS 18).
         os: >-
           ${{ fromJSON(inputs.platform == 'windows' && '["windows-2022"]' ||
-                      inputs.platform == 'macos' && '["macos-15"]' ||
-                      '["windows-2022","macos-15"]') }}
+                      inputs.platform == 'macos' && '["macos-15-intel"]' ||
+                      '["windows-2022","macos-15-intel"]') }}
 
     defaults:
       run:
@@ -57,6 +58,8 @@ jobs:
         run: npm run build:resources
         env:
           BYH_INCLUDE_AUDIO: "1"
+          # The Mac runner is Intel, the app is not.
+          BYH_TARGET_ARCH: ${{ runner.os == 'macOS' && 'arm64' || '' }}
           # In-app support ticket signing. Baked into resources/runtime-config.json
           # (never committed) so the packaged app can sign + forward diagnostic bug
           # reports to the cloud gateway's /api/app-reports. Must match

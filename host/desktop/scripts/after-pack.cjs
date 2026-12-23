@@ -3,9 +3,12 @@
 // electron-builder afterPack hook: runs on the packaged app, before signing
 // and before the installer is built.
 //   1. Runs the packaged Python the way the app will. A module missing from
-//      the package fails the build here instead of on a user's machine.
-//   2. Starts the packaged MCP helper and checks that it lists its tools.
-//   3. Lists the packaged files for the installed app to check (bundlecheck.js).
+//      the package fails the build here instead of on a user's machine. A
+//      build for another CPU cannot run it, so that one only checks that the
+//      modules are there.
+//   2. On macOS, checks that all native code is for the target CPU.
+//   3. Starts the packaged MCP helper and checks that it lists its tools.
+//   4. Lists the packaged files for the installed app to check (bundlecheck.js).
 
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -14,9 +17,22 @@ const path = require('node:path');
 const { backupDatabase } = require('../src/upgrade');
 const { cleanPythonEnv } = require('../src/pyenv');
 const { writeManifest } = require('../src/bundlecheck');
+const { findWrongArch } = require('./macho.cjs');
 
 // What the services import at startup.
-const MODULES = 'sqlite3, ssl, ctypes, asyncio, serial, websockets, psutil, watchfiles, esptool';
+const STDLIB = ['sqlite3', 'ssl', 'ctypes', 'asyncio'];
+const PACKAGES = ['serial', 'websockets', 'psutil', 'watchfiles', 'esptool'];
+const MODULES = [...STDLIB, ...PACKAGES].join(', ');
+
+const ARCHS = { 1: 'x64', 3: 'arm64' }; // electron-builder's Arch enum
+
+function checkPackagesExist(root) {
+  const lib = path.join(root, 'python', 'lib');
+  const version = fs.readdirSync(lib).find((d) => /^python3\.\d+$/.test(d));
+  const site = path.join(lib, version, 'site-packages');
+  const missing = PACKAGES.filter((m) => !fs.existsSync(path.join(site, m, '__init__.py')));
+  if (missing.length) throw new Error(`Packaged Python is missing: ${missing.join(', ')}`);
+}
 
 exports.default = async (context) => {
   const root = context.packager.getResourcesDir(context.appOutDir);
@@ -24,7 +40,19 @@ exports.default = async (context) => {
     ? path.join(root, 'python', 'python.exe')
     : path.join(root, 'python', 'bin', 'python3');
 
-  if (context.electronPlatformName === process.platform) {
+  const arch = ARCHS[context.arch];
+  if (context.electronPlatformName === 'darwin') {
+    const { checked, wrong } = findWrongArch(context.appOutDir, arch);
+    if (!checked || wrong.length) {
+      throw new Error(`Native code not built for ${arch}: ${wrong.map((w) => `${w.file} (${w.archs})`).join(', ') || 'none found'}`);
+    }
+    console.log(`[after-pack] ${checked} native files are all ${arch}`);
+  }
+
+  if (context.electronPlatformName === process.platform && arch !== process.arch) {
+    checkPackagesExist(root);
+    console.log(`[after-pack] packaged Python has its modules (not run: ${arch} build on ${process.arch})`);
+  } else if (context.electronPlatformName === process.platform) {
     execFileSync(py, ['-c', `import ${MODULES}`], { stdio: 'inherit', env: cleanPythonEnv() });
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'byh-pack-'));
     try {

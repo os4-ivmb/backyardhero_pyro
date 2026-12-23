@@ -1,7 +1,8 @@
 name: Retry macOS runner
 
 # GitHub cancels a job that waits 15 minutes for a runner, which happens often
-# on its Apple silicon runners. Re-run the release when that is what stopped it.
+# on its Apple silicon runners and rarely on the Intel ones we use. Re-run the
+# release when that is what stopped it.
 
 on:
   workflow_run:

@@ -106,6 +106,7 @@ Outputs land in `host/desktop/dist/` (`.dmg` on macOS, `.exe` on Windows).
 | `BYH_INCLUDE_AUDIO` | `1` | `0` omits the heavy `librosa`/`numpy`/`scipy`/`yt-dlp` firing-profile stack (smaller install; the "reprocess profile from YouTube" feature is then unavailable). |
 | `BYH_PYTHON_VERSION` / `BYH_PYTHON_BUILD_TAG` | pinned | Pick a different embedded CPython release. |
 | `BYH_PYTHON_URL` | — | Fully override the python-build-standalone tarball URL. |
+| `BYH_TARGET_ARCH` | this machine's | macOS only: `arm64` or `x64`, to build for the other kind of Mac. Pass the same arch to `electron-builder`. |
 
 > The firing-profile feature also needs an `ffmpeg` binary. Drop one at
 > `resources/ffmpeg/ffmpeg(.exe)` before packaging to bundle it; otherwise the
@@ -114,7 +115,9 @@ Outputs land in `host/desktop/dist/` (`.dmg` on macOS, `.exe` on Windows).
 ## Incomplete installs
 
 `scripts/after-pack.cjs` runs the packaged Python (imports plus a real database
-backup) and fails the build if anything is missing. It also lists every
+backup) and fails the build if anything is missing. A cross-build cannot run it,
+so there the script only checks that the modules are present. On macOS it also
+fails if any native file is for the wrong CPU. It also lists every
 packaged file in `resources/bundle-files.json`. On the first start of each
 version the app checks that list. If files are missing, for example because
 Windows was restarted during a silent update, it says so and links to the
@@ -123,8 +126,11 @@ installer. Every Python child runs without the user's own `PYTHON*` variables
 
 ## CI
 
-`.github/workflows/build-desktop.yml` builds Windows x64 and macOS arm64
-installers on native runners. GitHub retains the build artifacts for seven
+`.github/workflows/build-desktop.yml` builds the Windows x64 installer on a
+Windows runner and cross-builds the macOS arm64 one on an Intel Mac runner,
+because GitHub's free Apple silicon runners are often unavailable. CI therefore
+never starts the packaged Mac app: open it on a Mac after a change to the
+packaging. GitHub retains the build artifacts for seven
 days. Use **workflow_dispatch** to build unpublished candidates.
 
 A `host-X.Y.Z` tag starts both installers and the Docker build in parallel.
