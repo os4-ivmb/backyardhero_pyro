@@ -1,0 +1,43 @@
+name: Retry macOS runner
+
+# GitHub cancels a job that waits 15 minutes for a runner, which happens often
+# on its Apple silicon runners. Re-run the release when that is what stopped it.
+
+on:
+  workflow_run:
+    workflows: [Host release, Build desktop installers]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run ID of the finished release to retry
+        required: true
+        type: string
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry:
+    name: Retry until a Mac runner is free
+    if: >-
+      github.repository == 'os4-ivmb/backyardhero_pyro' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    concurrency:
+      group: retry-mac-runner-${{ inputs.run_id || github.event.workflow_run.id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Re-run while no Mac runner is available
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+        run: ./.github/scripts/retry-mac-runner.sh

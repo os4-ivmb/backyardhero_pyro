@@ -137,7 +137,9 @@ Docker release. Each installer has its own signed version and commit. The
 updater checks the platform version and file hashes before downloading.
 Older manifests use the top-level version for both platforms.
 
-If the Mac job times out, rerun that job on the same tag. Mac publication
+GitHub cancels the Mac job if no Mac runner is free within 15 minutes. The
+`Retry macOS runner` workflow then reruns it on the same tag, up to 12 attempts.
+To start that by hand, run the workflow with the release's run ID. Mac publication
 checks the live version, commit and Docker digest and updates only the Mac
 files and signed manifest. If a newer release has shipped, retry the Mac job
 on the newer release. Each publication refreshes the wiki independently.
