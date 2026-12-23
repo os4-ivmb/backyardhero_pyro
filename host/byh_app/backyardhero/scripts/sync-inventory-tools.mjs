@@ -7,5 +7,7 @@ writeFileSync(new URL("../../../mcp/inventory-tools.mjs", import.meta.url),
   "export const INVENTORY_TOOLS = [\n" + lines.join("\n") + "\n];\n");
 
 // The installed helper has no access to the source tree or app dependencies.
-copyFileSync(new URL("../src/util/agent/protocol.mjs", import.meta.url),
-  new URL("../../../mcp/protocol.mjs", import.meta.url));
+for (const file of ["protocol.mjs", "showDesign.mjs"]) {
+  copyFileSync(new URL(`../src/util/agent/${file}`, import.meta.url),
+    new URL(`../../../mcp/${file}`, import.meta.url));
+}

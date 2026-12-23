@@ -34,7 +34,7 @@ const tools = {
       };
     }
     const { id } = addDraft(draft);
-    return { status: "ready_for_review", draft_id: id, review_path: `/?draft=${id}`, summary: check.summary };
+    return { status: "ready_for_review", draft_id: id, review_path: `/show-review/${id}`, summary: check.summary };
   },
 };
 

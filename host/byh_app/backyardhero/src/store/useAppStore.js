@@ -147,9 +147,20 @@ const useAppStore = create(persist((set, get) => ({
   shows: [],
   showById: {}, // Lookup dictionary for shows
 
-  fetchShows: async () => {
+  fetchShows: async ({ newOnly = false } = {}) => {
     try {
       const { data } = await axios.get('/api/shows?summary=1');
+      // A review in another window only creates shows. Keep any detailed
+      // rows (including in-flight detail lookups) and the current show intact.
+      if (newOnly) {
+        const { shows, showById } = get();
+        const added = data.filter(row => !showById[row.id]).map(row => normalizeShowRow(row));
+        if (added.length) set({
+          shows: [...shows, ...added],
+          showById: { ...showById, ...Object.fromEntries(added.map(row => [row.id, row])) },
+        });
+        return;
+      }
       const showById = data.reduce((acc, show) => {
         normalizeShowRow(show);
         acc[show.id] = show;
@@ -158,16 +169,28 @@ const useAppStore = create(persist((set, get) => ({
       set({ shows: data, showById });
     } catch (error) {
       console.error('Failed to fetch shows:', error);
+      return false;
     }
   },
   // Drafts from the local agent helper (host/mcp), waiting for review.
   agentDrafts: [],
+  inventoryReviews: [],
+  fetchInventoryReviews: async () => {
+    try {
+      const { data } = await axios.get('/api/agent/inventory', { headers: { 'X-BYH-Inventory-Review': '1' } });
+      set({ inventoryReviews: data });
+    } catch (error) {
+      console.error('Failed to fetch inventory reviews:', error);
+      return false;
+    }
+  },
   fetchAgentDrafts: async () => {
     try {
       const { data } = await axios.get('/api/agent/drafts');
       set({ agentDrafts: data });
     } catch (error) {
       console.error('Failed to fetch agent drafts:', error);
+      return false;
     }
   },
   discardAgentDraft: async (id) => {
@@ -204,7 +227,7 @@ const useAppStore = create(persist((set, get) => ({
     if (!data?.id) throw new Error('Missing saved show ID');
     const newShow = cacheRowFromSave({ created_at: data.created_at }, showData, data.id);
     set((state) => ({
-      shows: [...state.shows, newShow],
+      shows: [...state.shows.filter(row => row.id !== data.id), newShow],
       showById: { ...state.showById, [data.id]: newShow },
     }));
     return data.id;
@@ -455,6 +478,7 @@ const useAppStore = create(persist((set, get) => ({
       set({ inventory: data, inventoryById });
     } catch (error) {
       console.error('Failed to fetch inventory:', error);
+      return false;
     }
   },
   createInventoryItem: async (inventoryData) => {
@@ -551,7 +575,7 @@ const useAppStore = create(persist((set, get) => ({
       return dmxTypes;
     } catch (error) {
       console.error('Failed to fetch DMX device types:', error);
-      return {};
+      return false;
     }
   },
 

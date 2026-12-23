@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { DATA_DIR } from "@/util/paths";
+import { notifyChanges } from "./notifications.js";
 
 const DIR = path.join(DATA_DIR, "agent_drafts");
 const ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -39,6 +40,7 @@ export function addDraft(draft) {
   const file = fileFor(saved.id);
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(saved));
   fs.renameSync(`${file}.tmp`, file);
+  notifyChanges("drafts");
   return saved;
 }
 
@@ -46,5 +48,6 @@ export function removeDraft(id) {
   const file = fileFor(id);
   if (!file || !fs.existsSync(file)) return false;
   fs.rmSync(file);
+  notifyChanges("drafts");
   return true;
 }

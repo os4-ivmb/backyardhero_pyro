@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { serveMcp } from "../src/util/agent/http.js";
 import { CORE_TOOLS, PROTOCOLS } from "../src/util/agent/protocol.mjs";
+import { planningContext } from "../src/util/agent/library.js";
+import { handle as stdio } from "../../../mcp/byh-mcp.mjs";
 import { inventoryToolDefinitions } from "../src/util/mcp/inventory/index.js";
 
 const tools = [...CORE_TOOLS, ...inventoryToolDefinitions()];
@@ -33,7 +35,9 @@ async function request(body, {
 
 test("bundled stdio and host HTTP use identical MCP protocol implementations", () => {
   const source = path => readFileSync(new URL(path, import.meta.url), "utf8");
-  assert.equal(source("../../../mcp/protocol.mjs"), source("../src/util/agent/protocol.mjs"));
+  for (const file of ["protocol.mjs", "showDesign.mjs"]) {
+    assert.equal(source(`../../../mcp/${file}`), source(`../src/util/agent/${file}`));
+  }
 });
 
 test("HTTP initialization negotiates versions without creating a session", async () => {
@@ -43,7 +47,7 @@ test("HTTP initialization negotiates versions without creating a session", async
     assert.equal(body.jsonrpc, "2.0");
     assert.equal(body.id, 0);
     assert.equal(body.result.serverInfo.name, "backyard-hero");
-    assert.deepEqual(body.result.capabilities, { tools: {} });
+    assert.deepEqual(body.result.capabilities, { tools: {}, prompts: {} });
     assert.equal(body.result.protocolVersion, protocolVersion === "unknown" ? PROTOCOLS[0] : protocolVersion);
   }
   const headers = { "mcp-protocol-version": PROTOCOLS[0] };
@@ -76,6 +80,54 @@ test("discovery includes core and inventory tools but never an approval action",
     assert.equal(reply.body.error.code, -32602);
   }
   assert.equal((await request(rpc("unknown/method"))).body.error.code, -32601);
+});
+
+test("show planning starts with missing preferences and requires receiver confirmation before submission", async () => {
+  const init = await request(rpc("initialize"));
+  const list = await request(rpc("tools/list"));
+  const byName = Object.fromEntries(list.body.result.tools.map(t => [t.name, t]));
+  for (const text of [init.body.result.instructions, byName.planning_context.description]) {
+    assert.match(text, /before planning.*missing.*cue count.*receiver count.*themes.*duration if no songs.*optional budget/i);
+    assert.match(text, /show_design/);
+  }
+  for (const text of [init.body.result.instructions, byName.draft_submit.description]) {
+    assert.match(text, /before calling draft_submit.*receiver IDs.*wait for explicit confirmation/i);
+    assert.match(text, /reconfirm.*changes/i);
+  }
+  assert.match(byName.draft_submit.inputSchema.properties.notes.description, /left to right.*clusters.*spacing/i);
+});
+
+test("HTTP, stdio and tools-only clients get the same show design guide", async () => {
+  const list = rpc("prompts/list");
+  const prompts = (await request(list)).body.result.prompts;
+  assert.deepEqual(prompts.map(p => p.name), ["show_design"]);
+  assert.deepEqual((await stdio(list)).result.prompts, prompts);
+  const get = rpc("prompts/get", { name: "show_design", arguments: {} });
+  const prompt = (await request(get)).body;
+  assert.deepEqual(await stdio(get), prompt);
+  const context = await request(call("planning_context", {}), {
+    invoke: async () => planningContext([], [], []),
+  });
+  const { show_design: text } = JSON.parse(context.body.result.content[0].text);
+  assert.deepEqual(prompt.result.messages, [{ role: "user", content: { type: "text", text } }]);
+  assert.match(text, /prior shows.*arrangements.*themes.*item choices/i);
+  assert.match(text, /straight line.*perpendicular/i);
+  assert.match(text, /ring radius.*largest shell/i);
+  assert.match(text, /1\.75 inches.*artillery.*1\.2 inches.*cakes.*estimates.*compound cakes/i);
+  assert.match(text, /symmetry.*same item or effect.*same time.*reciprocal visual angles/i);
+  assert.match(text, /expert pyrotechnic show designer/i);
+  assert.match(text, /30% — Emotional impact[\s\S]*25% — Musical interpretation[\s\S]*15% — Soundtrack quality/);
+  assert.match(text, /non-musical shows.*redistribute/i);
+  assert.match(text, /independent site-specific safety validation/i);
+  assert.ok(text.endsWith("Design an experience the audience will remember."));
+});
+
+test("show design rejects unknown prompts and unexpected arguments without dispatching a tool", async () => {
+  for (const params of [undefined, { name: "other" }, { name: "show_design", arguments: [] },
+    { name: "show_design", arguments: { receiver: "RX1" } }]) {
+    const reply = await request(rpc("prompts/get", params));
+    assert.equal(reply.body.error.code, -32602);
+  }
 });
 
 test("new clients discover the product research, shot timing and manual workflows", async () => {
@@ -132,7 +184,8 @@ test("disabling agent access after initialization blocks discovery and calls imm
   const enabled = async () => active;
   assert.equal((await request(rpc("initialize"), { enabled })).status, 200);
   active = false;
-  for (const message of [rpc("initialize"), rpc("tools/list"), call("planning_context"), call("visual_propose")]) {
+  for (const message of [rpc("initialize"), rpc("tools/list"), rpc("prompts/list"), rpc("prompts/get", { name: "show_design" }),
+    call("planning_context"), call("visual_propose")]) {
     const reply = await request(message, { enabled });
     assert.equal(reply.status, 403);
     assert.match(reply.body.error, /access is off/i);

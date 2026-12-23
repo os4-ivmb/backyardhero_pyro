@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { inventoryStore } from "../../../data/sqlite/mcpInventory.js";
+import { notifyChanges } from "../../agent/notifications.js";
 import { getSegments } from "../../segments.js";
 import { videoReference } from "../../simulation/video.js";
 import { cakeTypesWithFiringProfiles } from "../../timelineShots.js";
@@ -196,6 +197,7 @@ export function decideReview(db, id, body) {
   if (!parsed.success) throw new Error("Invalid review action.");
   const edit = parsed.data;
   const store = inventoryStore(db);
+  const changes = new Set(["reviews"]);
   const updated = store.decide(id, review => {
     if (revision(review.entries) !== edit.revision) throw new Error("This review changed. Reload it before continuing.");
     for (const index of new Set(edit.indices ?? [0])) {
@@ -211,8 +213,11 @@ export function decideReview(db, id, body) {
       if (edit.action !== "apply") continue;
       if (result.blockers.length) throw new Error(result.blockers[0]);
       const record_id = store.apply(review.kind, result);
+      changes.add(review.kind === "dmx_propose" ? "dmx" : "inventory");
+      if (result.shot_profile) changes.add("profiles");
       review.entries[index] = { label: entry.label, status: "applied", record_id };
     }
   });
+  notifyChanges(...changes);
   return reviewSummary(store, updated, true);
 }

@@ -3,14 +3,7 @@ import { FaRobot } from "react-icons/fa6";
 import { FiExternalLink } from "react-icons/fi";
 import { Card, IconButton } from "@/design";
 import useAppStore from "@/store/useAppStore";
-
-const reviewId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const kinds = {
-  shell_pack_propose: "Shell pack",
-  piece_propose: "Inventory piece",
-  dmx_propose: "DMX device type",
-  visual_propose: "3D visuals",
-};
+import { pendingReviews, reviewLabels } from "@/util/agent/inbox";
 
 function ReviewLink({ href, name, detail, onOpen }) {
   return (
@@ -83,7 +76,7 @@ function ReviewMenu({ drafts, reviews, count }) {
             ))}
             {reviews.map(row => (
               <ReviewLink key={row.id} name={row.label} href={"/inventory-review/" + row.id} onOpen={close}
-                detail={(kinds[row.kind] || "Inventory") + (row.count > 1 ? ` · ${row.count} items` : "")} />
+                detail={(reviewLabels[row.kind] || "Inventory") + (row.count > 1 ? ` · ${row.count} items` : "")} />
             ))}
           </ul>
         </Card>
@@ -94,10 +87,7 @@ function ReviewMenu({ drafts, reviews, count }) {
 
 export default function AgentReviewsButton() {
   const shows = useAppStore(s => s.agentDrafts);
-  const inventory = useAppStore(s => s.inventoryReviews) ?? [];
-  const drafts = shows.filter(draft => typeof draft?.id === "string" && reviewId.test(draft.id));
-  const reviews = inventory.filter(row => typeof row?.id === "string" && reviewId.test(row.id) && Number.isInteger(row.count) && row.count > 0 &&
-    (row.expires == null || row.expires > Date.now()));
-  const count = reviews.reduce((total, row) => total + row.count, drafts.length);
-  return count ? <ReviewMenu drafts={drafts} reviews={reviews} count={count} /> : null;
+  const inventory = useAppStore(s => s.inventoryReviews);
+  const inbox = pendingReviews(shows, inventory);
+  return inbox.count ? <ReviewMenu {...inbox} /> : null;
 }

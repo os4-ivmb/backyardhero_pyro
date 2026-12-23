@@ -45,7 +45,7 @@ copy its configuration again.
 
 | Tool | What it does |
 | --- | --- |
-| `planning_context` | Inventory totals, available receivers and cue slots |
+| `planning_context` | Inventory totals, available receivers, cue slots and the show design guide |
 | `inventory_search` | Finds items by name, type, duration, color, cost and stock |
 | `inventory_details` | Shot timing, effects, shell pack contents and sections |
 | `draft_submit` | Checks a complete show and queues it for review |
@@ -62,6 +62,19 @@ The first three only read. `draft_submit` checks item stock, receiver cue ranges
 and cue slots used twice, then returns either a list of errors or a review link.
 It uses the same stock count as archiving a show, which leaves out aerial
 shells.
+
+## Pending decisions
+
+When there are drafts to review, a robot appears beside the cloud icon.
+Its badge counts one decision per show and one per pending inventory item.
+A batch opens from a single link. Choose a link to review it in another
+window while keeping your current work open. The count drops as you make
+decisions. Temporary 3D previews and expired reviews are excluded.
+
+The local app refreshes the lists as drafts arrive. Saving a proposal updates
+the relevant inventory, DMX types, shot timings or show list. While a show
+is loaded, the badge still updates and library changes wait until unload.
+Open forms and cue placements keep your edits.
 
 ## Inventory review
 
@@ -179,6 +192,31 @@ on the targeted change to propose replacing a custom visual. A section uses
 `segment_id` and the optional `block_index` is zero-based within the
 selection. Preview changes preserve stock and shot timing profiles.
 
+## Designing a show
+
+Choose the `show_design` prompt in a client that supports MCP prompts, or
+ask your agent to design a show. The `planning_context` tool returns the
+same guide, including the choreography process and weighted scoring rubric.
+
+The agent asks for any missing cue and receiver counts, theme preferences,
+and target duration if you haven't supplied music. A budget is optional.
+You can share a previous show or describe one you liked to give the agent
+examples of your arrangements, themes and favorite items. The MCP has no
+access to your saved shows.
+
+Before submitting, the agent should show you the exact receivers, capacities
+and groupings and wait for your confirmation. If the lineup changes, it
+should ask again. This is an instruction to the agent. The server checks
+stock and cue slots and cannot verify a conversation.
+
+Look in the draft notes for the proposed receiver line from audience left
+to right. For clusters, the guide uses the largest shell in each neighboring
+pair to choose a Show Layout ring as a visual scale. It favors simultaneous
+matching effects on opposite sides and mirrored movement for single effects.
+The sketch leaves physical placement and site safety for independent review.
+Set the address, audience and receiver markers in **Show Layout** after
+creating the show.
+
 ## Show review
 
 Open the link, or choose Review under Drafts from your agent on the Console.
@@ -203,11 +241,17 @@ from them or discard them.
 The desktop app serves stateless Streamable HTTP at `POST /api/mcp` on the
 existing app port. The HTTP route and the bundled stdio helper share the
 protocol in `host/byh_app/backyardhero/src/util/agent/protocol.mjs`.
+The main window listens to `GET /api/agent/events` on loopback. This separate
+event stream sends revision counters, with no draft contents or hardware
+commands. The client compares snapshots on reconnect and batches changes
+over 100 ms. The counters are shared by the API routes in the installed
+app's single Next.js process.
+
 For macOS Docker development and the dev container, open
 `http://127.0.0.1:1777/` to see local reviews. Port 1776 remains available
 to other devices. Docker forwards host-only port 1777 to the app over
 loopback, preserving the distinction between local and LAN requests.
 
-After editing the shared protocol or the inventory tools, run
+After editing the shared protocol, `showDesign.mjs` or the inventory tools, run
 `node scripts/sync-inventory-tools.mjs` from `host/byh_app/backyardhero`.
 The inventory tests compare the generated definitions with the host schemas.

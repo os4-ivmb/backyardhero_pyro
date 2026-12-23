@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 
 import useAppStore from "@/store/useAppStore";
 import { Button, Card } from "@/design";
@@ -10,20 +10,8 @@ import { formatShowCreatedAt } from "@/util/showStats";
 // nothing when there are none.
 export default function AgentDrafts() {
   const drafts = useAppStore((s) => s.agentDrafts);
-  const fetchAgentDrafts = useAppStore((s) => s.fetchAgentDrafts);
-  const fetchShows = useAppStore((s) => s.fetchShows);
   const discardAgentDraft = useAppStore((s) => s.discardAgentDraft);
   const [openId, setOpenId] = useState(null);
-
-  // The agent works in another window, so look again on the way back. Its link
-  // can also open in a browser beside the desktop app, and a show created
-  // there has to appear in this list.
-  useEffect(() => {
-    const refresh = () => { fetchAgentDrafts(); fetchShows(); };
-    refresh();
-    window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
-  }, [fetchAgentDrafts, fetchShows]);
 
   const handleDiscard = async (draft) => {
     if (!(await asyncConfirm({ message: `Discard the draft "${draft.name}"?`, destructive: true }))) return;

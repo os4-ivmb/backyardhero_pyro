@@ -1,4 +1,5 @@
 import { getRepo } from "@/data";
+import { caps } from "@/util/profile";
 
 function parseShotTimestamps(raw) {
   try {
@@ -31,6 +32,18 @@ export default async function handler(req, res) {
   }
 
   try {
+    // A show needs only its shot windows. Skip the inventory/image catalog
+    // and use the indexed inventory_id lookups in the local SQLite adapter.
+    if (caps.db === "sqlite" && req.query.ids !== undefined) {
+      const ids = typeof req.query.ids === "string" ? req.query.ids.split(",") : [];
+      if (!ids.length || ids.length > 200 || ids.some(id => !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(+id))) {
+        return res.status(400).json({ error: "Supply up to 200 inventory IDs." });
+      }
+      const rows = await Promise.all([...new Set(ids)].map(id => repo.firingProfiles.getByInventoryId(id)));
+      return res.status(200).json(rows.filter(Boolean).map(row => ({
+        inventory_id: row.inventory_id, shot_timestamps: parseShotTimestamps(row.shot_timestamps),
+      })));
+    }
     const inventoryById = (await repo.inventory.list()).reduce((acc, item) => {
       acc[item.id] = item;
       return acc;

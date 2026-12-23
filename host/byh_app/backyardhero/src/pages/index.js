@@ -1,7 +1,9 @@
 import Head from "next/head";
 import MainNav from "@/components/MainNav";
+import useAgentReviews from "@/hooks/useAgentReviews";
 
 export default function Home() {
+  useAgentReviews();
   return (
     <>
       <Head>

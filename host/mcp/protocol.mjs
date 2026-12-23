@@ -1,4 +1,6 @@
 // Shared by the in-app HTTP endpoint and the bundled stdio helper.
+import { CONFIRM_RECEIVERS, SHOW_BRIEF, SHOW_DESIGN } from "./showDesign.mjs";
+
 const VERSION = "0.1.0";
 export const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -6,11 +8,20 @@ const COLORS = ["red", "orange", "gold", "yellow", "green", "cyan", "blue", "pur
 const itemId = { type: "integer", minimum: 1, description: "item_id from inventory_search" };
 const readOnly = { readOnlyHint: true, openWorldHint: false };
 
-const INSTRUCTIONS = `Backyard Hero is a fireworks show builder. Design a show from the user's own inventory:
-1. Work out the music's timing yourself. Backyard Hero does not analyze songs.
-2. Call planning_context for receivers and cue slots, then inventory_search and inventory_details to choose items.
-3. Send the whole show with draft_submit, fix any errors it returns, and give the user the review link.
-The user reviews and saves the draft in Backyard Hero. Treat a rough cue count as a target, and say so if stock or slots fall short.
+const showPrompt = {
+  name: "show_design",
+  title: "Design a Backyard Hero show",
+  description: "Gather the brief, plan the audience view, choreograph and score a musical or non-musical show, and confirm receivers before submission.",
+  arguments: [],
+};
+
+const INSTRUCTIONS = `Backyard Hero is a fireworks show builder. When asked to design a show, use the user's own inventory.
+${SHOW_BRIEF}
+Call planning_context and follow its show_design guide, also available as the show_design prompt. Review available prior shows for inspiration. Analyze the music yourself. Backyard Hero does not analyze songs.
+Check inventory_search and inventory_details. Disclose stock and slot shortfalls. Sketch a straight receiver line perpendicular to the audience's sightline and favor mirrored left/right effects. Record the proposed layout in notes.
+${CONFIRM_RECEIVERS}
+Send the whole show with draft_submit, fix any errors and give the user the review link. The user reviews and saves the draft in Backyard Hero.
+
 For inventory additions, search first (min_on_hand 0 includes empty items). Use item_id as id for edits.
 When adding any firework except fuse, find and watch a demo of the exact product or use matching footage supplied by the user. Read visual_schema and build an accurate 3D simulation from the video. If unavailable, ask for footage and flag unknowns. BYH does not research sources for you.
 Use shell_pack_propose for numbered packs, piece_propose for other fireworks and their shot timings, and visual_propose for visual-only changes. DMX uses a matching manual or the user's complete channel map instead of video.
@@ -21,7 +32,8 @@ export const CORE_TOOLS = [
   {
     name: "planning_context",
     title: "Planning context",
-    description: "Inventory totals by type, the receivers available for cues, and the total number of cue slots. Call this first.",
+    description: "Read inventory totals, available receivers and cue slots. " + SHOW_BRIEF
+      + " For shows, call this first and follow the returned show_design guide for layout, choreography, scoring and review.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: readOnly,
   },
@@ -70,7 +82,7 @@ export const CORE_TOOLS = [
   {
     name: "draft_submit",
     title: "Submit a show draft",
-    description: "Check a complete show draft and, if it passes, queue it for the user to review in Backyard Hero. Nothing is saved as a show and no stock is deducted. "
+    description: CONFIRM_RECEIVERS + " Check a complete show draft and, if it passes, queue it for the user to review in Backyard Hero. Nothing is saved as a show and no stock is deducted. "
       + "The check covers item stock, receiver cue ranges and cue slots used twice. Aerial shells are not part of the stock count. "
       + "If it is rejected, fix every error and send the whole draft again. Each accepted call queues a new draft. Give the user the review_url.",
     inputSchema: {
@@ -89,7 +101,7 @@ export const CORE_TOOLS = [
             duration_s: { type: "number", exclusiveMinimum: 0, maximum: 86400 },
           },
         },
-        notes: { type: "string", maxLength: 4000, description: "Assumptions and choices the user should know when reviewing" },
+        notes: { type: "string", maxLength: 4000, description: "Include the confirmed receiver line from audience left to right, clusters, simulated spacing, assumptions and open questions. Notes do not position markers on the map." },
         receivers: {
           type: "array", maxItems: 100,
           description: "Only for receivers that are not in planning_context. The user must map each one to a real receiver.",
@@ -140,12 +152,25 @@ export async function handleMessage(message, tools, origin, invoke) {
     case "initialize":
       return reply({
         protocolVersion: PROTOCOLS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOLS[0],
-        capabilities: { tools: {} },
+        capabilities: { tools: {}, prompts: {} },
         serverInfo: { name: "backyard-hero", title: "Backyard Hero", version: VERSION },
         instructions: INSTRUCTIONS,
       });
     case "ping":
       return reply({});
+    case "prompts/list":
+      return reply({ prompts: [showPrompt] });
+    case "prompts/get": {
+      if (params?.name !== showPrompt.name) return fail(-32602, "Unknown prompt");
+      const args = params.arguments;
+      if (args !== undefined && (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length)) {
+        return fail(-32602, "show_design takes no arguments");
+      }
+      return reply({
+        description: showPrompt.description,
+        messages: [{ role: "user", content: { type: "text", text: SHOW_DESIGN } }],
+      });
+    }
     case "tools/list":
       return reply({ tools });
     case "tools/call": {

@@ -4,6 +4,7 @@ import { parseMetadata, getSegments, segmentLabel } from "../segments.js";
 import { savedEffect, shellEntries, isColor } from "../simulation/effects.js";
 import { videoReference } from "../simulation/video.js";
 import { dbReceiverCueCount, SHOW_RECEIVER_MAX_CUES, BILUSOCN_RECEIVER_TYPE } from "../showReceivers.js";
+import { SHOW_DESIGN } from "./showDesign.mjs";
 
 export const COLOR_NAMES = [
   "red", "orange", "gold", "yellow", "green", "cyan", "blue", "purple", "pink", "white", "silver",
@@ -213,5 +214,6 @@ export function planningContext(inventory, profiles, receivers) {
     total_cue_slots: usable.reduce((n, r) => n + r.cues, 0),
     max_cues_per_receiver: SHOW_RECEIVER_MAX_CUES,
     color_names: COLOR_NAMES,
+    show_design: SHOW_DESIGN,
   };
 }

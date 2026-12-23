@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { getRepo } from "@/data";
 import { caps } from "@/util/profile";
+import { notifyChanges } from "@/util/agent/notifications";
 
 export const config = {
   api: {
@@ -51,6 +52,7 @@ export default async function handler(req, res) {
         authorization_code, protocol, audio_file,
         receiver_locations, receiver_labels, show_receivers, show_config,
       });
+      if (caps.db === "sqlite") notifyChanges("shows");
       return res.status(201).json({ id: result.id, created_at: result.created_at });
     } catch (error) {
       console.error(error);

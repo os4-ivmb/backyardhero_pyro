@@ -86,6 +86,11 @@ function Notices({ item }) {
   );
 }
 
+function nextDecision(items) {
+  const pending = items.findIndex(row => row.status === "pending");
+  return pending >= 0 ? pending : items.findIndex(row => row.status === "stale");
+}
+
 function Review({ id }) {
   const [review, setReview] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -95,7 +100,11 @@ function Review({ id }) {
   const [selected, setSelected] = useState([]);
   useEffect(() => {
     const controller = new AbortController();
-    request(id, null, controller.signal).then(setReview).catch(err => {
+    request(id, null, controller.signal).then(data => {
+      if (controller.signal.aborted) return;
+      select(Math.max(0, nextDecision(data.items)));
+      setReview(data);
+    }).catch(err => {
       if (!controller.signal.aborted) setError(err.message);
     });
     return () => controller.abort();
@@ -116,13 +125,8 @@ function Review({ id }) {
       setReview(next);
       if (data.indices) {
         setSelected(current => current.filter(i => !data.indices.includes(i)));
-        const remaining = next.items.findIndex(row => row.status === "pending");
+        const remaining = nextDecision(next.items);
         if (remaining >= 0) select(remaining);
-      }
-      if (data.indices && typeof BroadcastChannel !== "undefined") {
-        const channel = new BroadcastChannel("byh:inventory");
-        channel.postMessage("refresh");
-        channel.close();
       }
     } catch (err) { setError(err.message); }
     finally { setBusy(false); }

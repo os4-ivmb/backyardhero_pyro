@@ -11,6 +11,8 @@ import { revision } from "../src/util/mcp/inventory/read.js";
 import { itemDetails, searchInventory } from "../src/util/agent/library.js";
 import { visualSchema } from "../src/util/mcp/inventory/visual.js";
 import { itemScene } from "../src/util/simulation/itemScene.js";
+import { watchChanges } from "../src/util/agent/notifications.js";
+import { changedViews } from "../src/util/agent/live.js";
 
 const sample = {
   operation: "create", name: "Night Garden", pack_size: 12,
@@ -69,8 +71,35 @@ test("the helper and browser use distinct local request checks", () => {
   assert.equal(localInventoryRequest(req, true), false);
 });
 
+test("publish only committed changes, ignoring previews, duplicates, reads and rolled-back batches", t => {
+  const { db, call, open, decide, store } = fixture(t);
+  const seen = [];
+  let last;
+  t.after(watchChanges(snapshot => {
+    if (last) seen.push([db.inTransaction, changedViews(last, snapshot)]);
+    last = snapshot;
+  }));
+  call("visual_preview", { id: 1 });
+  const batch = { changes: [{ id: 1 }, { id: 2 }] };
+  const draft = open(call("visual_propose", batch));
+  call("visual_propose", batch);
+  call("change_status", { change_id: draft.change_id });
+  assert.equal(store.pending()[0].count, 2);
+  assert.ok(store.pending()[0].expires > Date.now());
+  db.exec("UPDATE inventory SET available_ct=3 WHERE id=2");
+  assert.throws(() => decide(draft, "apply", { indices: [0, 1] }), /changed/);
+  assert.deepEqual(seen, [[false, ["reviews"]]]);
+  const partial = decide(draft);
+  assert.equal(store.pending()[0].count, 1);
+  decide(partial, "decline", { indices: [1] });
+  assert.deepEqual(store.pending(), []);
+  assert.deepEqual(seen.slice(1), [[false, ["reviews", "inventory"]], [false, ["reviews"]]]);
+});
+
 test("manual → draft with missing rest → correction → local type, with stale and duplicate protections", t => {
   const { call, open, decide, store } = fixture(t);
+  const events = [];
+  t.after(watchChanges(version => events.push(version)));
   const manual = { manufacturer: "Acme", model: "Lamp", kind: "dimmer", manual: "Acme v2",
     modes: [{ name: "1CH", page: 7, channels: [{ name: "Master", does: "dimmer" }] }] };
   const queued = call("dmx_propose", manual);
@@ -84,6 +113,7 @@ test("manual → draft with missing rest → correction → local type, with sta
   const revised = decide(draft, "edit_rest", { channel: 1, mode: "1CH", rest: 0 });
   assert.throws(() => decide(draft), /changed/);
   const applied = decide(revised);
+  assert.deepEqual(changedViews(events.at(-2), events.at(-1)), ["reviews", "dmx"]);
   assert.equal(applied.items[0].record_id, "acme/lamp");
   assert.throws(() => decide(revised), /changed/);
   assert.throws(() => call("dmx_propose", manual), /already exists/);

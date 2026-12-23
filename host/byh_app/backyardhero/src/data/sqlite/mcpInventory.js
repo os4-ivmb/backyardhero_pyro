@@ -1,6 +1,7 @@
 // Local inventory proposals are deliberately separate from the inventory,
 // device-type and profile tables. Only the BYH review route calls apply().
 import { randomUUID } from "node:crypto";
+import { notifyChanges } from "../../util/agent/notifications.js";
 
 const lifetime = 24 * 60 * 60 * 1000;
 
@@ -47,7 +48,7 @@ export function inventoryStore(db) {
     pending() {
       if (!exists()) return [];
       // Extract just the labels. Avoid loading large effects to draw the inbox.
-      return db.prepare(`SELECT r.id, r.kind, min(json_extract(e.value,'$.label')) AS label, count(*) AS count
+      return db.prepare(`SELECT r.id, r.kind, r.expires, min(json_extract(e.value,'$.label')) AS label, count(*) AS count
         FROM McpInventoryReview r, json_each(r.entries) e
         WHERE r.expires > ? AND json_extract(e.value,'$.status')='pending'
         GROUP BY r.id ORDER BY r.expires DESC`).all(Date.now());
@@ -56,7 +57,8 @@ export function inventoryStore(db) {
       const json = JSON.stringify(entries);
       if (Buffer.byteLength(json) > 2 * 1024 * 1024) throw new Error("Split this proposal into batches under 2 MiB.");
       const now = Date.now();
-      return db.transaction(() => {
+      let inserted = false;
+      const review = db.transaction(() => {
         db.exec(`CREATE TABLE IF NOT EXISTS McpInventoryReview (
           id TEXT PRIMARY KEY, client TEXT NOT NULL, kind TEXT NOT NULL, entries TEXT NOT NULL, expires INTEGER NOT NULL
         )`);
@@ -69,8 +71,11 @@ export function inventoryStore(db) {
         }
         const id = randomUUID();
         db.prepare("INSERT INTO McpInventoryReview VALUES (?, ?, ?, ?, ?)").run(id, client, kind, json, now + lifetime);
+        inserted = true;
         return read(id);
       }).immediate();
+      if (inserted && entries.some(entry => entry.status === "pending")) notifyChanges("reviews");
+      return review;
     },
     // Reading the live rows, checking the reviewed revisions, applying a
     // selection and recording the outcome all share the same write lock.
