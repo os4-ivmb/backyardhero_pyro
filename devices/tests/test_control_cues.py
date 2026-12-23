@@ -1,4 +1,4 @@
-"""Control cues on os4_dongle and os4_receiver, against a simulated radio and
+"""Control cues on standalone and Omni hardware, against a simulated radio and
 cue board. Run with python3 tests/test_control_cues.py. No Arduino needed.
 
 The lines come from the daemon's own encoder and go through the dongle's line
@@ -233,15 +233,102 @@ def dongle_code():
     ])
 
 
-def receiver_code():
-    s = RECEIVER
+OMNI = DEVICES / "byh_omni"
+
+OMNI_BASE_STUBS = r"""
+using ::CtrlSet;
+auto& Host = Serial;
+bool isSx() { return sx; }
+struct { bool switchlessBase; uint8_t radio; } dcfg;
+bool rfSwitchActive, txIsRetryRound;
+uint8_t rfArcCmd = 8, rfArcPoll = 2;
+uint32_t esp_random() { return 10; }
+void delayMicroseconds(int) {}
+void sendBroadcastFrame(const BroadcastControlMessage&) { broadcasts++; }
+void rf433Cancel() {}
+bool rf433Parse(const char*, uint64_t*, uint8_t*) { return false; }
+bool startRfSwitch(int,int,int,int) { return false; }
+namespace omni_hub { void wifiReset() {} }
+namespace omni_sx { enum { PROFILE_COUNT = 4 }; }
+STUB(reportWifiConfig) STUB(handleWifiSet) STUB(reportHostInputs) STUB(queueDmxCommand)
+STUB(rf433Enqueue) STUB(emitRfSwitch)
+"""
+
+
+def omni_base_code():
+    s = (OMNI / "omni_dongle.cpp").read_text()
+    stubs = DONGLE_STUBS.replace("int8_t rxTxPowerDbm;", """
+        uint8_t stateFlags, radio, rxProfile, rxRfGen, rxRfPendingGen, rxBackupCh;
+        bool extValid;
+        int8_t rxPowerCapDbm, rxTxPowerDbm;""")
+    stubs = re.sub(r"^bool sendBroadcastControl.*$", "", stubs, flags=re.M)
     return "\n".join([
+        '#include "omni_dmx_parse.h"',
+        "#define SX_MAX_PAYLOAD 122",
+        "namespace dongle {",
+        block(s, "enum MessageType {", 'static_assert(sizeof(ReceiverConfigResponseMessage) == 17, "config response wire layout changed");'),
+        block(s, "struct QueuedCommand {", "int cmdQueueCount = 0;"),
+        block(s, "enum QueueRank", "\n};"),
+        block(s, "constexpr uint8_t DMX_LOAD_SLOTS", '"DMX frame size");'),
+        block(s, "#define SCRUB_ALL_TYPES", "TYPE_BIT(DMX_RDM))"),
+        block(s, "#define BCAST_BURST_COUNT", "static uint32_t bcastRepeatDueMs = 0;"),
+        defines(s, "CMD_NOT_DELIVERED CMD_HANDLED CMD_DROPPED CMD_REJECTED CONFIG_FOLLOWUP_MS "
+                   "FOLLOWUP_MS POLL_BACKOFF_MAX_ROUNDS"),
+        defines(DONGLE, "RF_RXG_BOOST RF_RXG_GAIN_MASK"),
+        stubs, OMNI_BASE_STUBS,
+        *re.findall(r"^#define DONGLE_CAPS_.*", s, re.M),
+        "int baseCaps() { struct { int caps; int& operator[](const char*) { return caps; } } doc;",
+        block(s, 'doc["caps"] =', ";"), "return doc.caps; }",
+        functions(s, "releaseDmxSlot isQueueFull isQueueEmpty enqueueCommand isPriorityType "
+                     "evictNewestNonPriority queueRank insertCommandAt queueInsertPos enqueuePriorityCommand "
+                     "requeueForRetry nodeHasQueuedPriority dequeueCommand scrubQueueForNodeTypes "
+                     "takeQueuedLoadN isRoundRobinType dmxCommandType sendBroadcastControl ingestConfigResponse "
+                     "parseRepeat parseManualPosition parseShowLoad parseShowLoadN hexNyb parseCtrlBegin "
+                     "parseCtrlData parseCtrlSet sendManualFire sendClockSync sendStartLoad sendShowLoad "
+                     "sendShowLoadN sendShowStart sendBeatFlash sendGeneric sendGenericTimed armsFollowUp "
+                     "dispatchOneCommand processSerialCommandBody processSerialCommand"),
+        "}",
+    ])
+
+
+OMNI_RECEIVER_STUBS = r"""
+using ::ReceiverConfigExt;
+uint32_t rxMs;
+void handleClockSync(ClockSyncMessage*, uint8_t, uint32_t) {}
+bool dmx, updating;
+bool isDmxReceiver() { return dmx; }
+bool otaIsActive() { return updating; }
+bool isSx() { return sx; }
+uint8_t detectedBoards = 8, radioKind, sxProfile = 0xff, rfGen, rfPendingGen = 0xff;
+int8_t sxPowerCapDbm = 127;
+uint8_t rfRxGainNow() { return 0; }
+int txPowerAppliedDbm() { return 0; }
+struct { uint32_t buildMaxUs; } rft;
+namespace omni_sx {
+  uint8_t effectiveChannel(uint8_t ch) { return ch; }
+  uint8_t backupChannel() { return 0xff; }
+}
+namespace omni_dmx {
+  void reset() {} void stop() {} void cancelRdm() {}
+  DmxStatus status() { return {}; }
+}
+void syncDmxShow(bool) {}
+"""
+
+
+def receiver_code(omni=False):
+    s = (OMNI / 'byh_omni.ino').read_text() if omni else RECEIVER
+    end = ('static_assert(sizeof(ReceiverConfigResponseMessage) == 17, "config response wire layout changed");'
+           if omni else "#define RECEIVER_CONFIG_RESPONSE_EXT_LEN (RECEIVER_CONFIG_RESPONSE_LEN + 8)")
+    return "\n".join([
+        '#include "omni_proto_ext.h"' if omni else "",
         "namespace rx {",
         block(s, "enum MessageType {", "\n};"),
-        block(s, "struct ManualFireMessage {", "#define RECEIVER_CONFIG_RESPONSE_EXT_LEN (RECEIVER_CONFIG_RESPONSE_LEN + 8)"),
-        "#undef BOARD_TYPE\n#define BOARD_TYPE 0\n#undef FW_VERSION\n#define FW_VERSION 40",
+        block(s, "struct ManualFireMessage {", end),
+        ("#define BOARD_TYPE 1\n#include \"omni_version.h\"" if omni else
+         "#undef BOARD_TYPE\n#define BOARD_TYPE 0\n#undef FW_VERSION\n#define FW_VERSION 40"),
         defines(s, "SHIFT_IN_DELAY_US SHIFT_IN_LATCH_DELAY_US BCAST_DEDUP_WINDOW_MS"),
-        RECEIVER_STUBS,
+        RECEIVER_STUBS, OMNI_RECEIVER_STUBS if omni else "",
         *re.findall(r"^uint32_t COLOR_(?:CONT|FIR|CTRL)\w+ = .+", s, re.M),
         block(s, "uint32_t targetTimes[257];", "bool fireChanged = false;"),
         block(s, "ControlCues controlCues;", "uint32_t lastOutputWriteUs = 0;"),
@@ -255,9 +342,10 @@ def receiver_code():
                      "inputSnapshot buildStatus buildConfigResponse buildConfigExt runPlayLoop "
                      "inputPinToBitPosition bitPositionToInputPin displayInputStates refreshFiring"),
         "void dispatch(uint8_t* buf, uint8_t msgSize) {\n  switch (buf[0]) {",
-        block(s, "      case MANUAL_FIRE:\n", "      case OTA_BEGIN:", keep_end=False),
+        block(s, "      case CTRL_LOAD:\n" if omni else "      case MANUAL_FIRE:\n", "      case OTA_BEGIN:", keep_end=False),
         "  }\n}",
         "void loopSteps() {",
+        block(s, "    updateControlCues();\n    runPlayLoop();", "    writeControlCues();") if omni else
         block(s, "  updateControlCues();\n  runPlayLoop();", "  writeControlCues();\n"),
         block(s, "  bool doRefresh = false;", "  if (doRefresh) refreshFiring();"),
         "}",
@@ -308,6 +396,12 @@ void fresh() {
 const char* HEX26 = "00000000000000000000000000";
 
 void testCapabilities() {
+#if OMNI_BASE
+  assert(dongle::baseCaps() & 0x400);
+  dongle::dcfg.switchlessBase = true;
+  assert(dongle::baseCaps() & 0x400);
+  dongle::dcfg.switchlessBase = false;
+#endif
   // Before the receiver has said that it can.
   assert(say("ctrlset RX5 3 1000 0 5000") == 3 && dongle::console == "CV NOCTRL RX5\n" && !framesSent);
   uint8_t buf[RECEIVER_CONFIG_RESPONSE_EXT_LEN];
@@ -322,9 +416,33 @@ void testCapabilities() {
   assert(dongle::ingestConfigResponse(buf, sizeof(buf), 0) && dongle::receivers[0].caps2 == 2);
   assert(dongle::receivers[0].cuesAvailable == 64 && dongle::receivers[0].rxRfChannel == 85);
   // An older receiver has no extension.
+#if OMNI_BASE
+  queue("ctrlset RX5 3 1000 0 5000");
+  assert(!dongle::isQueueEmpty());
+#endif
   buf[12] &= 0x7F;
   assert(dongle::ingestConfigResponse(buf, 17, 0) && dongle::receivers[0].caps2 == 0);
+  assert(dongle::isQueueEmpty());
   dongle::receivers[0].caps2 = dongle::receivers[1].caps2 = 2;
+#if OMNI_BASE
+  dongle::receivers[0].stateFlags = STATE_FLAG_DMX;
+  assert(say("ctrlset RX5 3 1000 0 5000") == 3 && !framesSent);
+  dongle::receivers[0].stateFlags = 0;
+#endif
+#if OMNI_RECEIVER
+  rx::dmx = true;
+  rx::ReceiverConfigExt ext;
+  rx::buildConfigExt(&ext);
+  assert(!(ext.reserved[0] & RX_CAP2_CONTROL));
+  CtrlSet frame = {rx::CTRL_SET, 3, 1000, 0, 5000};
+  rx::dispatch((uint8_t*)&frame, sizeof(frame));
+  assert(!rx::controlCues.anyActive());
+  rx::dmx = false;
+  rx::updating = true;
+  rx::dispatch((uint8_t*)&frame, sizeof(frame));
+  assert(!rx::controlCues.anyActive());
+  rx::updating = false;
+#endif
 }
 
 void testLines() {
@@ -363,7 +481,12 @@ void testQueue() {
     order.push_back(c.messageType);
     if (c.messageType == CTRL_SET) onMs.push_back(c.targetNodeID * 10000 + ((dongle::CtrlSet*)c.ctrl_frame)->onMs);
   }
+#if OMNI_BASE
+  // Omni preserves arrival order among equal-priority commands.
+  assert((order == std::vector<int>{CTRL_SET, CTRL_SET, CTRL_SET, MANUAL_FIRE, CLOCK_SYNC, SHOW_LOADN}));
+#else
   assert((order == std::vector<int>{MANUAL_FIRE, CTRL_SET, CTRL_SET, CTRL_SET, CLOCK_SYNC, SHOW_LOADN}));
+#endif
   assert((onMs == std::vector<int>{51000, 61000, 50000}));
 
   // A full queue makes room, also where the ring wraps.
@@ -384,12 +507,28 @@ void testQueue() {
   dequeueCommand(c); assert(c.messageType == GENERIC_STOP && c.targetNodeID == 5);
   dequeueCommand(c); assert(c.messageType == CTRL_SET && c.targetNodeID == 6);
   // A broadcast stop drops them for everyone, or for the receivers in its show.
-  fill(); queue("bcast 1 0 0"); assert(isQueueEmpty() && broadcasts == 1);
+  fill(); queue("bcast 1 0 0"); assert(isQueueEmpty());
+#if OMNI_BASE
+  assert(broadcasts == BCAST_BURST_COUNT);
+#else
+  assert(broadcasts == 1);
+#endif
   receivers[1].showId = 9;
   fill(); queue("bcast 1 9 0"); assert(cmdQueueCount == 3);
   queue("bcast 2 0 0"); assert(cmdQueueCount == 3);
   while (dequeueCommand(c)) assert(c.targetNodeID == 5);
   receivers[1].showId = 0;
+#if OMNI_BASE
+  // Lose an ACK, then stop before the queued retry can turn the output on.
+  radioDead = true;
+  queue("ctrlset RX5 3 1000 0 5000");
+  dispatchOneCommand(0);
+  assert(cmdQueueCount == 1 && (commandBuffer[cmdQueueHead].qflags & QF_RETRY));
+  radioDead = false;
+  assert(say("stop RX5 0 1") == 1);
+  run(20);
+  assert(allOff() && !ctrlFlag());
+#endif
 }
 
 void testLoading() {
@@ -569,14 +708,15 @@ void testStops() {
     run(3000);
     assert(allOff());
   }
-  // By broadcast, and with a fire pulse that has to finish.
+  // Both implementations clear control actions immediately. Omni also
+  // ends any pulse already in progress, as it has since v53.
   fresh();
   assert(say("ctrlset RX5 40 1000 0 15000") == 1);
   assert(say("fire RX5 1") == 1);
   run(5); assert(rx::out[40] && rx::out[1]);
   uint8_t stop[13] = {20, 1, 99};
   rx::handleBroadcast(stop, sizeof(stop));
-  assert(!rx::out[40] && rx::out[1]);
+  assert(!rx::out[40] && rx::out[1] == !OMNI_RECEIVER);
   run(250); assert(allOff());
   // The same show again after a stop.
   load(RELAY); start(); run(1100); assert(rx::out[3]);
@@ -733,9 +873,26 @@ int main() {
 
 class ControlCueTests(unittest.TestCase):
     def test_line_to_output(self):
+        self.check_link(False, False)
+
+    def test_omni_to_standalone(self):
+        self.check_link(True, False)
+
+    def test_omni_to_omni(self):
+        for sx in (False, True):
+            with self.subTest(sx=sx):
+                self.check_link(True, True, sx)
+
+    def test_standalone_to_omni(self):
+        self.check_link(False, True)
+
+    def check_link(self, base, receiver, sx=False):
+        self.assertEqual((OMNI / "control_cues.h").read_bytes(), (DEVICES / "os4_receiver/control_cues.h").read_bytes())
         omni = (DEVICES / "byh_omni/omni_proto_ext.h").read_text()
         code = "\n".join([
-            STUBS, dongle_code(), receiver_code(),
+            STUBS, f"#define OMNI_BASE {int(base)}\n#define OMNI_RECEIVER {int(receiver)}",
+            f"bool sx = {int(sx)};",
+            omni_base_code() if base else dongle_code(), receiver_code(receiver),
             "namespace omni {", block(omni, "struct ReceiverConfigExt {", "__attribute__((packed));"), "}",
             SHOWS, TEST])
         with tempfile.TemporaryDirectory() as folder:
@@ -743,7 +900,7 @@ class ControlCueTests(unittest.TestCase):
             source.write_text(code)
             subprocess.run(["c++", "-std=c++17", "-O1", "-g", "-fsanitize=address,undefined",
                             "-fno-sanitize=alignment", "-fno-sanitize-recover=all", "-Wall", "-Wno-unused-function",
-                            "-Wno-unused-variable", "-Wno-vla-cxx-extension", f"-I{DEVICES / 'os4_receiver'}", source, "-o", binary], check=True)
+                            "-Wno-unused-variable", "-Wno-vla-cxx-extension", f"-I{OMNI}", f"-I{DEVICES / 'os4_receiver'}", source, "-o", binary], check=True)
             subprocess.run([binary], check=True, timeout=60)
 
 

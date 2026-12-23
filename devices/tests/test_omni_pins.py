@@ -54,6 +54,8 @@ inline unsigned millis() { return 0; }
 
 STUBS = r"""
 #include "omni_hw.h"
+#include "control_cues.h"
+ControlCues controlCues;
 #include "omni_dongle.h"
 #include "omni_proto_ext.h"
 #include "omni_version.h"

@@ -22,6 +22,7 @@
 #include "omni_sx.h"
 #include "omni_radio_power.h"
 #include "omni_proto_ext.h"
+#include "control_cues.h"
 #include "omni_dmx_parse.h"
 #include "omni_rdm.h"
 
@@ -382,7 +383,9 @@ enum MessageType {
   CMD_DMX_DATA             = DMX_LOAD_DATA,
   CMD_DMX_COMMIT           = DMX_LOAD_COMMIT,
   CMD_DMX_SET              = DMX_SET,
-  CMD_DMX_RDM              = DMX_RDM
+  CMD_DMX_RDM              = DMX_RDM,
+  CTRL_LOAD                = CTRL_LOAD_ID,
+  CTRL_SET                 = CTRL_SET_ID
 };
 
 // Bit flags for ReceiverConfigSetMessage.flags. flags == 0 is a pure
@@ -643,6 +646,7 @@ struct ReceiverInfo {
   // capability bits from its config response (RX_CAP_*).
   uint8_t stateFlags;
   uint8_t caps;
+  uint8_t caps2;    // ReceiverConfigExt.reserved[0], zero for legacy receivers
   // T26: the receiver's stored RF channel / system ID (valid with
   // RX_CAP_RF_CONFIG). It answered us, so they match ours today; reported so
   // the host can show and persist them.
@@ -816,11 +820,12 @@ struct QueuedCommand {
   uint16_t showstart_showId;
   uint8_t repeat_count;
 
-  // Only SHOW_LOADN uses the inline cues. DMX frames live in the host's
-  // heap slot pool, including across requeues.
-  uint8_t loadn_count;
+  // Two control events fit in the same space as six packed cues.
+  // DMX frames alone need a slot from the heap pool.
+  union { uint8_t loadn_count, ctrl_len; };
   union {
     ShowLoadNCue loadn_cues[SHOW_LOADN_MAX_CUES];
+    uint8_t ctrl_frame[sizeof(CtrlLoadData) + 2 * sizeof(CtrlEvent)];
     struct { uint8_t slot, length; } dmx;
   };
 
@@ -1234,10 +1239,10 @@ void enqueueCommand(const QueuedCommand& cmd) {
   cmdQueueCount++;
 }
 
-// STOP, PAUSE, MANUAL_FIRE and DMX_SET jump the queue (enqueuePriorityCommand) and
+// STOP, PAUSE, MANUAL_FIRE, CTRL_SET and DMX_SET jump the queue (enqueuePriorityCommand) and
 // are never evicted to make room for another command.
 static inline bool isPriorityType(uint8_t t) {
-  return t == MANUAL_FIRE || t == GENERIC_STOP || t == GENERIC_PAUSE || t == DMX_SET;
+  return t == MANUAL_FIRE || t == GENERIC_STOP || t == GENERIC_PAUSE || t == CTRL_SET || t == DMX_SET;
 }
 
 // Queue full: make room for a priority command by dropping the newest
@@ -1830,6 +1835,7 @@ ReceiverInfo* getReceiverByIdent(const String &ident, bool createIfNotExist) {
     r.successCount = 0;
     r.stateFlags = 0;
     r.caps = 0;
+    r.caps2 = 0;
     traceResetCounters(&r);
     r.consecutiveFailures = 0;
     r.pollMisses = 0;
@@ -1895,6 +1901,7 @@ ReceiverInfo* getReceiverByNodeID(uint16_t nodeID) {
   (TYPE_BIT(MANUAL_FIRE) | TYPE_BIT(GENERIC_PLAY) | TYPE_BIT(GENERIC_PAUSE) | \
    TYPE_BIT(GENERIC_STOP) | TYPE_BIT(SHOW_START) | TYPE_BIT(START_LOAD) |  \
    TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH) |    \
+   TYPE_BIT(CTRL_LOAD) | TYPE_BIT(CTRL_SET) |                              \
    TYPE_BIT(DMX_LOAD_BEGIN) | TYPE_BIT(DMX_LOAD_DATA) | TYPE_BIT(DMX_LOAD_COMMIT) | \
    TYPE_BIT(DMX_SET) | TYPE_BIT(DMX_RDM))
 uint16_t scrubQueueForNodeTypes(uint16_t nodeID, uint32_t typeMask) {
@@ -2188,6 +2195,7 @@ ReceiverInfo* ingestStatusFrame(const uint8_t* buf, uint8_t len, uint64_t now) {
     // A board swap invalidates the old config and changes what occupies
     // the two continuity words. Drop incompatible work still in the queue.
     r->configValid = false;
+    r->caps2 = 0;
     r->configQueryPending = true;
     if (status->stateFlags & STATE_FLAG_DMX) {
       r->dmx = {};
@@ -2195,7 +2203,8 @@ ReceiverInfo* ingestStatusFrame(const uint8_t* buf, uint8_t len, uint64_t now) {
       r->dmx.nextSetId = (uint8_t)seed;
       r->dmx.nextRdmId = (uint8_t)(seed >> 8);
       scrubQueueForNodeTypes(wireNodeID, TYPE_BIT(MANUAL_FIRE) | TYPE_BIT(START_LOAD) |
-          TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH));
+          TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH) |
+          TYPE_BIT(CTRL_LOAD) | TYPE_BIT(CTRL_SET));
     } else {
       memset(r->lastEmitContinuity, 0, sizeof(r->lastEmitContinuity));
       scrubQueueForNodeTypes(wireNodeID, TYPE_BIT(DMX_LOAD_BEGIN) | TYPE_BIT(DMX_LOAD_DATA) |
@@ -2225,6 +2234,7 @@ void emitRxCfg(const ReceiverInfo* r) {
   d["ca"]   = r->cuesAvailable;
   d["fd"]   = r->fireDurationMs;
   d["rc"]   = r->caps;
+  d["rc2"]  = r->caps2;
   d["rd"]   = r->radio;
   if (r->caps & RX_CAP_RF_CONFIG) {
     d["ch"]  = r->rxRfChannel;
@@ -2292,18 +2302,24 @@ ReceiverInfo* ingestConfigResponse(const uint8_t* buf, uint8_t len, uint64_t now
   r->noBoardsDetected  = cr->noBoardsDetected;
   r->cuesAvailable     = cr->cuesAvailable;
   r->fireDurationMs    = cr->fireDurationMs;
+  bool hadControl = r->caps2 & RX_CAP2_CONTROL;
   r->extValid          = false;
+  r->caps2             = 0;
   if ((r->caps & RX_CAP_CONFIG_EXT) && len >= RECEIVER_CONFIG_RESPONSE_EXT_LEN) {
     const ReceiverConfigExt* ext =
         (const ReceiverConfigExt*)(buf + RECEIVER_CONFIG_RESPONSE_LEN);
     if (ext->ver >= 1) {
       r->extValid      = true;
+      r->caps2         = ext->reserved[0];
       r->rxPowerCapDbm = ext->powerCapDbm;
       r->rxProfile     = ext->profile;
       r->rxRfGen        = ext->rfConfigGen;
       r->rxRfPendingGen = ext->rfPendingGen;
       r->rxBackupCh     = ext->backupChannel;
     }
+  }
+  if (hadControl && !(r->caps2 & RX_CAP2_CONTROL)) {
+    scrubQueueForNodeTypes(wireNodeID, TYPE_BIT(CTRL_LOAD) | TYPE_BIT(CTRL_SET));
   }
   r->lastContactMs = millis();
   r->lastMessageTime   = now;
@@ -3145,6 +3161,53 @@ inline int hexNyb(char c) {
   if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
   if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
   return -1;
+}
+
+bool parseCtrlBegin(const char* cursor, QueuedCommand& qc) {
+  uint32_t showId, cues, events, crc;
+  if (!nextDecimal(cursor, UINT16_MAX, showId) || !nextDecimal(cursor, 128, cues) ||
+      !nextDecimal(cursor, CTRL_MAX_EVENTS, events) || !events ||
+      !nextDecimal(cursor, UINT32_MAX, crc) || *cursor) return false;
+  CtrlLoadBegin m = { (uint8_t)CTRL_LOAD, CTRL_LOAD_BEGIN, (uint16_t)showId,
+                      (uint8_t)cues, (uint8_t)events, crc };
+  qc.messageType = CTRL_LOAD;
+  qc.ctrl_len = sizeof(m);
+  memcpy(qc.ctrl_frame, &m, sizeof(m));
+  return true;
+}
+
+bool parseCtrlData(const char* cursor, QueuedCommand& qc) {
+  uint32_t tag, first;
+  if (!nextDecimal(cursor, UINT8_MAX, tag) ||
+      !nextDecimal(cursor, CTRL_MAX_EVENTS - 1, first)) return false;
+  size_t digits = strlen(cursor);
+  if (digits != sizeof(CtrlEvent) * 2 && digits != sizeof(CtrlEvent) * 4) return false;
+  if (first + digits / (sizeof(CtrlEvent) * 2) > CTRL_MAX_EVENTS) return false;
+  CtrlLoadData m = { (uint8_t)CTRL_LOAD, CTRL_LOAD_DATA, (uint8_t)tag, (uint8_t)first };
+  memcpy(qc.ctrl_frame, &m, sizeof(m));
+  for (size_t i = 0; i < digits / 2; i++) {
+    int hi = hexNyb(cursor[i * 2]), lo = hexNyb(cursor[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return false;
+    qc.ctrl_frame[sizeof(m) + i] = (uint8_t)((hi << 4) | lo);
+  }
+  qc.messageType = CTRL_LOAD;
+  qc.ctrl_len = sizeof(m) + digits / 2;
+  return true;
+}
+
+bool parseCtrlSet(const char* cursor, QueuedCommand& qc) {
+  uint32_t pos, onMs, offMs, holdMs;
+  if (!nextDecimal(cursor, CTRL_ALL, pos) || !nextDecimal(cursor, UINT16_MAX, onMs) ||
+      !nextDecimal(cursor, UINT16_MAX, offMs) || !nextDecimal(cursor, UINT16_MAX, holdMs) ||
+      *cursor) return false;
+  if (pos > 127 && (pos != CTRL_ALL || onMs)) return false;
+  if (onMs && (onMs < CTRL_MIN_PHASE_MS || (offMs && offMs < CTRL_MIN_PHASE_MS) || !holdMs)) return false;
+  CtrlSet m = { (uint8_t)CTRL_SET, (uint8_t)pos, (uint16_t)onMs, (uint16_t)offMs, (uint16_t)holdMs };
+  qc.messageType = CTRL_SET;
+  qc.ctrl_len = sizeof(m);
+  memcpy(qc.ctrl_frame, &m, sizeof(m));
+  qc.repeat_count = 2;   // repeating it is harmless
+  return true;
 }
 
 // Parse 2*N hex characters from `s` into `out`. Returns the number of
@@ -4525,14 +4588,15 @@ bool sendBroadcastControl(uint8_t op, uint16_t showId, uint64_t at) {
   if (op == 1) {   // STOP
     rf433Cancel();
     // A targeted STOP can be confirmed by status without a later unicast
-    // STOP. Do not leave a queued fader change to relight that show.
+    // STOP. Discard queued changes and retries that could reactivate it.
     if (showId == 0) {
       scrubQueueForNodeTypes(SCRUB_ALL_NODES, SCRUB_ON_STOP);
     } else {
       for (uint8_t i = 0; i < numReceivers; ++i) {
         const ReceiverInfo& r = receivers[i];
-        if ((r.stateFlags & STATE_FLAG_DMX) && r.showId == showId)
-          scrubQueueForNodeTypes(r.nodeID, SCRUB_ON_STOP);
+        if (r.showId != showId) continue;
+        scrubQueueForNodeTypes(r.nodeID, (r.stateFlags & STATE_FLAG_DMX) ? SCRUB_ON_STOP :
+                               (TYPE_BIT(CTRL_LOAD) | TYPE_BIT(CTRL_SET)));
       }
     }
   }
@@ -4994,6 +5058,19 @@ void processSerialCommandBody(String inStr) {
     }
   } else if (cmdStr == "showloadn") {
     if (!parseShowLoadN(paramsStr, qc)) { cmdResult = CMD_REJECTED; Host.println(F("CV showloadn")); return; }
+  } else if (cmdStr == "ctrlbegin" || cmdStr == "ctrldata" || cmdStr == "ctrlset") {
+    if ((rinfo->stateFlags & STATE_FLAG_DMX) || !(rinfo->caps2 & RX_CAP2_CONTROL)) {
+      cmdResult = CMD_REJECTED; Host.print(F("CV NOCTRL ")); Host.println(ident);
+      return;
+    }
+    const char* params = paramsStr.c_str();
+    bool parsed = cmdStr == "ctrlbegin" ? parseCtrlBegin(params, qc)
+                : cmdStr == "ctrldata"  ? parseCtrlData(params, qc)
+                                        : parseCtrlSet(params, qc);
+    if (!parsed) {
+      cmdResult = CMD_REJECTED; Host.print(F("CV ")); Host.println(cmdStr);
+      return;
+    }
   } else if (cmdStr == "showstart") {
     qc.messageType = SHOW_START;
     int lastSpace = paramsStr.lastIndexOf(' ');
@@ -5275,6 +5352,7 @@ static inline bool armsFollowUp(uint8_t t) {
     case START_LOAD: case SHOW_LOAD: case SHOW_LOADN: case SHOW_START:
     case GENERIC_PLAY: case GENERIC_STOP: case GENERIC_RESET: case GENERIC_PAUSE:
     case RESET_DVC: case RECEIVER_CONFIG_QUERY:
+    case CTRL_LOAD: case CTRL_SET:
     case DMX_LOAD_BEGIN: case DMX_LOAD_DATA: case DMX_LOAD_COMMIT: case DMX_SET: case DMX_RDM:
       return true;
     default:
@@ -5370,6 +5448,8 @@ void dispatchOneCommand(uint64_t now) {
       case BEAT_FLASH:
         ok = sendBeatFlash(cmd.targetNodeID, cmd.beat_showId, cmd.beat_firstMs,
                            cmd.beat_intervalMs, cmd.beat_count, now); break;
+      case CTRL_LOAD: case CTRL_SET:
+        ok = sendCommandFrame(cmd.targetNodeID, cmd.ctrl_frame, cmd.ctrl_len, now); break;
       case CMD_DMX_BEGIN: case CMD_DMX_DATA: case CMD_DMX_COMMIT:
       case CMD_DMX_SET: case CMD_DMX_RDM:
         ok = sendCommandFrame(cmd.targetNodeID, dmxSlots[cmd.dmx.slot].bytes, cmd.dmx.length, now);
@@ -5764,7 +5844,7 @@ void emitStatusTick(uint64_t now) {
   loopGapMaxUs = 0;
   // Capability bits: bit 0 = `#<seq>` command acks (T14).
   doc["caps"] = DONGLE_CAPS_CMD_ACKS | DONGLE_CAPS_TIMED_PAUSE | DONGLE_CAPS_BCAST |
-                DONGLE_CAPS_BEAT_FLASH | DONGLE_CAPS_RADIO_POWER |
+                DONGLE_CAPS_BEAT_FLASH | DONGLE_CAPS_RADIO_POWER | DONGLE_CAPS_CTRL |
                 (dmxSlots ? DONGLE_CAPS_DMX : 0) |
                 DONGLE_CAPS_POWER_CAP | (dcfg.switchlessBase ? 0 : DONGLE_CAPS_433_STOP) |
                 (isSx() ? (DONGLE_CAPS_SX_OTA | DONGLE_CAPS_RF_STAGE) : 0);
@@ -5826,6 +5906,7 @@ void emitStatusTick(uint64_t now) {
       ro["ca"]  = r.cuesAvailable;
       ro["fd"]  = r.fireDurationMs;
       ro["rc"]  = r.caps;
+      ro["rc2"] = r.caps2;
       ro["rd"]  = r.radio;
     }
 

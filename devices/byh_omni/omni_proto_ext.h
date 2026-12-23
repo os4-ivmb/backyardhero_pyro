@@ -96,6 +96,14 @@ static_assert(sizeof(ReceiverConfigExt) == 8, "config extension layout changed")
 #define DMX_RDM         28
 #define DMX_RDM_REPLY   29
 
+// Control actions share the v40 wire format with standalone hardware.
+// Bits 30 and 31 are the final two slots in the command queue's type mask.
+constexpr uint8_t CTRL_LOAD_ID = 30;
+constexpr uint8_t CTRL_SET_ID = 31;
+#define RX_CAP2_CONTROL 0x02  // ReceiverConfigExt.reserved[0]
+#define STATE_FLAG_CTRL 0x40
+#define DONGLE_CAPS_CTRL 0x400
+
 #define STATE_FLAG_DMX  0x20
 #define DONGLE_CAPS_DMX 0x200
 #define DMX_SHOW_FORMAT 1

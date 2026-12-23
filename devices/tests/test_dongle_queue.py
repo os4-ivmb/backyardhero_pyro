@@ -38,7 +38,7 @@ class DongleQueueTests(unittest.TestCase):
         s = (OMNI / "omni_dongle.cpp").read_text()
         parts = [
             STUBS,
-            '#include "omni_dmx_parse.h"\n#include "omni_rdm.h"',
+            '#include "control_cues.h"\n#include "omni_dmx_parse.h"\n#include "omni_rdm.h"',
             block(s, "enum MessageType {", "\n};"),
             CUE,
             block(s, "struct QueuedCommand {", "\n};"),

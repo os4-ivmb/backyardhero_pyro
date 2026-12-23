@@ -334,8 +334,7 @@ int main() {
                 limits = "\n".join(re.findall(r"^#define OTA_\w+_MS .+", source, re.M))
                 # omni v53: STOP switches off cues that are already firing.
                 limits += "\n#include <cstring>\n#define STOP_ENDS_PULSES %d" % (name == "byh_omni")
-                if name == "os4_receiver":
-                    limits += "\n#include \"%s\"\nControlCues controlCues;" % (ROOT / name / "control_cues.h")
+                limits += "\n#include \"%s\"\nControlCues controlCues;" % (ROOT / name / "control_cues.h")
                 run(limits + """
 #define DBG_PRINTLN(...)
 #define OTA_LOG(...)

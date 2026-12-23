@@ -43,6 +43,22 @@ If the board does not show up as a serial device, force boot flash mode by:
 4. Release both buttons - the board should now appear in bootloader mode
 
 
+### Control actions on Omni v59
+
+Update the **base** and every **cue receiver** used by a control action.
+Omni v59 supports control actions in USB base, Wi-Fi hub and cue receiver
+mode. Omni v58 and earlier lack this support. DMX receivers do not provide
+cue outputs.
+
+Both ends must use the same radio. For a v12 base, use SX1280 Omni
+receivers with v59 or later. On nRF24 systems, standalone dongles and
+receivers support control actions starting with v40.
+
+If the host still reports an unsupported base, check the version on the
+connected base after restart. Its status must include bit `0x400` in
+`caps`. A compatible cue receiver reports bit `0x02` in `rc2` after the
+base reads its configuration.
+
 ### Board v12 requires Omni firmware v52 or later
 
 Use the standard Omni image for receivers, USB dongles and Wi-Fi hubs. **Select board revision 12 during the first USB install.** Older firmware accepts the number 12 but drives the v11 GPIOs. Both revisions have an SX1280, so the radio alone cannot identify the PCB.

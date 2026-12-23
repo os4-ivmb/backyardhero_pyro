@@ -16,7 +16,8 @@ def handler(source, name):
 class DmxReceiverTests(unittest.TestCase):
     def test_receiver(self):
         s = (OMNI / "byh_omni.ino").read_text()
-        controls = [s[s.index("enum MessageType {"):s.index("// Bit flags for ReceiverConfig")],
+        controls = ['#include "control_cues.h"', 'ControlCues controlCues;',
+                    s[s.index("enum MessageType {"):s.index("// Bit flags for ReceiverConfig")],
                     s[s.index("struct GenericMessage {"):s.index("// v37 OTA_DATA2")],
                     "ReceiverStatusMessage lastAckPayload;",
                     *[handler(s, name) for name in (
