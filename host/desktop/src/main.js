@@ -25,6 +25,16 @@ const {
   app, BrowserWindow, Tray, Menu, shell, nativeImage, ipcMain, dialog, powerMonitor, Notification,
 } = require('electron');
 
+if (process.argv.includes('--byh-mcp')) {
+  const id = process.argv[process.argv.indexOf('--byh-mcp') + 1];
+  require('./agentHelper').run(id).then(() => app.exit(0), () => {
+    console.error('Could not open the Backyard Hero agent connection.');
+    app.exit(1);
+  });
+  return;
+}
+
+const agentSetup = require('./agentSetup');
 const logmod = require('./log');
 
 logmod.patchConsole();
@@ -64,6 +74,7 @@ const UI_RETRY_MS = 5000;
 const UNRESPONSIVE_RELOAD_MS = 15 * 1000;
 // Random per launch; the Next server echoes it from /api/whoami so we only
 // ever show our own server, never a leftover or unrelated one on :1776.
+const AGENT_ADMIN_TOKEN = crypto.randomBytes(32).toString('hex');
 const INSTANCE_TOKEN = crypto.randomBytes(16).toString('hex');
 
 let mainWindow = null;
@@ -184,8 +195,6 @@ function buildEnv(userPaths, runtimeCfg) {
     // actual self-update is handled by electron-updater in this process.
     BYH_HOST_VERSION: app.getVersion(),
     BYH_DESKTOP: '1',
-    // Shown in Settings so the user can point an agent at the bundled helper.
-    BYH_MCP_HELPER: resources.mcpHelper,
     BYH_INSTANCE_TOKEN: INSTANCE_TOKEN,
     // In-app support ticket signing secret + cloud gateway URL. Baked at build
     // time (CI) into resources/runtime-config.json; the Next /api/support route
@@ -253,6 +262,8 @@ function registerServices(baseEnv) {
     cwd: resources.nextDir,
     env: {
       ...baseEnv,
+      BYH_MCP_ADMIN_TOKEN: AGENT_ADMIN_TOKEN,
+      BYH_MCP_HELPER: resources.mcpHelper,
       ELECTRON_RUN_AS_NODE: '1',
       NODE_ENV: 'production',
       PORT: String(UI_PORT),
@@ -768,6 +779,23 @@ async function main() {
   createWindow();
   createTray();
 
+  ipcMain.handle('byh:agents', async (event, operation) => {
+    if (!uiReady || !agentSetup.trustedWindow(event, mainWindow, UI_URL)) {
+      throw new Error('Use the main Backyard Hero window.');
+    }
+    if (!await uiAnswers()) throw new Error('Backyard Hero is not ready.');
+    const response = await fetch(UI_URL + 'api/agent/connections', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + AGENT_ADMIN_TOKEN },
+      body: JSON.stringify(operation),
+    });
+    const result = await response.json();
+    if (!response.ok) return { error: result.error || 'Could not update agent access.' };
+    return agentSetup.configure(result, operation, {
+      app, storage: require('electron').safeStorage, base: dirs.base,
+    });
+  });
+
   // Work around the Electron/Chromium Windows bug where keyboard focus to the
   // web contents dies after a native confirm/alert/prompt (the renderer asks
   // for this via the preload's byhDesktop.fixDialogFocus). Bouncing the window
@@ -840,6 +868,10 @@ async function main() {
     app.quit();
     return;
   }
+
+  const instanceFile = path.join(dirs.runDir, 'agent-instance');
+  fs.writeFileSync(instanceFile, INSTANCE_TOKEN, { mode: 0o600 });
+  app.once('will-quit', () => { try { fs.unlinkSync(instanceFile); } catch {} });
 
   const baseEnv = buildEnv(dirs, runtimeCfg);
   registerServices(baseEnv);

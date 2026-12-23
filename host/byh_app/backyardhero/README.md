@@ -2,6 +2,12 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 
 See [3D previews](SIMULATION.md) for show settings, inventory effects and supported import formats.
 
+## Inventory timing in the editor
+
+When inventory timing differs from a saved show, **Editor** keeps the existing bars and flags the affected cues. Choose **Review changes** to compare durations and delays. **Reload items** updates those cues in one undoable edit and autosaves the show. **Keep current timing** leaves the warning available for later. Photo and quantity edits do not trigger the warning.
+
+Start times and cue assignments stay in place. A delay change shifts the firing time. Older cues that lack a separate record of the additional delay retain their total delay. Use **Show Details → Refresh inventory** to check for changes manually.
+
 ## Loadout
 
 Stage a show, then open **Loadout**. Desktop, mobile web and the Android show library use the same three stages.

@@ -8,6 +8,7 @@ import {
   generateEffect, generateSectionEffect, savedEffect, isBreak, isColor, shellEntries, firePeriod, fanAngles,
   BREAK_HEIGHTS, MAX_TIMELINE_SECONDS, TAIL_EFFECTS, validateEntry, withSectionStarts,
 } from "./effects.js";
+import { buildLights, lightReceivers } from "./lights.js";
 import { AUDIENCE_KEY, offsetFrom, validPoint, yawToward } from "./audience.js";
 
 const seconds = (n) => Number.isFinite(Number(n)) ? Math.max(0, Number(n)) : 0;
@@ -170,10 +171,13 @@ function eventPalette({ colors, fadeTo }, index) {
 
 // Compile once per edit, never per frame. Event time is the visible effect
 // on the timeline. The rising spark is a short visual lead-in only.
-export function buildScene({ items: all, receivers, locations, inventory = [], profiles = {}, racks = [] }) {
-  // Lights are not drawn.
+export function buildScene({
+  items: all, receivers, locations, inventory = [], profiles = {}, racks = [], showReceivers, dmxTypes,
+}) {
   const items = cueItems(all);
-  const { pins, missing, audience, originOf } = layoutOrigins(items, receivers, locations);
+  // A receiver with lights stands on the map like one with cues.
+  const lit = lightReceivers(showReceivers).map(({ id }) => ({ zone: String(id) }));
+  const { pins, missing, audience, originOf } = layoutOrigins([...items, ...lit], receivers, locations);
   const byId = Object.fromEntries(inventory.map((item) => [item.id, item]));
   const rackById = new Map(racks.map(rack => [String(rack.id), rack]));
   let missingRack = false;
@@ -358,6 +362,15 @@ export function buildScene({ items: all, receivers, locations, inventory = [], p
     }
   }
   for (const cue of items) add(cue, originOf(cue), seconds(cue.startTime));
+  const lighting = buildLights({ items: all, showReceivers, dmxTypes, originOf });
+  const { lights } = lighting;
+  if (lights.length) {
+    duration = Math.max(duration, lighting.duration);
+    // Leave some sky for the beams in a show without fireworks.
+    height = Math.max(height, lighting.height + 24);
+    reach = Math.max(reach, lighting.reach + 4);
+    depthReach = Math.max(depthReach, lighting.depthReach);
+  }
   events.sort((a, b) => a.time - b.time);
   // Keep long fountains in separate time windows. A minute-long fountain
   // should never force every frame to search a minute of shell breaks.
@@ -367,7 +380,7 @@ export function buildScene({ items: all, receivers, locations, inventory = [], p
     if (!windows.has(width)) windows.set(width, []);
     windows.get(width).push(event);
   }
-  return { events, pins, missing, audience, missingRack, duration, height, floor, reach, depthReach, maxRise, windows };
+  return { events, lights, pins, missing, audience, missingRack, duration, height, floor, reach, depthReach, maxRise, windows };
 }
 
 // Binary search handles scrubbing, replay and out-of-order cues equally.

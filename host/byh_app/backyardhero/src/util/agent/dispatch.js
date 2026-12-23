@@ -1,4 +1,6 @@
+import { permits } from "./permissions.js";
 import { getRepo } from "@/data";
+import { showTools } from "@/data/sqlite/mcpShows";
 import { revision } from "@/util/mcp/inventory/read";
 import { inventorySchemas, inventoryTool } from "@/util/mcp/inventory";
 import { itemDetails, planningContext, searchInventory } from "@/util/agent/library";
@@ -38,15 +40,18 @@ const tools = {
   },
 };
 
-export async function dispatchTool(req, tool, args) {
+export async function dispatchTool(req, tool, args, client) {
+  if (!permits(client.scopes, tool)) return { status: 403, body: { error: "Tool not allowed." } };
   if (typeof tool !== "string" || !Object.hasOwn(schemas, tool)) return { status: 404, body: { error: "Unknown tool." } };
   const inventoryAction = Object.hasOwn(inventorySchemas, tool);
   const { data, errors } = parseArguments(tool, args);
   if (errors) return { status: 400, body: { error: "Some arguments are not valid.", errors } };
   try {
-    if (inventoryAction) {
+    if (inventoryAction || Object.hasOwn(showTools, tool)) {
       const { getDb } = await import("@/util/sqldb");
-      return { status: 200, body: inventoryTool(getDb(), tool, data) };
+      if (inventoryAction) return { status: 200, body: inventoryTool(getDb(), tool, data, client.id, client.scopes) };
+      const body = showTools[tool](getDb(), data);
+      return { status: body.error ? 400 : 200, body };
     }
     return { status: 200, body: await tools[tool](await getRepo(req), data) };
   } catch (error) {

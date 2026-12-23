@@ -354,7 +354,8 @@ export default function SatelliteMap({
   // Optional { lat, lng } of the audience, draggable like a receiver.
   audience = null,
   onAudienceDragEnd,
-  // Optional concentric safety rings drawn around every marker.
+  // Optional concentric safety rings drawn around every marker, except one
+  // with `rings: false`, which has no fireworks.
   // Pass an array of `{ radiusM, label }` -- e.g. NFPA "70 ft per inch
   // of shell diameter" rule of thumb fed in from SpatialLayoutMap.
   safetyRings = null,
@@ -416,7 +417,7 @@ export default function SatelliteMap({
           Number.isFinite(m.position.lat) &&
           Number.isFinite(m.position.lng) ? (
             <React.Fragment key={m.key}>
-              {safetyRings ? (
+              {safetyRings && m.rings !== false ? (
                 <SafetyRings
                   center={m.position}
                   rings={safetyRings}

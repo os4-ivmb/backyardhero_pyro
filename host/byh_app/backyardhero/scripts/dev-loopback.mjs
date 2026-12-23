@@ -1,5 +1,5 @@
 // Docker Desktop can give localhost and LAN clients the same source address.
-// The dev compose files publish this port ONLY on the host's 127.0.0.1.
+// The compose files publish this port ONLY on the host's 127.0.0.1.
 // Keep the ordinary LAN port separate. Forward the original Host/Origin and
 // WebSocket traffic so review URLs and the dev UI also work on the local port.
 import { createServer, connect } from "node:net";

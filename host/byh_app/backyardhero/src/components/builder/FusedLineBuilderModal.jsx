@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { shellLineTiming } from "@/util/showInventoryTiming";
 
 import {
   Modal,
@@ -68,35 +69,18 @@ const FusedLineBuilderModal = ({ isOpen, onClose, onAdd, inventory, layer = 1 })
   const allSlotsFilled = shellSlots.length > 0 && shellSlots.every(Boolean);
   const isValid = fuse && allSlotsFilled;
 
-  // Live duration estimate, mirrors the math in handleAddFusedLine so the
-  // user can see how their inputs change the bar before committing.
-  const previewDuration = useMemo(() => {
-    if (!isValid) return null;
-    const burnRate = fuse?.burn_rate || 0;
-    const totalFuseInches = parseFloat(spacing) * (shellSlots.length - 1);
-    const fuseBurn = (totalFuseInches / 12) * burnRate;
-    const last = shellSlots[shellSlots.length - 1];
-    const lastDelays = (last?.lift_delay || 0) + (last?.fuse_delay || 0);
-    return fuseBurn + lastDelays;
-  }, [isValid, fuse, spacing, shellSlots]);
+  const previewDuration = isValid
+    ? shellLineTiming({ fuse, spacing, shells: shellSlots }).duration : null;
 
   const handleAddFusedLine = () => {
     if (!isValid) return;
-    const lastShell = shellSlots[shellSlots.length - 1];
-    const burnRate = fuse?.burn_rate || 0;
-    const totalFuseLength = parseFloat(spacing) * (shellSlots.length - 1);
-    const fuseBurnTime = (totalFuseLength / 12) * burnRate;
-    const lastShellDelays =
-      (lastShell?.lift_delay || 0) + (lastShell?.fuse_delay || 0);
-    const calcDuration = fuseBurnTime + lastShellDelays;
-
     const name = `${fuse.name} x ${shellSlots.length} shell`;
     onAdd({
       type: "FUSED_AERIAL_LINE",
       fuse,
       spacing,
       leadInInches,
-      duration: calcDuration,
+      duration: previewDuration,
       shells: shellSlots,
       name,
     });

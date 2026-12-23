@@ -17,7 +17,7 @@
 // `playbackOffsetMs`. We normalise either form on read so the rest of
 // the app only ever deals with `{ tracks, audioOffsetMs }`.
 
-import { computeBeatGrid } from "./bpmAnalyzer";
+import { computeBeatGrid } from "./bpmAnalyzer.js";
 
 let _idCounter = 0;
 export function newTrackId() {
@@ -169,6 +169,35 @@ export function trackAtShowTime(tracks, showTimeSec) {
     acc = next;
   }
   return null;
+}
+
+// Start (sec) of each track within the soundtrack, or null once an earlier
+// track's length is unknown. trackOffsets() reports 0 length for those, which
+// is fine for drawing but would start the following songs far too early.
+export function scheduledTrackStarts(tracks) {
+  let acc = 0;
+  return (tracks || []).map((t) => {
+    const start = acc;
+    const dur = t?.durationSec;
+    acc = acc !== null && Number.isFinite(dur) && dur > 0 ? acc + dur : null;
+    return start;
+  });
+}
+
+// Where a live show's soundtrack should be `audioSec` seconds after its start:
+// { index, localTime }, or null once it is over. Before the start it is the
+// head of track 0.
+export function liveAudioSpot(tracks, audioSec) {
+  const starts = scheduledTrackStarts(tracks);
+  if (!starts.length || !Number.isFinite(audioSec)) return null;
+  let index = 0;
+  for (let i = 1; i < starts.length && starts[i] !== null; i++) {
+    if (audioSec >= starts[i]) index = i;
+  }
+  const localTime = Math.max(0, audioSec - starts[index]);
+  const dur = tracks[index]?.durationSec;
+  if (index === starts.length - 1 && Number.isFinite(dur) && dur > 0 && localTime >= dur) return null;
+  return { index, localTime };
 }
 
 // Snap a show-time to the nearest beat in whichever track contains it.

@@ -180,6 +180,12 @@ const useAppStore = create(persist((set, get) => ({
       const { data } = await axios.get('/api/agent/inventory', { headers: { 'X-BYH-Inventory-Review': '1' } });
       set({ inventoryReviews: data });
     } catch (error) {
+      // Reviews are only served to this computer. LAN clients, and Docker's
+      // port 1776, get a 403: there is nothing to show and nothing to retry.
+      if (error.response?.status === 403) {
+        set({ inventoryReviews: [] });
+        return;
+      }
       console.error('Failed to fetch inventory reviews:', error);
       return false;
     }

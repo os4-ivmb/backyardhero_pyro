@@ -240,6 +240,7 @@ export class BaseShowConverter {
           name: c.label || inv.name || "Imported cue",
           duration,
           startTime,
+          metaDelaySec: 0,
           delay: inventoryDelay(inv),
           zone,
           target: c.target,

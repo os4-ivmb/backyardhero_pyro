@@ -41,6 +41,17 @@ test("planning context lists only receivers the import flow can use", () => {
   assert.deepEqual(context.inventory.CAKE_200G, { items: 2, items_in_stock: 1, on_hand: 4, with_timing: 1, unpriced: 0 });
 });
 
+test("only configured fixtures on enabled receivers offer the DMX option without adding cue slots", () => {
+  const lights = rx("RX20", 8, { fixtures: [{ id: "private-light", address: 12, type: "example/par" }] });
+  const base = planningContext(inventory, profiles, receivers);
+  assert.equal(base.has_dmx_fixtures, false);
+  assert.equal(planningContext([], [], [{ ...lights, enabled: false }]).has_dmx_fixtures, false);
+  const context = planningContext(inventory, profiles, [...receivers, lights]);
+  assert.deepEqual(context, { ...base, has_dmx_fixtures: true });
+  assert.doesNotMatch(JSON.stringify(context), /private-light|example\/par/);
+  assert.ok(parseArguments("draft_submit", { name: "Test", cues: [cue()], fixtures: [] }).errors);
+});
+
 test("search filters on known values, skips empty stock and pages", () => {
   assert.deepEqual(search({}).items.map((i) => i.item_id), [1, 2, 3]);
   assert.deepEqual(search({ min_on_hand: 0, colors: ["gold"] }).items.map((i) => i.item_id), [1, 5]);
@@ -149,8 +160,8 @@ test("the helper only talks to this computer and answers the MCP handshake", asy
   assert.equal(await handle({ jsonrpc: "2.0", method: "notifications/initialized" }), null);
   assert.equal((await handle({ jsonrpc: "2.0", id: 1, method: "nope" })).error.code, -32601);
   const down = await handle({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "planning_context" } }, "http://127.0.0.1:1");
-  assert.ok(down.result.isError);
-  assert.match(down.result.content[0].text, /not running/);
+  assert.equal(down.error.code, -32000);
+  assert.match(down.error.message, /not running/);
 });
 
 test("agent access is off until it is turned on, and keeps other settings", () => {

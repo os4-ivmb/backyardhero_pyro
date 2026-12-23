@@ -47,6 +47,9 @@ export default function Preview({
   const seated = !!audience && fromAudience;
   const view = manualView && !!manualView.eye === seated ? manualView : seated ? seat : overview;
   const atAudience = view.yaw === audienceYaw && view.pitch === audiencePitch;
+  const hasLights = !!scene.lights?.length;
+  // Beams only show in the air when there is something for them to catch.
+  const [haze, setHaze] = usePersistentState("byh.simulation.haze", 0.5);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState(false);
@@ -68,7 +71,7 @@ export default function Preview({
       // Closing the editor can detach the canvas before passive cleanup
       // disconnects the last queued ResizeObserver notification.
       if (canvas.current !== element) return;
-      frame.current = makeRenderer(element, scene, view, !single, audienceYaw);
+      frame.current = makeRenderer(element, scene, view, !single, audienceYaw, false, haze);
       frame.current(cursor.current.time);
     };
     const observer = new ResizeObserver(resize);
@@ -78,7 +81,7 @@ export default function Preview({
       observer.disconnect();
       frame.current = null;
     };
-  }, [scene, view, single, audienceYaw]);
+  }, [scene, view, single, audienceYaw, haze]);
 
   useEffect(() => {
     if (!playing) return;
@@ -202,7 +205,7 @@ export default function Preview({
           )}
         </div>
         {error && <p role="alert" className="absolute right-2 top-9 rounded bg-black/80 px-2 py-1 text-xs text-amber-200">{error}</p>}
-        {!scene.events.length && (
+        {!scene.events.length && !hasLights && (
           <p className="absolute inset-0 flex items-center justify-center text-sm text-white/70 pointer-events-none">Add a cue to preview the show</p>
         )}
       </div>
@@ -216,6 +219,14 @@ export default function Preview({
           className="min-w-0 flex-1 h-1 accent-sky-400 cursor-pointer" value={Math.min(duration, time)}
           onChange={(e) => onSeek(Number(e.target.value))} />
         <span className="text-xs tabular-nums text-white/70">{clock(duration)}</span>
+        {hasLights && (
+          <label className="flex shrink-0 items-center gap-1.5 text-xs text-white/70 [@container(max-width:465px)]:hidden"
+            title="Haze or smoke in the air. Beams can't be seen without it.">
+            Haze
+            <input type="range" min="0" max="1" step="0.05" value={haze} aria-label="Haze in the air"
+              className="h-1 w-16 cursor-pointer accent-sky-400" onChange={(e) => setHaze(Number(e.target.value))} />
+          </label>
+        )}
         {!single && <EffectLegend effect={() => effectAtCursor(scene, time)} />}
         {!single && <span className="hidden sm:block text-[11px] text-white/60 px-1">{dragHint}</span>}
       </div>

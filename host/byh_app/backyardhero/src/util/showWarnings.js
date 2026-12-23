@@ -2,6 +2,7 @@
 // Each warning: { id, kind, title, detail }. Add new rules here.
 
 import { computeSegmentWarnings } from "./segments.js";
+import { inventoryTimingChanges } from "./showInventoryTiming.js";
 import { controlConflicts, controlItems, cueNumber, settingsProblem } from "./control.js";
 import { fixtureGroups, isDmxEntry, isDmxItem, lookOverlaps, typeName, typeOutdated } from "./dmx.js";
 import { RF433_REPEAT_DEFAULT, findBilusocnLateCues, rf433MinSpacingMs } from "./rf433.js";
@@ -24,6 +25,17 @@ const fmtDelay = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms} ms
 // opts.rf433RepeatCt: the dongle's Bilusocn repeat setting (default 8).
 export function computeShowWarnings(items, inventoryById, opts = {}) {
   const out = [];
+
+  const changes = inventoryTimingChanges(items, inventoryById);
+  if (changes.length) {
+    out.push({
+      id: "inventory-timing",
+      kind: "inventory-timing",
+      title: `Inventory timing changed for ${plural(changes.length, "cue")}`,
+      detail: "Choose Review changes to compare the saved timing with inventory and reload the affected cues.",
+      changes,
+    });
+  }
 
   // Partially-used segmented pieces: every section must be used as many
   // times as the most-used section, or the rest of each sliced piece is wasted.

@@ -38,35 +38,17 @@ These same env vars default to `/data`, `/config`, `/tmp` when unset, so the
 
 ### Connect a local AI agent
 
-Open **Settings → AI agents** and turn on **Allow agents to connect (MCP)**.
-Keep the app open and access enabled while using your agent on the same
-computer. The installed app includes everything needed for MCP, so users
-need neither a separate Node.js installation nor a source checkout.
+In the main desktop window, open **Settings → AI agents**, turn on
+**Allow agents to connect (MCP)** and choose **Connect an agent**. Choose
+permissions and start a new client session. BYH registers its bundled stdio
+helper with Codex, Claude Code or Claude Desktop when possible. No separate
+Node.js installation is needed. Other clients can use the local HTTP endpoint
+`http://127.0.0.1:1776/api/mcp` with a generated bearer token.
 
-Copy the **Local MCP URL** `http://127.0.0.1:1776/api/mcp` into your client's
-Streamable HTTP settings, or run the command for your client once and start
-a new session.
-
-**Claude Code**
-
-```bash
-claude mcp add --transport http --scope user backyard-hero http://127.0.0.1:1776/api/mcp
-```
-
-**Codex**
-
-```bash
-codex mcp add backyard-hero --url http://127.0.0.1:1776/api/mcp
-```
-
-The app handles stateless MCP requests at `POST /api/mcp` on port 1776.
-Both the connection's peer address and the HTTP `Host` header must identify
-loopback. LAN connections are rejected.
-
-**Claude Desktop** uses the bundled stdio helper. Run Backyard Hero from its
-permanent installation location, expand **Claude Desktop setup** in
-**Settings → AI agents**, and copy the generated JSON. See the
-[MCP guide](../mcp/README.md) for configuration and review instructions.
+Authentication is required by default. Turning it off grants any program on
+the same computer access to all MCP tools without a key. See the
+[MCP guide](../mcp/README.md) for setup, revocation, manual configuration
+and local development.
 
 ### Serial auto-detection
 

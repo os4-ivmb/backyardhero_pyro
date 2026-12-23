@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Badge, Table, THead, TH, TBody, TR, TD, cn, inputClass, selectClass } from "@/design";
 import { GROUP_TYPES, channelText, kindLabel, roleLabel, typeName } from "@/util/dmx";
+import { patternOf, sourcesOf } from "@/util/dmxSources";
 
 const span = (from, to) => from === to ? from : `${from}–${to}`;
 const missing = (mode) => mode.channels.filter(c => c.rest == null).length;
@@ -105,6 +106,46 @@ function Groups({ mode, previous }) {
   );
 }
 
+function partDetails(mode, part) {
+  const named = id => mode.groups?.find(g => g.id === id)?.name || "a missing group";
+  return [
+    patternOf(part.pattern).label + (part.angle ? `, ${part.angle}°` : ""),
+    `Lit by ${named(part.color || part.level)}`,
+    part.pan && `Pans with ${named(part.pan)}`, part.tilt && `Tilts with ${named(part.tilt)}`,
+  ].filter(Boolean).join(" · ");
+}
+
+function PreviewParts({ type, mode, previousType, previous }) {
+  const describe = (t, m) => sourcesOf(t, m).map(s => `${s.name}: ${partDetails(m, s)}`);
+  const parts = sourcesOf(type, mode);
+  const old = previous && describe(previousType, previous);
+  const changed = old && different(old, describe(type, mode));
+  return (
+    <div>
+      <h4 className="mb-1.5 flex flex-wrap items-center gap-1.5 text-sm font-semibold text-fg-primary">
+        In the 3D preview {changed && <Badge size="xs">Changed</Badge>}
+      </h4>
+      {!parts.length && <p className="text-xs text-fg-muted">This mode shows no light.</p>}
+      <ul className="divide-y divide-border-subtle">
+        {parts.map(part => (
+          <li key={part.id} className="grid gap-x-3 gap-y-1 py-2 text-xs sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+            <span className="font-medium text-fg-primary">{part.name}</span>
+            <span className="text-fg-secondary">{partDetails(mode, part)}</span>
+          </li>
+        ))}
+      </ul>
+      {!mode.sources && parts.length > 0 && <p className="text-xs text-fg-muted">Worked out from the groups above.</p>}
+      {changed && (
+        <details className="mt-1 text-xs text-fg-secondary">
+          <summary className="cursor-pointer text-fg-muted hover:text-fg-primary">Previous preview</summary>
+          <ul className="mt-1 space-y-1">{old.map((line, i) => <li key={i}>{line}</li>)}</ul>
+          {!old.length && <p>It showed no light.</p>}
+        </details>
+      )}
+    </div>
+  );
+}
+
 /** The parent owns the pending draft. A resting byte only revises that draft. */
 export default function McpDmxReview({ before, after, onRest, busy }) {
   const modes = after.modes.map(mode => {
@@ -186,6 +227,7 @@ export default function McpDmxReview({ before, after, onRest, busy }) {
         </TBody>
       </Table>
       <Groups mode={mode} previous={previous} />
+      {after.kind !== "fogger" && <PreviewParts type={after} mode={mode} previousType={before} previous={previous} />}
     </section>
   );
 }

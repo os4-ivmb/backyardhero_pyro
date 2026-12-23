@@ -1,3 +1,4 @@
+import { permits } from "../../agent/permissions.js";
 // Extra inventory actions registered beside the existing search and details
 // tools. The host uses Zod directly. The stdio helper uses a generated copy
 // of the descriptions so it needs no packages or access to the database.
@@ -22,10 +23,14 @@ export const inventorySchemas = {
 };
 
 const descriptions = {
-  dmx_search: "Find local DMX types by manufacturer and model before adding a device. Use an exact ID to read all modes and channels. A channel count alone cannot identify a device.",
+  dmx_search: "Find local DMX types by manufacturer and model before adding a device. Use an exact ID to read all modes, channels, groups and preview_parts, which say how the light looks in the 3D preview. preview_automatic means BYH worked them out and nobody has set them. A channel count alone cannot identify a device.",
   dmx_propose: "Search with dmx_search first. Use a supplied instruction manual or look up one matching the exact model, revision and mode. " +
     "Keep asking the user for identification, a label photo or the manual while ambiguous. Alternatively accept the user's complete channel map (source=user), including custom devices. " +
-    "Submit complete modes in order. Ask about missing channels or unclear ranges, omit unknown resting values and cite real manual pages when applicable. Review only. No fixture assignment or DMX output.",
+    "Submit complete modes in order. Ask about missing channels or unclear ranges, omit unknown resting values and cite real manual pages when applicable. " +
+    "Set preview_parts so the light looks right in BYH's 3D preview. List each part that gives light, whether it is a wash, spot, beam or glow, its beam angle, the group that lights it and the groups that pan and tilt it. " +
+    "To change only the preview of a saved light, send its id and the mode name with preview_parts, without channels. " +
+    "Where a light stands, how it is mounted and which pan and tilt are zero belong to each light in a show. The user sets those in the show editor under Position in the 3D preview. " +
+    "Review only. No fixture assignment or DMX output.",
   shell_pack_propose: "Create or update a numbered shell pack for review. Find and watch a matching product video to estimate lift_delay from the average of clear launch-to-burst intervals. " +
     "For new packs with no known fuse_delay, propose 5 seconds and disclose the assumption. Find numbered descriptions for Quick Add first, then search for box photos pairing each number with its effects. " +
     "Never use demo order as shell numbers. Include each verified description, colors, effects, source and matching simulation3d from visual_schema. Omit unknowns, send only changes and preserve existing timings on unrelated edits. New packs start at zero stock.",
@@ -48,7 +53,7 @@ export function inventoryToolDefinitions() {
   }));
 }
 
-export function inventoryTool(db, name, args, client = "local") {
+export function inventoryTool(db, name, args, client = "local", scopes) {
   if (!Object.hasOwn(inventorySchemas, name)) throw new Error("Unknown inventory tool.");
   const input = inventorySchemas[name].parse(args);
   if (name === "visual_schema") return visualSchema();
@@ -62,6 +67,6 @@ export function inventoryTool(db, name, args, client = "local") {
   }
   const review = name === "change_status" ? store.read(input.change_id) :
     enqueue(store, client, name, name === "visual_propose" ? input.changes : [input]);
-  if (!review || review.client !== client) throw new Error("Review not found or expired.");
+  if (!review || review.client !== client || (scopes && !permits(scopes, review.kind))) throw new Error("Review not found or expired.");
   return { ...reviewSummary(store, review), review_path: "/inventory-review/" + review.id };
 }

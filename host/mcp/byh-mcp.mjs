@@ -19,47 +19,52 @@ export function hostUrl(value = process.env.BYH_URL || "http://127.0.0.1:1776") 
   return url.origin;
 }
 
-async function callTool(origin, name, args) {
-  let response;
+// The packaged schema check exercises the local protocol without a running app.
+// A local description cannot dispatch a tool. Live stdio always goes through
+// the authenticated HTTP server, including initialize, tools/list and prompts.
+export function handle(message, origin, getToken) {
+  if (origin) return relay(message, origin, getToken);
+  return handleMessage(message, TOOLS, null, () => ({ error: "Offline tool descriptions only." }));
+}
+
+async function relay(message, origin, getToken = () => process.env.BYH_MCP_TOKEN) {
+  const failure = text => message?.id === undefined ? null :
+    { jsonrpc: "2.0", id: message.id, error: { code: -32000, message: text } };
   try {
-    response = await fetch(`${origin}/api/agent`, {
+    const token = await getToken();
+    const response = await fetch(hostUrl(origin) + "/api/mcp", {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(30000),
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tool: name, arguments: args }),
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+        ...(token && { Authorization: "Bearer " + token }) },
+      body: JSON.stringify(message),
     });
-  } catch (error) {
-    const reason = error.name === "TimeoutError" ? "did not answer in time" : "is not running";
-    return { error: `Backyard Hero ${reason} at ${origin}. Ask the user to open it, then try again.` };
+    if (response.status === 202) return null;
+    const body = await response.json();
+    if (response.status === 401 || response.status === 403) return failure(body.error);
+    if (body?.jsonrpc !== "2.0") return failure("Backyard Hero could not process this request.");
+    return body;
+  } catch {
+    return failure("Backyard Hero is not running or the connection is unavailable. Check Settings → AI agents.");
   }
-  const body = await response.json().catch(() => null);
-  if (!body) return { error: `Backyard Hero at ${origin} does not support this helper. It may need an update.` };
-  return body;
 }
 
-export function handle(message, origin) {
-  return handleMessage(message, TOOLS, origin, (name, args) => callTool(origin, name, args));
-}
-
-function main() {
-  const origin = hostUrl();
-  const send = (message) => message && process.stdout.write(`${JSON.stringify(message)}\n`);
-  createInterface({ input: process.stdin }).on("line", async (line) => {
-    if (!line.trim()) return;
-    let message;
+export async function serveStdio(origin, getToken) {
+  const lines = createInterface({ input: process.stdin });
+  for await (const line of lines) {
+    if (!line.trim()) continue;
+    let reply;
     try {
-      message = JSON.parse(line);
+      reply = await handle(JSON.parse(line), origin, getToken);
     } catch {
-      return send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+      reply = { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } };
     }
-    send(await handle(message && typeof message === "object" ? message : {}, origin));
-  });
+    if (reply) await new Promise(resolve => process.stdout.write(JSON.stringify(reply) + "\n", resolve));
+  }
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
-  try {
-    main();
-  } catch (error) {
-    console.error(error.message);
+if (process.argv[1] && !process.argv[1].startsWith("-") && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  serveStdio(hostUrl(), () => process.env.BYH_MCP_TOKEN).catch(() => {
+    console.error("Backyard Hero helper stopped.");
     process.exitCode = 1;
-  }
+  });
 }

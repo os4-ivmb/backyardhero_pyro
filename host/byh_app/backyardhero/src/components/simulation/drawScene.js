@@ -1,5 +1,6 @@
 import { densities, sample, starPath, starPosition } from "./starPaths.js";
 import { visibleEvents } from "../../util/simulation/scene.js";
+import { drawFixtures, drawLights } from "./drawLights.js";
 import { yawToward } from "../../util/simulation/audience.js";
 
 // World-space positions are evaluated analytically at the playhead. No
@@ -68,6 +69,13 @@ function audienceCamera(scene, w, h, view) {
   return project;
 }
 
+// Projects points measured from a receiver, turned to face the audience.
+function pinPoint(project, pin, audienceYaw) {
+  const facing = pin.yaw ?? audienceYaw;
+  const cos = Math.cos(facing), sin = Math.sin(facing);
+  return (x, y, z) => project(pin.x + x * cos + z * sin, y, pin.z - x * sin + z * cos);
+}
+
 export function cameraFor(scene, w, h, view, audienceYaw = 0) {
   if (view.eye && scene.audience) return audienceCamera(scene, w, h, view);
   const { yaw, pitch, zoom } = view;
@@ -101,18 +109,23 @@ export function cameraFor(scene, w, h, view, audienceYaw = 0) {
   // The map origin need not be in the middle of their on-screen bounds.
   if (view.fit && scene.pins.length) {
     let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
-    for (const pin of scene.pins) {
-      const { x, y } = project(pin.x, 0, pin.z);
+    const include = ({ x, y }) => {
       left = Math.min(left, x);
       right = Math.max(right, x);
       top = Math.min(top, y);
       bottom = Math.max(bottom, y);
+    };
+    for (const pin of scene.pins) include(project(pin.x, 0, pin.z));
+    const single = Math.max(right - left, bottom - top) < 1;
+    // Lights stand around their receiver, not on it.
+    if (!single) for (const { pin, at } of scene.lights || []) {
+      include(pinPoint(project, pin, audienceYaw)(at.x, at.y, at.z));
     }
     // Leave room for the toolbar and receiver names on deep layouts.
     // A single or coincident pin keeps the full-height overview scale.
     const baseline = h - Math.min(h * 0.2, Math.max(24, h * 0.09));
     const available = baseline - Math.min(38, h * 0.3);
-    const fit = Math.max(right - left, bottom - top) < 1 ? 1 :
+    const fit = single ? 1 :
       Math.min(w * 0.7 / (right - left), available / (bottom - top));
     const magnification = fit * zoom;
     centerX -= ((left + right) / 2 - centerX) * magnification;
@@ -875,7 +888,7 @@ function drawEvent(ctx, project, event, time, budget) {
 
 // The background changes only on camera/scene/size changes. Make one
 // backing canvas per view and blit it before each additive particle pass.
-export function makeRenderer(canvas, scene, view, labels, audienceYaw = 0, compact = false) {
+export function makeRenderer(canvas, scene, view, labels, audienceYaw = 0, compact = false, haze = 0.5) {
   const w = canvas.clientWidth, h = canvas.clientHeight;
   if (!w || !h) return () => {};
   const ratio = Math.min(2, window.devicePixelRatio || 1, 2000 / w);
@@ -889,21 +902,18 @@ export function makeRenderer(canvas, scene, view, labels, audienceYaw = 0, compa
   // right, perpendicular to its own sightline to a placed audience or else
   // to the saved angle, even as the camera orbits.
   const projectAt = new Map();
-  for (const pin of scene.pins) {
-    const facing = pin.yaw ?? audienceYaw;
-    const cos = Math.cos(facing), sin = Math.sin(facing);
-    projectAt.set(pin, (x, y, z) => project(
-      pin.x + x * cos + z * sin, y, pin.z - x * sin + z * cos,
-    ));
-  }
+  for (const pin of scene.pins) projectAt.set(pin, pinPoint(project, pin, audienceYaw));
   back.scale(ratio, ratio);
   sky(back, w, h, project, scene, labels, compact);
+  const lights = scene.lights || [];
+  drawFixtures(back, projectAt, lights);
   ctx.scale(ratio, ratio);
   return (time) => {
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = "source-over";
     ctx.drawImage(bg, 0, 0, w, h);
     ctx.globalCompositeOperation = "lighter";
+    drawLights(ctx, projectAt, lights, time, haze, sprite);
     const events = visibleEvents(scene, time);
     const budget = Math.floor(1650 / Math.max(1, events.length));
     for (const event of events) {

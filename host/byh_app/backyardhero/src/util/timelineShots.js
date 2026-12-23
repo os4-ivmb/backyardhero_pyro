@@ -6,6 +6,18 @@ export const cakeTypesWithFiringProfiles = (type) =>
   type === "CAKE_500G" ||
   type === "COMPOUND_CAKE";
 
+// Cumulative distance from the first cell, in inches. The bar and its
+// individual shot marks must follow the same path through the rack.
+export function rackFuseDistances(cells, spacing = { x: 2.75, y: 2.75 }) {
+  const distances = [0];
+  for (let i = 1; i < cells.length; i++) {
+    const [x1, y1] = String(cells[i - 1]).split("_").map(Number);
+    const [x2, y2] = String(cells[i]).split("_").map(Number);
+    distances.push(distances[i - 1] + Math.abs(x2 - x1) * spacing.x + Math.abs(y2 - y1) * spacing.y);
+  }
+  return distances;
+}
+
 // Derive a cue's shot-overlay timings + FUSED_LINE step boundaries. This is the
 // expensive per-cue work (fused lines / rack shells); it lives here so it can
 // be wrapped in a per-item useMemo inside TimelineItem, running only when the
@@ -93,24 +105,16 @@ export function computeShots(item, firingProfiles, inventory) {
     if (fireableItem.type === "fused" && fireableItem.fuse && fireableItem.cellData && fireableItem.cells) {
       const fuse = fireableItem.fuse;
       const fuseItem = inventory.find((inv) => inv.type === "FUSE" && String(inv.id) === String(fuse.type));
-      const burn_rate = fuseItem?.burn_rate || 0;
+      const distances = rackFuseDistances(fireableItem.cells, rackSpacing);
+      const inches = distances.at(-1);
+      // Use the saved span (including the last shot's half second) until
+      // reload. Older cues without a length fall back to the live fuse.
+      const secPerInch = item.duration >= 0.5 && inches > 0
+        ? (item.duration - 0.5) / inches : (fuseItem?.burn_rate || 0) / 12;
       shots = fireableItem.cellData
         .map((cellData, index) => {
           if (!cellData || !cellData.shellId) return null;
-          let shotStartSec = 0;
-          if (index > 0) {
-            for (let i = 1; i <= index; i++) {
-              const prevCellKey = fireableItem.cells[i - 1];
-              const currentCellKey = fireableItem.cells[i];
-              const [x1, y1] = prevCellKey.split("_").map(Number);
-              const [x2, y2] = currentCellKey.split("_").map(Number);
-              const xDiff = Math.abs(x2 - x1);
-              const yDiff = Math.abs(y2 - y1);
-              const distance_inches = xDiff * rackSpacing.x + yDiff * rackSpacing.y;
-              const fuse_burn_time = (distance_inches / 12) * burn_rate;
-              shotStartSec += fuse_burn_time;
-            }
-          }
+          const shotStartSec = distances[index] * secPerInch;
           const shotEndSec = shotStartSec + 0.5;
           return [shotStartSec * 1000, shotEndSec * 1000];
         })

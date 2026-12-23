@@ -30,8 +30,12 @@ services:
       # staging dir directly.
     ports:
       - "1776:1776"  # Next.js app
+      # Host-only MCP and review UI. Never publish this relay to the LAN.
+      - "127.0.0.1:1777:1777"
       - "8090:8090"  # WebSocket server
     environment:
+      - BYH_DEV_LOOPBACK=1
+      - BYH_MCP_ADMIN_TOKEN=${BYH_MCP_ADMIN_TOKEN:-}
       - BYH_DATA_DIR=/data
       - SERIAL_PORT=${SERIAL_PORT:-/dev/tty.usbmodem01}
       - SERIAL_BAUD=115200

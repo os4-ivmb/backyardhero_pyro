@@ -27,6 +27,11 @@ export default async function handler(req, res) {
       // Surface read-only host info so the UI can gate Pi-only surfaces
       // (WiFi AP settings, etc.) without a separate round-trip.
       systemConfig.host = getHostInfo();
+      // Display-only. General system settings cannot enable MCP or disable authentication.
+      if (caps.db === 'sqlite') {
+        const { accessEnabled } = await import('@/util/agent/registry');
+        systemConfig.system = { ...systemConfig.system, agent_access: accessEnabled() };
+      }
       // Cloud Builder §3.1: surface the deployment capability flags to the
       // client alongside `host`, so MainNav / SettingsPanel can hide
       // hardware-only surfaces in the cloud profile from a single source.

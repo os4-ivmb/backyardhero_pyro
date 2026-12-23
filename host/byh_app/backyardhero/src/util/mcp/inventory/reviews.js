@@ -4,7 +4,7 @@ import { notifyChanges } from "../../agent/notifications.js";
 import { getSegments } from "../../segments.js";
 import { videoReference } from "../../simulation/video.js";
 import { cakeTypesWithFiringProfiles } from "../../timelineShots.js";
-import { proposeDmx } from "./dmx.js";
+import { guessedParts, movementGaps, proposeDmx } from "./dmx.js";
 import { proposePiece } from "./piece.js";
 import { proposeShellPack } from "./shellPack.js";
 import { proposeVisual } from "./visual.js";
@@ -122,6 +122,11 @@ function agentGuidance(kind, result, request) {
   if (kind === "dmx_propose" && result.blockers.length) {
     notes.push("Resolve unclear channels with the exact manual or ask the user for the missing details. Accept a complete user-defined map.");
   }
+  if (kind === "dmx_propose") {
+    notes.push(...movementGaps(result.after, request));
+    const guessed = guessedParts(result.after, request);
+    if (guessed.length) notes.push(...guessed, "Check these against the manual's description of the light and its beam angle. If a part, pattern, angle or movement is wrong, propose again with preview_parts.");
+  }
   return notes;
 }
 
@@ -184,7 +189,7 @@ function revise(kind, entry, edit) {
     if (request.name) entry.label = request.name;
   } else if (kind === "dmx_propose" && edit.action === "edit_rest") {
     const mode = request.modes.find(m => equal(m.name, edit.mode));
-    const row = mode?.channels[edit.channel - 1];
+    const row = mode?.channels?.[edit.channel - 1];
     if (!row || row.rest != null) throw new Error("Only an unknown resting value can be filled here.");
     row.rest = edit.rest;
   } else throw new Error("Invalid review edit.");

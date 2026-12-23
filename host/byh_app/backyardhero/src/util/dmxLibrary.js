@@ -7,6 +7,7 @@
 // An entry is a fixed snapshot named by a hash of its content. A correction
 // is a new entry.
 import { CHANNEL_ROLES, DEVICE_KINDS, GROUP_TYPES, validateDeviceType } from './dmx.js';
+import { cleanSource, sourcesProblem } from './dmxSources.js';
 
 export const dmxLibraryId = /^d[A-Za-z0-9_-]{43}$/;
 export const maxDmxIndexBytes = 4 * 1024 * 1024;
@@ -120,6 +121,10 @@ export function publicDeviceType(raw) {
         })),
       })),
       groups: rows(m?.groups).map(cleanGroup),
+      // Only when someone set them, so older entries keep their hash.
+      ...(Array.isArray(m?.sources) && {
+        sources: rows(m.sources, 64).map((s) => cleanSource({ ...s, id: text(s?.id, 40), name: text(s?.name) })),
+      }),
     })),
   };
   const { manufacturer, model } = raw?.rdm || {};
@@ -128,7 +133,7 @@ export function publicDeviceType(raw) {
   if (raw?.source?.name === OFL.name && String(raw.source.url).startsWith(OFL.url) && raw.source.url.length <= 300) {
     type.source = { name: OFL.name, url: raw.source.url };
   }
-  const problem = validateDeviceType(type);
+  const problem = validateDeviceType(type) || type.modes.map((m) => sourcesProblem(m.sources)).find(Boolean);
   if (problem) throw new Error(problem);
   if (new TextEncoder().encode(JSON.stringify(type)).length > maxDeviceTypeBytes) {
     throw new Error('This device type is too large to share.');

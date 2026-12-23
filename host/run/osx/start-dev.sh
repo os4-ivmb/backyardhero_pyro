@@ -109,6 +109,7 @@ echo ""
 echo "------------------------------------------------------------"
 echo "  Backyard Hero (dev) is running."
 echo "  Open: http://localhost:1776"
+echo "  AI agents and local reviews (this Mac only): http://127.0.0.1:1777"
 
 LAN_IP_LINES="$(detect_lan_ips || true)"
 if [ -n "${LAN_IP_LINES}" ]; then

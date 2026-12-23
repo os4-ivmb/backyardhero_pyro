@@ -162,7 +162,9 @@ export default function ConsolePanel({ setCurrentTab }) {
   useEffect(() => {
     const status = stateData.fw_state?.proto_handler_status;
     const sst = stateData.fw_state?.sst;
-    if (status !== "START_CONFIRMED" || !Number.isFinite(sst)) return;
+    // STARTED counts too: with a negative offset the music is still waiting
+    // when cue 0 fires, and the status change must not cancel its timer.
+    if ((status !== "START_CONFIRMED" && status !== "STARTED") || !(sst > 0)) return;
     // sign convention: +offset = audio starts BEFORE sst, so the
     // wake-up time we schedule is `sst - offset`. setTimeout with a
     // non-positive delay fires immediately, which correctly handles a
@@ -171,25 +173,27 @@ export default function ConsolePanel({ setCurrentTab }) {
     const delay = Math.max(0, audioStartMs - Date.now());
     const timer = setTimeout(() => setAudioIsPlaying(true), delay);
     // If the operator aborts mid-countdown the status leaves
-    // START_CONFIRMED and this effect re-runs, clearing the timer so
+    // these two and this effect re-runs, clearing the timer so
     // we don't kick off audio after the show has been cancelled. Also
     // re-runs on offset change so a live nudge during the countdown
     // re-aims the timer.
     return () => clearTimeout(timer);
   }, [stateData.fw_state?.proto_handler_status, stateData.fw_state?.sst, liveAudioOffsetMs]);
 
-  // Fallback / stop. The scheduled timer above is the fast path; the
-  // status-edge effect here covers two cases it doesn't:
-  //   * STARTED arrives without a prior START_CONFIRMED+sst (or after
-  //     a page refresh into a running show), so audio still kicks on.
-  //   * Anything other than STARTED -> stop audio.
+  // Fallback / stop. The scheduled timer above covers any start whose `sst`
+  // is known, including a page refresh into a running show (MiniWave then
+  // joins at the right spot). This covers the rest:
+  //   * STARTED without a usable sst, so audio still kicks on.
+  //   * Leaving the start states -> stop audio. That includes an abort during
+  //     the countdown, when a positive offset has already started the music.
   useEffect(() => {
     const cur = stateData.fw_state?.proto_handler_status;
     const prev = prevProtoHandlerStatusRef.current;
-    if (cur === "STARTED" && prev !== "STARTED") setAudioIsPlaying(true);
-    if (prev === "STARTED" && cur !== "STARTED") setAudioIsPlaying(false);
+    const sst = stateData.fw_state?.sst;
+    if (cur === "STARTED" && prev !== "STARTED" && !(sst > 0)) setAudioIsPlaying(true);
+    if (cur !== "STARTED" && cur !== "START_CONFIRMED") setAudioIsPlaying(false);
     prevProtoHandlerStatusRef.current = cur;
-  }, [stateData.fw_state?.proto_handler_status]);
+  }, [stateData.fw_state?.proto_handler_status, stateData.fw_state?.sst]);
 
   // We treat the show as "audio-driven" if at least one track has a URL.
   // The legacy single audioFile alias keeps working for any older shows
@@ -211,7 +215,7 @@ export default function ConsolePanel({ setCurrentTab }) {
   const showConfig = showConfigOf(stagedShow);
   const simulationEnabled = showConfig.simulation3d ?? simulationDefault;
   const scene = usePreviewScene(simulationEnabled && canScrub && !manual,
-    stagedShow?.items, layoutReceivers, stagedShow?.receiverLocations, inventory, profiles, stagedShow?.id);
+    stagedShow?.items, layoutReceivers, stagedShow?.receiverLocations, inventory, profiles, stagedShow?.id, stagedShow?.showReceivers);
   const previewEnd = Math.max(Number(stagedShow?.duration) || 0, scene?.duration || 0,
     totalShowAudioDuration(stagedShow?.audioTracks));
 

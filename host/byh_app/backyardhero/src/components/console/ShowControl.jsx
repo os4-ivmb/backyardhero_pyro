@@ -11,6 +11,8 @@ import useAppMode from "@/design/useAppMode";
 import { Card, Button, Badge, Stat, IconButton, cn } from "@/design";
 import { protoStatusBadge, protoStatusLabel } from "@/util/protoStatus";
 import {
+  liveAudioSpot,
+  scheduledTrackStarts,
   trackAtShowTime,
   trackOffsets,
   totalShowAudioDuration,
@@ -23,6 +25,17 @@ import { asyncPrompt, asyncAlert } from "@/components/common/AsyncPrompt";
 
 // Per-press magnitude of the live audio sync scrubber.
 const SYNC_NUDGE_MS = 50;
+
+// A live song starting later than this skips ahead to where it should be.
+// Below it, seeking costs about as much as it recovers.
+const LIVE_LATE_SEC = 0.05;
+
+function playWave(ws) {
+  Promise.resolve(ws.play()).catch((err) => {
+    // AbortError: paused or torn down before playback began.
+    if (err?.name !== "AbortError") console.error("Show audio could not play:", err);
+  });
+}
 
 // ---------------------------------------------------------------------------
 // ShowControl: the single hero surface that drives a staged show.
@@ -61,19 +74,17 @@ const formatTime = (sec) => {
 
 // Subdued operator-side preview waveform. Plays the audio for the show
 // preview button AND drives audio playback during a live show. With
-// multi-track shows it sequences through each track's URL: when one
-// finishes we load the next and resume.
+// multi-track shows the next track is loaded in a hidden standby player
+// while the current one plays, so switching songs has nothing to wait for.
 //
-// The show-level audio sync offset is NOT applied here at start-of-
-// play. The parent (ConsolePanel) takes care of that during a live
-// show by scheduling `setAudioIsPlaying(true)` at `sst - offsetMs`,
-// which is far more accurate than anything we can do post-hoc with a
-// wavesurfer seek (the browser's audio-driver startup can vary by
-// tens of ms).
+// Live timing: the parent (ConsolePanel) starts the first song by setting
+// `liveAudio` at `sst - offsetMs`. Every later song is started here at its own
+// place on that same clock, NOT when the previous song happens to finish, so
+// a late start can't push the rest of the soundtrack behind the cues. A song
+// that still starts late (or a page refreshed mid-show) skips ahead.
 //
-// MiniWave is responsible for one offset job only: when the operator
-// nudges ±50ms WHILE music is already playing, we seek the active
-// track by the delta so the change is audible immediately.
+// When the operator nudges ±50ms WHILE music is playing, we shift the active
+// track by the delta (see shiftAudio) so the change is audible right away.
 function MiniWave({
   audioTracks,
   // Preview playback (local rehearsal) vs. the sst-scheduled live show. They
@@ -81,6 +92,10 @@ function MiniWave({
   // preview mode is cursor-synced (the live cursor is daemon-driven).
   previewPlaying,
   liveAudio,
+  // Wall-clock ms at which cue 0 fires (the daemon's `sst`), or null.
+  liveStartMs,
+  // True once the show is loaded: keeps the first song ready to go.
+  cued,
   audioOffsetMs,
   muted,
   // Current show-time cursor (sec). The audio is a slave to this within the
@@ -98,10 +113,14 @@ function MiniWave({
   onAudioInactive,
 }) {
   const ref = useRef(null);
-  const ws = useRef(null);
+  // Players: { index, url, el, ws, ready, closed }. `active` is the visible
+  // one; `standby` holds the next track, loaded and silent.
+  const active = useRef(null);
+  const standby = useRef(null);
   const [ready, setReady] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
-  // Action to apply once a (re)loaded track becomes ready: { local, play }.
+  // Action to apply once a (re)loaded track becomes ready: { local, play },
+  // or { live: true } to join the live show wherever its clock is by then.
   const pendingRef = useRef(null);
 
   const playableTracks = useMemo(
@@ -109,6 +128,8 @@ function MiniWave({
     [audioTracks]
   );
   const activeUrl = playableTracks[activeIdx]?.url || null;
+  const nextUrl = playableTracks[activeIdx + 1]?.url || null;
+  const starts = useMemo(() => scheduledTrackStarts(playableTracks), [playableTracks]);
   const offsets = useMemo(() => trackOffsets(playableTracks), [playableTracks]);
   const totalDur = useMemo(
     () => totalShowAudioDuration(playableTracks),
@@ -126,8 +147,14 @@ function MiniWave({
   activeIdxRef.current = activeIdx;
   const offsetsRef = useRef(offsets);
   offsetsRef.current = offsets;
-  const trackCountRef = useRef(0);
-  trackCountRef.current = playableTracks.length;
+  const tracksRef = useRef(playableTracks);
+  tracksRef.current = playableTracks;
+  const liveAudioRef = useRef(false);
+  liveAudioRef.current = !!liveAudio;
+  const liveStartMsRef = useRef(null);
+  liveStartMsRef.current = liveStartMs;
+  const mutedRef = useRef(false);
+  mutedRef.current = !!muted;
   const onAudioTimeRef = useRef(onAudioTime);
   onAudioTimeRef.current = onAudioTime;
   const onAudioInactiveRef = useRef(onAudioInactive);
@@ -143,15 +170,188 @@ function MiniWave({
   // Reset to the first track whenever the playable URL list changes.
   useEffect(() => { setActiveIdx(0); }, [playableTracks.length]);
 
+  // A preview or an earlier run can leave a later song loaded. Go back to the
+  // first one while the show waits to start, so it isn't loading at T-0.
+  useEffect(() => { if (cued && !playing) setActiveIdx(0); }, [cued, playing]);
+
+  // The active wavesurfer, or null while its track is still loading.
+  const readyWave = () => (active.current?.ready ? active.current.ws : null);
+
   // Seek the currently-loaded track to a local time (sec). Returns false when
   // wavesurfer isn't ready yet so the caller can stash the seek for on-ready.
   const applyLocalSeek = (localSec) => {
-    if (!ws.current || !ready) return false;
-    const dur = ws.current.getDuration?.() || 0;
+    const wave = readyWave();
+    const dur = wave?.getDuration?.() || 0;
     if (dur <= 0) return false;
-    try { ws.current.seekTo(Math.max(0, Math.min(1, localSec / dur))); } catch { /* */ }
+    try { wave.seekTo(Math.max(0, Math.min(1, localSec / dur))); } catch { /* */ }
     return true;
   };
+
+  // Ms since cue 0 (negative before it), or null when the start is unknown.
+  // `sst` is converted to the monotonic clock once per show, like the daemon
+  // does, so a mid-show wall-clock correction can't move the later songs.
+  const liveZeroRef = useRef({ sst: null, zero: 0 });
+  const liveElapsedMs = () => {
+    const sst = liveStartMsRef.current;
+    if (!(sst > 0)) return null;
+    if (liveZeroRef.current.sst !== sst) {
+      liveZeroRef.current = { sst, zero: performance.now() + (sst - Date.now()) };
+    }
+    return performance.now() - liveZeroRef.current.zero;
+  };
+  const liveSpot = () => {
+    const elapsed = liveElapsedMs();
+    if (elapsed === null) return { index: 0, localTime: 0 };
+    return liveAudioSpot(tracksRef.current, elapsed / 1000 + audioOffsetSecRef.current);
+  };
+
+  // Start track `index` of a live show, skipping ahead if it is late.
+  const playLive = (wave, index) => {
+    const spot = liveSpot();
+    if (!spot) return; // the soundtrack is already over
+    const late = spot.index === index && spot.localTime > LIVE_LATE_SEC ? spot.localTime : 0;
+    try { wave.setTime(late); } catch { /* */ }
+    playWave(wave);
+  };
+
+  // Shift a playing track by `deltaSec` by running it slightly fast or slow
+  // until it gets there. A seek can't do this: it interrupts playback for
+  // about as long as one nudge, so +50ms did nothing and -50ms doubled.
+  const shiftRef = useRef(null);
+  const shiftAudio = (wave, deltaSec) => {
+    const lead = () => wave.getCurrentTime() - performance.now() / 1000;
+    const prev = shiftRef.current;
+    clearInterval(prev?.timer);
+    const shift = { wave, target: (prev?.wave === wave ? prev.target : lead()) + deltaSec };
+    const step = () => {
+      const left = shift.target - lead();
+      if (Math.abs(left) < 0.005 || !wave.isPlaying()) {
+        clearInterval(shift.timer);
+        if (shiftRef.current === shift) shiftRef.current = null;
+        try { wave.setPlaybackRate(1); } catch { /* */ }
+        return;
+      }
+      const amount = Math.min(0.2, Math.max(0.05, Math.abs(left) * 3));
+      wave.setPlaybackRate(1 + Math.sign(left) * amount);
+    };
+    shift.timer = setInterval(step, 20);
+    shiftRef.current = shift;
+    step();
+  };
+
+  // Hand over to track `next`. If standby has it loaded it starts right here,
+  // without waiting on a render; otherwise it starts when it finishes loading.
+  const startNext = (next) => {
+    const live = liveAudioRef.current;
+    const target = live ? Math.max(next, liveSpot()?.index ?? next) : next;
+    const p = standby.current;
+    if (p?.ready && p.index === target) {
+      pendingRef.current = null;
+      if (live) playLive(p.ws, target); else playWave(p.ws);
+      try { active.current?.ws?.pause(); } catch { /* */ }
+    } else {
+      pendingRef.current = live ? { live: true } : { local: 0, play: true };
+    }
+    setActiveIdx(target);
+  };
+
+  // The active track is loaded: apply whatever was queued for it.
+  const activate = (p) => {
+    setReady(true);
+    const pending = pendingRef.current;
+    pendingRef.current = null;
+    if (!pending) return;
+    if (pending.live) {
+      if (liveAudioRef.current) playLive(p.ws, p.index);
+      return;
+    }
+    applyLocalSeek(pending.local);
+    if (pending.play) playWave(p.ws);
+  };
+
+  const handleFinish = (p) => {
+    const next = p.index + 1;
+    // When the last track ends, hand the clock back so the rest of the
+    // (audio-less) show keeps advancing.
+    if (next >= tracksRef.current.length) { onAudioInactiveRef.current?.(); return; }
+    // Live, the clock starts the next song. Only chain off the end of this
+    // one when that isn't possible (unknown start time or track length).
+    if (liveAudioRef.current && liveElapsedMs() !== null
+      && scheduledTrackStarts(tracksRef.current)[next] !== null) return;
+    startNext(next);
+  };
+
+  const closePlayer = (p) => {
+    if (!p) return;
+    p.closed = true;
+    try { p.ws?.pause(); p.ws?.destroy(); } catch { /* */ }
+    p.el.remove();
+  };
+
+  const openPlayer = (index) => {
+    const el = document.createElement("div");
+    // Hidden with visibility, not display: wavesurfer needs a width to draw.
+    el.style.cssText = "position:absolute;inset:0;visibility:hidden";
+    ref.current.appendChild(el);
+    const p = { index, url: playableTracks[index].url, el, ws: null, ready: false, closed: false };
+    // W6: load wavesurfer.js lazily. It used to be a top-level static
+    // import, which dragged its bundle into the console's first-load JS
+    // even though the mini-waveform only appears once a show WITH audio is
+    // staged. Dynamic import() pushes it into a separate chunk fetched on
+    // demand, keeping the default firing screen lean.
+    import("wavesurfer.js")
+      .then(({ default: WaveSurfer }) => {
+        if (p.closed) return;
+        p.ws = WaveSurfer.create({
+          container: el,
+          waveColor: "#5b6470",
+          progressColor: "#608ec4",
+          cursorColor: "transparent",
+          barWidth: 1, barRadius: 1, cursorWidth: 0,
+          height: 28, barGap: 1, normalize: true, interact: false,
+        });
+        p.ws.on("ready", () => {
+          if (p.closed) return;
+          p.ready = true;
+          // A fresh wavesurfer starts at full volume.
+          try { p.ws.setMuted(mutedRef.current); } catch { /* */ }
+          if (active.current === p) handlersRef.current.activate(p);
+        });
+        p.ws.on("error", () => {
+          p.ready = false;
+          if (active.current === p) setReady(false);
+          // Drop a failed preload so the switch loads the track afresh.
+          if (standby.current === p) { standby.current = null; closePlayer(p); }
+        });
+        p.ws.on("finish", () => { if (active.current === p) handlersRef.current.handleFinish(p); });
+        // During PREVIEW, drive the cursor from the audio position so the two
+        // can't drift. Skipped for the live show (daemon owns the cursor).
+        p.ws.on("audioprocess", () => {
+          if (active.current !== p || !previewPlayingRef.current) return;
+          const cur = p.ws.getCurrentTime?.() || 0;
+          const audioShowTime = (offsetsRef.current[p.index] || 0) + cur;
+          // Report the cue clock, not the audio position: they differ by the
+          // sync offset, so nudging the offset shifts the music against the
+          // cursor (and thus the cues) rather than moving both together.
+          onAudioTimeRef.current?.(audioShowTime - audioOffsetSecRef.current);
+        });
+        // ws.load() returns a Promise that rejects with AbortError when
+        // the instance is destroyed mid-load (StrictMode double-mount,
+        // staged-show swap, etc). Catch it explicitly so it doesn't
+        // surface as an unhandled rejection.
+        return p.ws.load(p.url);
+      })
+      .catch((err) => {
+        if (p.closed || err?.name === 'AbortError') return;
+        // eslint-disable-next-line no-console
+        console.error('MiniWave load failed:', err);
+      });
+    return p;
+  };
+
+  // Latest versions for the wavesurfer events, which are bound only once.
+  const handlersRef = useRef({});
+  handlersRef.current = { activate, handleFinish };
 
   // Position the audio to a cue-clock show-time. In preview the audio leads/
   // trails the cue clock by the show-level sync offset (positive = music ahead
@@ -173,7 +373,7 @@ function MiniWave({
       ? trackAtShowTime(playableTracks, audioSec)
       : null;
     if (!hit) {
-      try { ws.current?.pause(); } catch { /* */ }
+      try { active.current?.ws?.pause(); } catch { /* */ }
       onAudioInactiveRef.current?.();
       return;
     }
@@ -186,124 +386,83 @@ function MiniWave({
       pendingRef.current = { local: hit.localTime, play: resume };
       return;
     }
-    if (resume) { try { ws.current?.play(); } catch { /* */ } }
+    if (resume) playWave(readyWave());
   };
 
+  // Show the active track, taking it over from standby when it is there.
   useEffect(() => {
-    if (!ref.current || ws.current || !activeUrl) return;
-    let cancelled = false;
-    // W6: load wavesurfer.js lazily. It used to be a top-level static
-    // import, which dragged its bundle into the console's first-load JS
-    // even though the mini-waveform only appears once a show WITH audio is
-    // staged. Dynamic import() pushes it into a separate chunk fetched on
-    // demand, keeping the default firing screen lean.
-    import("wavesurfer.js")
-      .then(({ default: WaveSurfer }) => {
-        if (cancelled || !ref.current || ws.current) return;
-        ws.current = WaveSurfer.create({
-          container: ref.current,
-          waveColor: "#5b6470",
-          progressColor: "#608ec4",
-          cursorColor: "transparent",
-          barWidth: 1, barRadius: 1, cursorWidth: 0,
-          height: 28, barGap: 1, normalize: true, interact: false,
-        });
-        ws.current.on("ready", () => {
-          setReady(true);
-          // Apply a seek (and optional resume) queued while this track loaded.
-          const p = pendingRef.current;
-          pendingRef.current = null;
-          if (p) {
-            const dur = ws.current.getDuration?.() || 0;
-            if (dur > 0) {
-              try { ws.current.seekTo(Math.max(0, Math.min(1, p.local / dur))); } catch { /* */ }
-            }
-            if (p.play) { try { ws.current.play(); } catch { /* */ } }
-          }
-        });
-        ws.current.on("error", () => setReady(false));
-        ws.current.on("finish", () => {
-          // Advance to the next track and resume; when the last track ends,
-          // hand the clock back so the rest of the (audio-less) show keeps
-          // advancing.
-          setActiveIdx((i) => {
-            const next = i + 1;
-            if (next < trackCountRef.current) {
-              pendingRef.current = { local: 0, play: true };
-              return next;
-            }
-            onAudioInactiveRef.current?.();
-            return i;
-          });
-        });
-        // During PREVIEW, drive the cursor from the audio position so the two
-        // can't drift. Skipped for the live show (daemon owns the cursor).
-        ws.current.on("audioprocess", () => {
-          if (!ws.current || !previewPlayingRef.current) return;
-          const cur = ws.current.getCurrentTime?.() || 0;
-          const audioShowTime = (offsetsRef.current[activeIdxRef.current] || 0) + cur;
-          // Report the cue clock, not the audio position: they differ by the
-          // sync offset, so nudging the offset shifts the music against the
-          // cursor (and thus the cues) rather than moving both together.
-          onAudioTimeRef.current?.(audioShowTime - audioOffsetSecRef.current);
-        });
-        // ws.load() returns a Promise that rejects with AbortError when
-        // the instance is destroyed mid-load (StrictMode double-mount,
-        // staged-show swap, etc). Catch it explicitly so it doesn't
-        // surface as an unhandled rejection.
-        Promise.resolve()
-          .then(() => ws.current?.load(activeUrl))
-          .catch((err) => {
-            if (err?.name === 'AbortError') return;
-            // eslint-disable-next-line no-console
-            console.error('MiniWave load failed:', err);
-          });
-      })
-      .catch((err) => {
-        if (!cancelled) console.error('wavesurfer import failed:', err);
-      });
+    if (!ref.current || !activeUrl) return;
+    let p = standby.current;
+    if (p && p.index === activeIdx && p.url === activeUrl) standby.current = null;
+    else p = openPlayer(activeIdx);
+    active.current = p;
+    p.el.style.visibility = "visible";
+    if (p.ready) activate(p);
     return () => {
-      cancelled = true;
-      if (ws.current) {
-        try { ws.current.pause(); ws.current.destroy(); } catch { /* */ }
-      }
-      ws.current = null;
+      active.current = null;
+      closePlayer(p);
       setReady(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeUrl]);
+  }, [activeIdx, activeUrl]);
+
+  // Load the next track into standby once the active one has loaded.
+  useEffect(() => {
+    if (!ready || !ref.current) return;
+    const p = standby.current;
+    if (p && p.index === activeIdx + 1 && p.url === nextUrl) return;
+    closePlayer(p);
+    standby.current = nextUrl ? openPlayer(activeIdx + 1) : null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, activeIdx, nextUrl]);
+  useEffect(() => () => {
+    closePlayer(standby.current);
+    standby.current = null;
+    clearInterval(shiftRef.current?.timer);
+  }, []);
+
+  // Live: start the next track at its place on the show clock. Re-aimed when
+  // the operator nudges the offset, like the first song's timer.
+  useEffect(() => {
+    if (!liveAudio) return;
+    const next = activeIdx + 1;
+    const elapsed = liveElapsedMs();
+    if (elapsed === null || next >= starts.length || starts[next] === null) return;
+    const delay = starts[next] * 1000 - audioOffsetSecRef.current * 1000 - elapsed;
+    const timer = setTimeout(() => startNext(next), Math.max(0, delay));
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveAudio, liveStartMs, audioOffsetMs, activeIdx, starts]);
 
   // Play / pause. On the rising edge we position the audio: the live show
-  // starts from the top (its precise timing is owned by the sst scheduler),
+  // starts from the top (its precise timing is owned by the sst scheduler) or
+  // joins at the show clock's position if it is late,
   // while a preview starts/resumes from the current cursor. On pause we leave
-  // the preview position parked (so a scrub or replay resumes from the cursor)
-  // but rewind the live audio to the head as before.
+  // the position parked (so a scrub or replay resumes from the cursor); a live
+  // start always repositions.
   const wasPlayingRef = useRef(false);
   useEffect(() => {
-    if (!ws.current || !ready) return;
-    const was = wasPlayingRef.current;
-    wasPlayingRef.current = playing;
-    try {
-      if (playing && !was) {
-        if (liveAudio) {
-          if (activeIdx !== 0) {
-            pendingRef.current = { local: 0, play: true };
-            setActiveIdx(0);
-          } else {
-            applyLocalSeek(0);
-            ws.current.play();
-          }
-        } else {
-          positionAudioTo(showTimeRef.current, true);
-        }
-      } else if (!playing && was) {
-        ws.current.pause();
-        if (liveAudio) applyLocalSeek(0);
-      } else if (playing && was) {
-        // Same play state across a track switch — make sure it's running.
-        ws.current.play();
-      }
-    } catch { /* */ }
+    const wave = readyWave();
+    if (!playing) {
+      wasPlayingRef.current = false;
+      // Stopped while a track was still loading: don't start it on ready.
+      if (pendingRef.current) pendingRef.current.play = false;
+      try { wave?.pause(); } catch { /* */ }
+      return;
+    }
+    if (!wave || !ready || wasPlayingRef.current) return;
+    wasPlayingRef.current = true;
+    if (!liveAudio) {
+      positionAudioTo(showTimeRef.current, true);
+      return;
+    }
+    const target = liveSpot()?.index ?? activeIdx;
+    if (activeIdx !== target) {
+      pendingRef.current = { live: true };
+      setActiveIdx(target);
+    } else {
+      playLive(wave, activeIdx);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing, ready, liveAudio, activeIdx]);
 
@@ -322,14 +481,15 @@ function MiniWave({
   // audio (the "Play show audio on this device" setting). We keep wavesurfer
   // running so it still drives the timeline cursor / cue previews from the
   // same sst clock -- it's just muted, so the only sound comes from the box.
-  // Re-applied on (re)load since a fresh wavesurfer starts at full volume.
+  // Players that load later pick it up when they become ready.
   useEffect(() => {
-    if (!ws.current || !ready) return;
-    try { ws.current.setMuted(!!muted); } catch { /* */ }
+    for (const p of [active.current, standby.current]) {
+      if (p?.ready) try { p.ws.setMuted(!!muted); } catch { /* */ }
+    }
   }, [muted, ready, activeIdx]);
 
   // Live nudge while playing: when `audioOffsetMs` changes during
-  // playback, seek the active track by the delta so the operator's
+  // playback, shift the active track by the delta so the operator's
   // nudge is audible immediately. Convention: positive offset = music
   // is "ahead" of cues, so an increase in offset means we need to
   // advance the wavesurfer position by that delta.
@@ -344,21 +504,16 @@ function MiniWave({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing, ready, activeIdx]);
   useEffect(() => {
-    if (!ws.current || !ready || !playing) return;
+    const wave = readyWave();
+    if (!wave || !ready || !playing) return;
     const applied = appliedOffsetMsRef.current || 0;
     if (audioOffsetMs === applied) return;
-    const dur = ws.current.getDuration?.() || 0;
-    if (dur <= 0) return;
-    const deltaSec = (audioOffsetMs - applied) / 1000;
-    const newTime = (ws.current.getCurrentTime?.() || 0) + deltaSec;
-    try {
-      ws.current.seekTo(Math.max(0, Math.min(1, newTime / dur)));
-    } catch { /* */ }
+    shiftAudio(wave, (audioOffsetMs - applied) / 1000);
     appliedOffsetMsRef.current = audioOffsetMs;
   }, [audioOffsetMs, ready, playing]);
 
   if (!activeUrl) return null;
-  return <div ref={ref} className="w-40 rounded-sm bg-surface-inset" aria-hidden />;
+  return <div ref={ref} className="relative h-7 w-40 overflow-hidden rounded-sm bg-surface-inset" aria-hidden />;
 }
 
 // Live audio sync scrubber. One number for the whole show: positive =
@@ -927,6 +1082,8 @@ export default function ShowControl({
             audioTracks={audioTracks}
             previewPlaying={isPlaying}
             liveAudio={audioIsPlaying}
+            liveStartMs={stateData.fw_state?.sst > 0 ? stateData.fw_state.sst : null}
+            cued={!canScrub}
             audioOffsetMs={workingOffsetMs}
             muted={liveMuted}
             showTime={timeCursor}

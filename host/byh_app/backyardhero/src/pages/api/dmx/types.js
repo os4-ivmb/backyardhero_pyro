@@ -1,5 +1,6 @@
 import { getRepo } from "@/data";
 import { deviceTypeId, validateDeviceType } from "@/util/dmx";
+import { sourcesProblem } from "@/util/dmxSources";
 
 /**
  * GET    /api/dmx/types        → every DMX device type
@@ -18,7 +19,8 @@ export default async function handler(req, res) {
     if (req.method === 'GET') return res.status(200).json(await repo.dmxTypes.list());
 
     if (req.method === 'PUT') {
-      const problem = validateDeviceType(req.body);
+      const problem = validateDeviceType(req.body)
+        || req.body.modes.map((m) => sourcesProblem(m.sources)).find(Boolean);
       if (problem) return res.status(400).json({ error: problem });
       const type = {
         ...req.body, manufacturer: req.body.manufacturer.trim(), model: req.body.model.trim(),

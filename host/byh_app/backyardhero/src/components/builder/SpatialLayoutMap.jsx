@@ -15,6 +15,7 @@ import {
 import useAppStore from "@/store/useAppStore";
 import { Button, IconButton, cn } from "@/design";
 import { AUDIENCE_KEY, offsetFrom, pointAt, validPoint } from "@/util/simulation/audience";
+import { lightReceivers } from "@/util/simulation/lights";
 import AddressSearch from "./AddressSearch";
 
 // NFPA-1123 / Display Fireworks Operator's Handbook rule of thumb:
@@ -164,6 +165,8 @@ function fitPositionsToBounds(bounds, receiverKeys, center) {
 const SpatialLayoutMap = ({
   receivers,
   items,
+  // The show's receivers, for the ones that run lights and so have no cues.
+  showReceivers,
   receiverLocations,
   setReceiverLocations,
   onSaveLocations,
@@ -195,9 +198,13 @@ const SpatialLayoutMap = ({
 
   // Receivers that actually have items assigned — we don't litter the
   // map with cards for empty receivers.
+  const lights = useMemo(
+    () => new Map(lightReceivers(showReceivers).map((e) => [String(e.id), e.fixtures.length])),
+    [showReceivers]
+  );
   const activeReceivers = useMemo(() => {
-    const keys = Object.keys(receivers || {});
-    return keys.filter((receiverKey) => {
+    const keys = Object.keys(receivers || {}).filter((k) => !lights.has(k));
+    return [...keys.filter((receiverKey) => {
       const receiver = receivers[receiverKey];
       if (!receiver || !receiver.cues) return false;
       return items.some((item) =>
@@ -206,13 +213,18 @@ const SpatialLayoutMap = ({
             item.zone === zone && targets.includes(cueNumber(item))
         )
       );
-    });
-  }, [receivers, items]);
+    }), ...lights.keys()];
+  }, [receivers, items, lights]);
 
-  // Per-receiver assigned-item count (shown as the red badge on each pin).
+  // Per-receiver assigned-item count (shown as the red badge on each pin), or
+  // how many lights it runs.
   const itemCounts = useMemo(() => {
     const out = {};
     for (const k of activeReceivers) {
+      if (lights.has(k)) {
+        out[k] = lights.get(k);
+        continue;
+      }
       const receiver = receivers[k];
       out[k] = items.filter((item) =>
         Object.entries(receiver.cues || {}).some(
@@ -222,7 +234,7 @@ const SpatialLayoutMap = ({
       ).length;
     }
     return out;
-  }, [activeReceivers, receivers, items]);
+  }, [activeReceivers, receivers, items, lights]);
 
   // Resolve the current map center/zoom. Preference order:
   //   1. Per-show meta the operator has already picked.
@@ -402,6 +414,7 @@ const SpatialLayoutMap = ({
         key: k,
         label: k,
         badge: itemCounts[k] || 0,
+        rings: !lights.has(k),
         position: receiverLocations?.[k] || null,
       }))
       .filter((m) => m.position && Number.isFinite(m.position.lat))
@@ -410,7 +423,7 @@ const SpatialLayoutMap = ({
         const { x, z } = offsetFrom(m.position, audience);
         return { ...m, bearing: Math.round((Math.atan2(x, -z) * 180) / Math.PI) };
       });
-  }, [activeReceivers, itemCounts, receiverLocations, audience]);
+  }, [activeReceivers, itemCounts, receiverLocations, audience, lights]);
 
   const placeAudience = () => {
     const map = mapRef.current;
@@ -661,7 +674,7 @@ const SpatialLayoutMap = ({
               <div className="absolute bottom-2 left-2 z-10 flex max-w-[70%] items-center gap-2 rounded-md bg-surface-base/85 px-2 py-1 text-xs text-fg-secondary print:hidden">
                 <span>
                   {activeReceivers.length === 0
-                    ? "Receivers appear here once they have cues."
+                    ? "Receivers appear here once they have cues or lights."
                     : nearest
                     ? `Receivers face the audience. The closest is ${nearest.label}, ${Math.round(nearest.ft)} ft away.`
                     : "Drag receivers to their rack positions."}

@@ -12,6 +12,8 @@ import {
   CHANNEL_ROLES, COLOR_PARTS, DEVICE_KINDS, ENDING_LABELS, GROUP_TYPES, channelText, deviceTypeId, endings,
   groupChannels, homeBytes, homeDegrees, newId, roleLabel, suggestGroups, toByte, typeName, validateDeviceType,
 } from "@/util/dmx";
+import { lightsUp, sourcesProblem } from "@/util/dmxSources";
+import PreviewParts from "./PreviewParts";
 import ShareLight from "./ShareLight";
 
 const smallInput = "h-8 max-sm:h-10 max-sm:text-base w-full min-w-0 rounded-sm bg-surface-inset border border-border px-2 text-sm text-fg-primary focus:border-accent";
@@ -243,7 +245,7 @@ const emptyGroup = (type) => ({
   custom: { channels: [] },
 }[type]);
 
-function GroupCard({ group, mode, open, onToggle, onChange, onChannels, onRemove }) {
+function GroupCard({ group, type, mode, open, onToggle, onChange, onChannels, onSources, onRemove }) {
   return (
     <div className="rounded border border-border bg-surface-2">
       <div className="flex items-center gap-2 px-3 py-2">
@@ -275,6 +277,7 @@ function GroupCard({ group, mode, open, onToggle, onChange, onChannels, onRemove
           <p className="text-xs text-fg-muted">
             Afterwards: {endings(group).map((e) => ENDING_LABELS[e].toLowerCase()).join(" or ")}.
           </p>
+          {lightsUp(mode, group) ? <PreviewParts group={group} type={type} mode={mode} onChange={onSources} /> : null}
         </div>
       ) : null}
     </div>
@@ -339,7 +342,8 @@ export default function DeviceTypeEditor({ isOpen, type, imported = null, onClos
   const suggest = async () => {
     if (mode.groups.length && !(await asyncConfirm(
       "Replace these groups with new suggestions? Looks already using this light may need choosing again."))) return;
-    setMode({ groups: suggestGroups(mode.channels) });
+    // New groups get new IDs, so the preview works its parts out again too.
+    setMode({ groups: suggestGroups(mode.channels), sources: undefined });
     setOpenGroup(null);
   };
 
@@ -350,7 +354,8 @@ export default function DeviceTypeEditor({ isOpen, type, imported = null, onClos
   };
 
   const save = async () => {
-    const problem = validateDeviceType(draft);
+    const drawn = draft.modes.map((m) => [m.name, sourcesProblem(m.sources)]).find(([, p]) => p);
+    const problem = validateDeviceType(draft) || (drawn && `${drawn[0]}, ${drawn[1]}`);
     if (problem) { setError(problem); return; }
     // A maker and model can only be listed once.
     const listed = !draft.id && dmxTypes?.[deviceTypeId(draft)];
@@ -533,10 +538,14 @@ export default function DeviceTypeEditor({ isOpen, type, imported = null, onClos
               <button type="button" className={linkButton} onClick={suggest}>Suggest groups</button>
             </div>
             {mode.groups.map((g) => (
-              <GroupCard key={g.id} group={g} mode={mode} open={openGroup === g.id}
+              <GroupCard key={g.id} group={g} type={draft} mode={mode} open={openGroup === g.id}
                 onToggle={() => setOpenGroup(openGroup === g.id ? null : g.id)}
                 onChange={(next) => setGroup(g.id, next)} onChannels={(channels) => setMode({ channels })}
-                onRemove={() => setMode({ groups: mode.groups.filter((x) => x.id !== g.id) })} />
+                onSources={(sources) => setMode({ sources })}
+                onRemove={() => setMode({
+                  groups: mode.groups.filter((x) => x.id !== g.id),
+                  ...(mode.sources && { sources: mode.sources.filter((s) => s.color !== g.id && s.level !== g.id) }),
+                })} />
             ))}
             {!mode.groups.length ? (
               <p className="text-sm text-fg-muted">

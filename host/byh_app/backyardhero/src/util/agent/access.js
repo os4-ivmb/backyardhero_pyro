@@ -1,5 +1,4 @@
-// Off until the operator turns it on in Settings. Stored with the other
-// operator settings in systemcfg.user.json.
+// Display-only mirror for the show picker. Authorization lives in the connection registry.
 export const agentAccess = (config) => config?.system?.agent_access === true;
 
 export const withAgentAccess = (config, on) => ({

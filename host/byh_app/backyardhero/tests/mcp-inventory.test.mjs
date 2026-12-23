@@ -122,6 +122,17 @@ test("manual → draft with missing rest → correction → local type, with sta
   assert.equal(type.modes[0].channels[0].rest, 0);
   assert.equal(type.revision, revision(store.types()[0]));
   assert.equal(call("change_status", { change_id: queued.change_id }).items[0].status, "applied");
+  // The agent hears how BYH will draw the light, then corrects only that.
+  assert.match(queued.items[0].guidance.join(" "), /1CH will show in the 3D preview as Light output \(wash 45°, lit by Light output\)/);
+  const looks = call("dmx_propose", { manufacturer: "Acme", model: "Lamp", kind: "dimmer", id: type.id,
+    expected_revision: type.revision, modes: [{ name: "1CH", preview_parts: [
+      { name: "Bulb", pattern: "spot", angle: 20, level: "Light output" }] }] });
+  assert.equal(looks.items[0].guidance, undefined);
+  assert.throws(() => decide(open(looks), "edit_rest", { channel: 1, mode: "1CH", rest: 0 }), /Only an unknown/);
+  decide(open(looks));
+  const [drawn] = store.types();
+  assert.deepEqual(drawn.modes[0].sources.map(s => [s.name, s.pattern, s.angle]), [["Bulb", "spot", 20]]);
+  assert.deepEqual(drawn.modes[0].channels, type.modes[0].channels);
 });
 
 test("pack research prompts reach the caller while the review keeps evidence separate from saved inventory", t => {

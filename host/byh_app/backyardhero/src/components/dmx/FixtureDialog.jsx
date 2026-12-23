@@ -3,19 +3,21 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Button, Field, Modal, inputClass, selectClass } from "@/design";
 import useAppStore from "@/store/useAppStore";
 import {
-  addressProblem, findMode, firstFreeAddress, newId, showCopy, spanText, typeName, typeOutdated,
+  addressProblem, findMode, firstFreeAddress, newId, showCopy, sortedFixtures, spanText, typeName, typeOutdated,
 } from "@/util/dmx";
 import DeviceTypeFlow from "./DeviceTypeFlow";
+import LightPlacement from "./LightPlacement";
 
 const NEW_TYPE = "__new";
 const FROM_LIBRARY = "__library";
 
 /** Add or edit one light. `fixtures` are all the lights on the receiver with
  *  their device types filled in, and `takenIds` any other IDs to avoid.
- *  `onSave(fixture, alsoReceiver)`. */
+ *  `onSave(fixture, alsoReceiver)`. `placement` adds where it stands in the 3D
+ *  preview, which belongs to a show. */
 export default function FixtureDialog({
   isOpen, receiverLabel, fixtures = [], fixture = null, address = null,
-  offerReceiver = false, takenIds = [], onSave, onRemove, onClose, layer = 0,
+  offerReceiver = false, placement = false, takenIds = [], onSave, onRemove, onClose, layer = 0,
 }) {
   const { dmxTypes, fetchDmxTypes } = useAppStore();
   const [typeId, setTypeId] = useState("");
@@ -24,6 +26,7 @@ export default function FixtureDialog({
   const [start, setStart] = useState("");
   const [alsoReceiver, setAlsoReceiver] = useState(true);
   const [refresh, setRefresh] = useState(false);
+  const [place, setPlace] = useState(undefined);
   const [typeFlow, setTypeFlow] = useState(null); // see DeviceTypeFlow
 
   useEffect(() => { if (isOpen) fetchDmxTypes(); }, [isOpen, fetchDmxTypes]);
@@ -35,6 +38,7 @@ export default function FixtureDialog({
     setStart(String(fixture?.address ?? address ?? ""));
     setAlsoReceiver(true);
     setRefresh(false);
+    setPlace(fixture?.place);
     setTypeFlow(null);
   }, [isOpen, fixture, address]);
 
@@ -76,12 +80,17 @@ export default function FixtureDialog({
   const sameType = fixture?.type && fixture.type.id === typeId && fixture.type.mode.name === modeName;
   const outdated = sameType && typeOutdated(fixture, dmxTypes);
 
+  const nextType = sameType && !refresh ? fixture.type : mode ? showCopy(type, modeName) : null;
+  // Unplaced lights stand in a row by address, as the preview draws them.
+  const row = sortedFixtures([...fixtures.filter((f) => f.id !== fixture?.id), { id: null, address: at }]);
+
   const save = () => onSave({
     id: fixture?.id ?? newId("f", [...fixtures.map((f) => f.id), ...takenIds]),
     name: name.trim(),
     address: at,
-    type: sameType && !refresh ? fixture.type : showCopy(type, modeName),
+    type: nextType,
     uid: fixture?.uid ?? null,
+    ...(placement && place && { place }),
   }, offerReceiver && alsoReceiver);
 
   return (
@@ -152,6 +161,11 @@ export default function FixtureDialog({
               {refresh ? "The current version will be used when you save." : "This device type has changed since the light was added."}
               {!refresh ? <Button size="sm" onClick={() => setRefresh(true)}>Use the current version</Button> : null}
             </div>
+          ) : null}
+          {placement && nextType && nextType.kind !== "fogger" ? (
+            <LightPlacement key={`${fixture?.id ?? "new"} ${typeId} ${modeName}`} types={dmxTypes}
+              fixture={{ ...fixture, address: at, type: nextType }} index={row.findIndex((f) => f.id === null)}
+              count={row.length} place={place} onChange={setPlace} />
           ) : null}
           {offerReceiver ? (
             <label className="flex items-center gap-2 text-sm text-fg-secondary">

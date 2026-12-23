@@ -10,6 +10,8 @@ __pycache__/
 # default_location). Written by the UI / install script, layered on top of
 # the git-tracked host/config/systemcfg.json at read time. Never committed.
 host/config/systemcfg.user.json
+host/config/agent-connections.sqlite*
+host/config/agent-manager.key
 
 host/data/log/*
 host/data/backyardhero.db

@@ -1,171 +1,240 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import axios from "axios";
-import { MdCheck, MdContentCopy } from "react-icons/md";
-
+import { MdAdd, MdChevronRight, MdOutlineSmartToy } from "react-icons/md";
 import useAppStore from "@/store/useAppStore";
-import { Button, SegmentedControl, Toggle, cn } from "@/design";
-import { agentAccess, withAgentAccess } from "@/util/agent/access";
+import { Button, Field, Modal, Toggle, inputClass } from "@/design";
+import { withAgentAccess } from "@/util/agent/access";
+import { clients, needsInventory, permissions } from "@/util/agent/permissions";
+import { AgentSetup, CopyValue, OpenSetup } from "./AgentSetup";
 
-const CLIENTS = [
-  { value: "claudeCode", label: "Claude Code" },
-  { value: "codex", label: "Codex" },
-];
+// Keep the host unlock in memory while navigating between local tabs. Never
+// persist management credentials with the app store, browser storage or URL.
+let unlocked = "";
+
+const risk = "Any program on this computer can use all MCP tools without a key, even if a connection is paused or revoked. You still review proposals before saving.";
+const confirmations = {
+  open: ["Turn off authentication?", risk, "Turn off authentication"],
+  revoke: ["Revoke access?", "The key stops working immediately. Remove the server from the client’s settings if you no longer need it.", "Revoke access"],
+  rotate: ["Replace the access key?", "The old key stops working immediately. Manually configured clients will need the new key.", "Replace key"],
+};
+
+function Editor({ row, onSave, saving, desktop, back }) {
+  const [name, setName] = useState(row.name);
+  const [scopes, setScopes] = useState(row.scopes);
+  function select(scope, checked) {
+    const next = new Set(scopes);
+    if (checked) {
+      next.add(scope);
+      if (needsInventory.includes(scope)) next.add("inventory");
+    } else {
+      next.delete(scope);
+      if (scope === "inventory") needsInventory.forEach(key => next.delete(key));
+    }
+    setScopes([...next]);
+  }
+  return (
+    <form className="space-y-4" onSubmit={e => {
+      e.preventDefault();
+      if (!saving && name.trim() && scopes.length) onSave({ name: name.trim(), scopes });
+    }}>
+      <Field label="Connection name" htmlFor="agent-name">
+        <input id="agent-name" className={inputClass} value={name} required maxLength={60} autoFocus
+          onChange={e => setName(e.target.value)} />
+      </Field>
+      <fieldset className="space-y-2">
+        <legend className="mb-1 text-sm font-semibold text-fg-primary">Permissions</legend>
+        {Object.entries(permissions).map(([key, label]) => (
+          <label key={key} className="flex cursor-pointer items-center gap-2 text-sm text-fg-secondary">
+            <input type="checkbox" className="size-4 accent-accent" checked={scopes.includes(key)}
+              onChange={e => select(key, e.target.checked)} />{label}
+          </label>
+        ))}
+        <p className="text-xs text-fg-muted">Proposals require inventory access. You review changes in Backyard Hero. MCP cannot arm or fire devices.</p>
+      </fieldset>
+      {!row.id && desktop && row.client !== "other" && <p className="text-xs text-fg-secondary">
+        {row.client === "claudeDesktop" ? "Backyard Hero will add a server to your Claude Desktop configuration." :
+          "Backyard Hero will run the client’s MCP setup command for your user account."}
+      </p>}
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="ghost" disabled={saving} onClick={back}>{row.id ? "Cancel" : "Back"}</Button>
+        <Button type="submit" variant="primary" loading={saving} disabled={!name.trim() || !scopes.length}>
+          {row.id ? "Save changes" : "Connect"}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function status(row) {
+  if (row.paused) return "Paused";
+  if (!row.last_used) return "Waiting for first use";
+  const minutes = Math.floor((Date.now() - row.last_used) / 60000);
+  if (minutes < 1) return "Last used just now";
+  if (minutes < 60) return "Last used " + minutes + " min ago";
+  return "Last used " + new Date(row.last_used).toLocaleString();
+}
 
 export default function AgentSettings() {
-  const systemConfig = useAppStore((s) => s.systemConfig);
-  const saveSystemConfig = useAppStore((s) => s.saveSystemConfig);
-  const enabled = agentAccess(systemConfig);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState(null);
-
-  const onToggle = async (on) => {
-    setSaving(true);
-    setError(null);
-    try {
-      await saveSystemConfig(withAgentAccess(systemConfig, on));
-    } catch (e) {
-      setError(e?.response?.data?.error || "The setting could not be saved. Try again.");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <Toggle
-        id="agent-access"
-        checked={enabled}
-        onChange={onToggle}
-        disabled={saving || !systemConfig?.caps}
-        label="Allow agents to connect (MCP)"
-        description="Local agents can read inventory and receiver details and may share them with their AI provider. You review proposed changes in Backyard Hero before saving."
-      />
-      {error ? <p role="alert" className="text-sm text-danger-fg">{error}</p> : null}
-      {enabled ? <Connect /> : null}
-    </div>
-  );
-}
-
-function CopyValue({ value, label, name, prominent = false }) {
-  const text = useRef(null);
-  const [status, setStatus] = useState("idle");
-
-  useEffect(() => {
-    if (status !== "copied") return;
-    const timer = setTimeout(() => setStatus("idle"), 2200);
-    return () => clearTimeout(timer);
-  }, [status]);
-
-  const copy = async () => {
-    setStatus("copying");
-    try {
-      await navigator.clipboard.writeText(value);
-      setStatus("copied");
-    } catch {
-      if (!text.current) return;
-      window.getSelection()?.selectAllChildren(text.current);
-      setStatus("manual");
-    }
-  };
-
-  return (
-    <div className={cn("flex min-w-0 flex-wrap items-center gap-2 rounded-sm border bg-surface-inset p-2",
-      prominent ? "border-accent/60" : "border-border")}>
-      <pre ref={text} tabIndex={0} aria-label={name}
-        className={cn("min-w-0 flex-1 basis-56 select-text whitespace-pre-wrap px-1 font-mono [overflow-wrap:anywhere]",
-          prominent ? "text-base font-semibold text-fg-primary" : "text-sm text-fg-primary")}>{value}</pre>
-      <Button type="button" size="sm" variant={prominent ? "primary" : "outline"} className="ml-auto"
-        loading={status === "copying"} onClick={copy}
-        leading={status === "copied" ? <MdCheck aria-hidden /> : <MdContentCopy aria-hidden />}>
-        {status === "copied" ? "Copied" : `Copy ${label}`}
-      </Button>
-      <span role="status" className={status === "manual" ? "basis-full text-xs text-warn-fg" : "sr-only"}>
-        {status === "manual" ? "Copy the selected text using your device’s Copy action." : status === "copied" ? `${name} copied.` : ""}
-      </span>
-    </div>
-  );
-}
-
-function Connect() {
   const [info, setInfo] = useState(null);
-  const [failed, setFailed] = useState(false);
-  const [ready, setReady] = useState(null);
-  const [attempt, setAttempt] = useState(0);
-  const [client, setClient] = useState(CLIENTS[0].value);
+  const [state, setState] = useState(null);
+  const [dialog, setDialog] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const managerKey = useRef(unlocked);
+  const sequence = useRef(0);
+  const desktop = typeof window !== "undefined" && Boolean(window.byhDesktop?.agents);
+
+  const request = useCallback(async (op, quiet = false) => {
+    const seq = ++sequence.current;
+    if (!quiet) { setBusy(true); setError(""); }
+    try {
+      const result = desktop ? await window.byhDesktop.agents(op) :
+        (await axios.post("/api/agent/connections", op, {
+          headers: { Authorization: "Bearer " + managerKey.current },
+        })).data;
+      if (seq !== sequence.current) return;
+      if (result.error) { setError(result.error); return; }
+      const { connections, enabled, required } = result;
+      setState({ connections, enabled, required });
+      if (!desktop) unlocked = managerKey.current;
+      if (op.action === "access") {
+        useAppStore.setState(s => ({ systemConfig: withAgentAccess(s.systemConfig, enabled) }));
+      }
+      return result;
+    } catch (e) {
+      if (!desktop && e.response?.status === 403) { unlocked = ""; setState(null); }
+      if (seq === sequence.current) setError(e.response?.data?.error || "Couldn’t update agent access. Check that Backyard Hero is running.");
+    } finally {
+      if (!quiet && seq === sequence.current) setBusy(false);
+    }
+  }, [desktop]);
 
   useEffect(() => {
     const controller = new AbortController();
     axios.get("/api/agent/connect", { signal: controller.signal })
-      .then(({ data }) => { if (!controller.signal.aborted) setInfo(data ?? {}); })
-      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
+      .then(({ data }) => { setInfo(data); if (desktop || (data.canManage && unlocked)) request({ action: "list" }); })
+      .catch(() => { if (!controller.signal.aborted) setError("Couldn’t load connection details."); });
     return () => controller.abort();
-  }, [attempt]);
+  }, [desktop, request]);
 
-  // Check that the local server really accepts MCP after the setting saves.
-  // Docker's LAN UI shows a different, host-only URL. Never probe that from
-  // a browser on another device or send a cross-origin request.
+  const step = dialog?.step;
+  const row = state?.connections.find(c => c.id === dialog?.id) || dialog?.draft;
+  const waiting = step === "setup" && row && !row.last_used;
   useEffect(() => {
-    if (info?.url !== window.location.origin + "/api/mcp") return;
-    const controller = new AbortController();
-    setReady(null);
-    axios.post("/api/mcp", { jsonrpc: "2.0", id: 1, method: "ping" }, {
-      headers: { Accept: "application/json, text/event-stream" },
-      signal: controller.signal, timeout: 15000,
-    })
-      .then(({ data }) => {
-        if (!controller.signal.aborted) setReady(data?.jsonrpc === "2.0" && data.id === 1 && !!data.result);
-      })
-      .catch(() => { if (!controller.signal.aborted) setReady(false); });
-    return () => controller.abort();
-  }, [info?.url, attempt]);
+    if (!state || busy || (step && !waiting)) return;
+    const timer = setInterval(() => request({ action: "list" }, true), waiting ? 2000 : 30000);
+    return () => clearInterval(timer);
+  }, [Boolean(state), step, busy, waiting, request]);
 
-  if (failed) return (
-    <div className="flex flex-wrap items-center gap-2">
-      <p role="alert" className="text-sm text-danger-fg">Couldn’t load connection details.</p>
-      <Button type="button" size="sm" onClick={() => { setFailed(false); setAttempt(n => n + 1); }}>Retry</Button>
-    </div>
-  );
-  if (!info) return <p role="status" className="text-sm text-fg-secondary">Loading connection details…</p>;
-  if (!info.url) return (
-    <p className="text-sm text-fg-secondary">
-      MCP is only available on the computer running Backyard Hero. Open Settings there using the local address.
-    </p>
+  const alert = error && <p role="alert" className="text-sm text-danger-fg">{error}</p>;
+  if (!info) return alert || <p role="status">Loading agent settings…</p>;
+  if (!desktop && (info.desktop || !info.canManage)) {
+    const onHost = ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+    return <p className="text-sm text-fg-secondary">
+      {info.desktop ? "Manage agents in the main Backyard Hero desktop window." :
+        info.relay && onHost ? <>Open <a className="text-accent underline" href="http://127.0.0.1:1777/">the local Docker UI</a> and go to Settings → AI agents.</> :
+          "Open Settings on the computer running Backyard Hero using its local address."}
+    </p>;
+  }
+  if (!state) return (
+    <form className="flex max-w-md flex-col gap-3" onSubmit={e => {
+      e.preventDefault();
+      if (!desktop) managerKey.current = e.target.elements.secret.value.trim();
+      request({ action: "list" });
+    }}>
+      {info.managerFile && <div className="space-y-2 text-sm text-fg-secondary">
+        <p>Unlock agent settings for this page. This key stays on the host. Give agents their own keys after connecting.</p>
+        {info.relay ? <>
+          <p>Run this in a terminal on the Docker host and paste its output below.</p>
+          <CopyValue name="Read host management key" label="command" value="docker exec firework-system cat /config/agent-manager.key" />
+          <p className="text-xs text-fg-muted">Inside a dev container, use <code>cat /config/agent-manager.key</code> instead.</p>
+        </> : <p className="break-all">Copy the key from <code>{info.managerFile}</code>.</p>}
+      </div>}
+      {!desktop && <Field label="Host management key" htmlFor="agent-manager" hint={!info.managerFile && "Use the BYH_MCP_ADMIN_TOKEN set on this host."}>
+        <input type="password" id="agent-manager" name="secret" autoComplete="off" required className={inputClass} />
+      </Field>}
+      {alert}
+      <Button type="submit" loading={busy} className="self-start">{desktop ? "Load settings" : "Unlock settings"}</Button>
+    </form>
   );
 
+  const show = (step, id, extra) => { setError(""); setDialog(step ? { step, id, ...extra } : null); };
+  const close = () => { if (!busy) show(null); };
+  const run = async op => {
+    const result = await request(op);
+    if (result) show(result.id ? "setup" : null, result.id, { result });
+  };
+  const confirm = confirmations[step];
+  const titles = { choose: "Connect an agent", edit: row?.id ? "Edit permissions" : row?.client === "other" ? "Connect an MCP client" : "Connect " + clients[row?.client],
+    manage: row?.name, setup: row?.last_used ? "Connection verified" : "Set up " + row?.name };
+  const { enabled, required, connections } = state;
   return (
-    <div className="min-w-0 space-y-4 border-t border-border-subtle pt-4">
-      <div className="space-y-2">
-        <h3 className="flex flex-wrap items-baseline gap-x-2 text-sm font-semibold text-fg-primary">
-          Local MCP URL <span className="text-xs font-normal text-fg-secondary">Streamable HTTP</span>
-          {ready && <span role="status" className="text-xs text-ok-fg">Server ready</span>}
-        </h3>
-        <CopyValue name="Local MCP URL" label="URL" value={info.url} prominent />
-        {ready === false ? (
-          <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-warn-fg">
-            The MCP server didn’t respond.
-            <Button type="button" size="sm" onClick={() => setAttempt(n => n + 1)}>Check again</Button>
+    <div className="min-w-0 space-y-4 text-sm text-fg-secondary">
+      <Toggle id="agent-access" checked={enabled} disabled={busy}
+        label="Allow agents to connect (MCP)" onChange={enabled => run({ action: "access", enabled })}
+        description="Allow local agents to read inventory, receiver details and saved shows, including archived shows. They may share names, cue timing, relative layouts and item usage with their AI provider. You review proposed changes in Backyard Hero before saving." />
+      <Toggle id="agent-auth" checked={required} disabled={busy} label="Require authentication"
+        description="Only allow clients with a valid key. Each connection has its own permissions."
+        onChange={required => required ? run({ action: "authentication", required }) : show("open")} />
+      {!required && <div className="space-y-3 rounded-md border border-warn/50 bg-warn/10 p-3">
+        <p className="text-warn-fg"><strong>Authentication is off. </strong>{enabled ? risk : "Any local program can use all tools when you turn access on."}</p>
+        {enabled && <OpenSetup info={info} />}
+      </div>}
+      {!dialog && alert}
+      <div className="space-y-3 border-t border-border-subtle pt-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="font-semibold text-fg-primary">Authorized agents</h3>
+          <Button size="sm" variant="primary" leading={<MdAdd />} disabled={!enabled || busy} onClick={() => show("choose")}>Connect an agent</Button>
+        </div>
+        {!enabled && <p className="text-xs text-fg-muted">Access is off for all agents. Existing keys are saved.</p>}
+        {enabled && !connections.length && <p className="text-sm text-fg-muted">No agents paired yet. Connect one to choose what it can read and propose.</p>}
+        {connections.map(c => (
+          <div className="flex items-center gap-3 rounded-md border border-border p-3" key={c.id}>
+            <MdOutlineSmartToy className="size-5 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-medium text-fg-primary">{c.name}</p>
+              <p className="text-xs text-fg-muted">{status(c)} · {c.scopes.length} {c.scopes.length === 1 ? "permission" : "permissions"}</p>
+            </div>
+            <Button size="sm" disabled={busy} onClick={() => show("manage", c.id)}>Manage</Button>
           </div>
-        ) : (
-          <p className="text-sm text-fg-secondary">Paste this URL into your agent’s MCP settings or use the command below.</p>
-        )}
+        ))}
       </div>
-      <div className="space-y-2">
-        <SegmentedControl label="Terminal client" value={client} options={CLIENTS} onChange={setClient}
-          className="max-w-full [&>button]:px-3" />
-        <CopyValue key={client} name={`${CLIENTS.find(c => c.value === client).label} command`}
-          label="command" value={info[client]} />
-        <p className="text-sm text-fg-secondary">Run once in a terminal, then start a new session. Keep Backyard Hero open while using your agent.</p>
-      </div>
-      {info.bundled && !info.temporary && info.json && (
-        <details className="space-y-2 border-t border-border-subtle pt-3">
-          <summary className="cursor-pointer text-sm font-medium text-fg-secondary hover:text-fg-primary">Claude Desktop setup</summary>
-          <p className="text-sm text-fg-secondary">
-            In Claude Desktop, open Settings → Developer → Edit Config. If you already have an <code>mcpServers</code> section,
-            add just the <code>backyard-hero</code> entry. Otherwise paste the full JSON. Save and restart Claude Desktop.
-          </p>
-          <CopyValue name="Claude Desktop configuration" label="JSON" value={info.json} />
-        </details>
-      )}
+      <Modal isOpen={!!dialog} title={confirm?.[0] || titles[step]} size="lg" layer={1} onClose={close}
+        dismissOnBackdrop={!busy && step !== "setup"} dismissOnEscape={!busy}>
+        {step === "choose" && <div className="space-y-2">{Object.entries(clients).map(([client, label]) => (
+          <button key={client} type="button" className="flex w-full items-center justify-between rounded-md border border-border p-3 text-fg-primary hover:bg-surface-3"
+            onClick={() => show("edit", null, { draft: { client, name: label, scopes: ["inventory", "shows", "drafts"] } })}>
+            {label}<MdChevronRight className="size-5" />
+          </button>
+        ))}</div>}
+        {step === "edit" && row && <Editor row={row} saving={busy} desktop={desktop}
+          back={() => row.id ? show("manage", row.id) : show("choose")}
+          onSave={values => run(row.id ? { action: "edit", id: row.id, ...values } : { action: "create", client: row.client, ...values })} />}
+        {step === "manage" && row && <div className="space-y-4">
+          <p>{clients[row.client]} · {status(row)}</p>
+          <ul className="list-disc space-y-1 pl-5">{row.scopes.map(scope => <li key={scope}>{permissions[scope]}</li>)}</ul>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={busy} onClick={() => show("edit", row.id)}>Edit permissions</Button>
+            <Button size="sm" disabled={busy} onClick={() => run({ action: "pause", id: row.id, paused: !row.paused })}>{row.paused ? "Resume" : "Pause"}</Button>
+            <Button size="sm" disabled={busy || row.paused || !enabled} onClick={() => show("rotate", row.id)}>Replace key</Button>
+            <Button size="sm" variant="danger" disabled={busy} onClick={() => show("revoke", row.id)}>Revoke</Button>
+          </div>
+        </div>}
+        {confirm && <div className="space-y-4">
+          <p>{row && <strong>{row.name}. </strong>}{confirm[1]}</p>
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button disabled={busy} variant="ghost" onClick={close}>Cancel</Button>
+            <Button loading={busy} variant="danger" onClick={() => run(step === "open" ?
+              { action: "authentication", required: false } : { action: step, id: row.id })}>{confirm[2]}</Button>
+          </div>
+        </div>}
+        {step === "setup" && !row && <p role="status">This connection was revoked.</p>}
+        {step === "setup" && row && <>
+          <AgentSetup connection={row} result={dialog.result} info={info} />
+          <div className="mt-4 flex justify-end"><Button variant="primary" onClick={close}>Done</Button></div>
+        </>}
+        {dialog && alert}
+      </Modal>
     </div>
   );
 }

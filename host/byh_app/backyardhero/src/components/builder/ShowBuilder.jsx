@@ -42,12 +42,17 @@ import ControlDialog from "./ControlDialog";
 import { ITEM_TYPE_CONTROL, cueNumber } from "@/util/control";
 import { describeReceiverChange, removeShowReceiver, withPlacementIds } from "@/util/showEdits";
 import { AddInventoryForm } from "../inventory/InventoryManager";
-import { inventoryDelay, isSingleShot, singleShotOptions, singleShotTypes } from "@/util/singleShot";
+import { inventoryDelay, singleShotOptions, singleShotTypes } from "@/util/singleShot";
+import {
+  hasRecordedExtraDelay, hydrateShowCue, inventoryTimingChanges, keepPlacedTiming,
+  rackTiming, shellLineTiming, withDefaultShellDuration,
+} from "@/util/showInventoryTiming";
+import InventoryTimingNotice from "./InventoryTimingNotice";
 import { SegmentsBadge } from "../inventory/InventoryList";
 import { computeShowWarnings } from "@/util/showWarnings";
 import useStateFields from "@/store/useStateFields";
 import {
-  getSegments, segmentLabel, segmentCueName, applySegmentToCue,
+  getSegments, segmentLabel, segmentCueName, applySegmentToCue, toInventoryById,
 } from "@/util/segments";
 import {
   SHOW_TYPE_MANUAL_SEQUENCE,
@@ -175,15 +180,6 @@ const SECTION_SELECT_TOOLTIP =
   "so each section fires on its own cue. Pick \"Entire Piece\" when you light the cake as one item from a single cue. " +
   "Each section uses its own duration and colour, and Show Details warns about any leftover sections.";
 
-// `stepLabel` (e.g. "step 3") switches the copy to manual-sequence wording and
-// hides the timeline-only start time.
-// Give single shots and aerial shells without a duration a 1s timeline span.
-const DEFAULT_AERIAL_SHELL_DURATION_SEC = 1;
-const withDefaultShellDuration = (cue) =>
-  cue && (cue.type === "AERIAL_SHELL" || isSingleShot(cue.type)) && !(Number(cue.duration) > 0)
-    ? { ...cue, duration: DEFAULT_AERIAL_SHELL_DURATION_SEC }
-    : cue;
-
 // A pack shell's entry (colors / description) from an aerial shell inventory
 // item's metadata.pack_shell_data, or null.
 const packShellOf = (item, shellNumber) => {
@@ -288,7 +284,9 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
     setNoFuseDelay(!!editItem.noFuseDelay);
     setShellNumber(editItem.shellNumber ?? null);
     setError(null);
-  }, [isOpen, editItem, inventory]);
+    // A background inventory refresh must not reset an edit in progress.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, editItem]);
 
   // Snapshot of the last cue added through this modal (add flow only). Used to
   // pre-fill the next add so repetitive cue entry is quick. The component
@@ -622,7 +620,7 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
       if ((launch.launchAngle ?? 90) !== 90) obj.launchAngle = launch.launchAngle;
       if (launch.launchElevationFt) obj.launchElevationFt = launch.launchElevationFt;
       if (isEdit) {
-        onAdd({ ...obj, id: editItem.id });
+        onAdd(keepPlacedTiming(editItem, { ...obj, id: editItem.id }));
         return;
       }
       onAdd(
@@ -692,22 +690,8 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
       }));
       onClose();
     } else if (fusedLine) {
-      // Calculate lead-in fuse burn time
-      // leadInInches is user-provided (from FusedLineBuilderModal)
-      // burn_rate is in seconds per foot (s/f)
-      const lead_in_inches = fusedLine.leadInInches || 0;
-      const lead_in_time_seconds = fusedLine.fuse?.burn_rate 
-        ? (lead_in_inches / 12) * fusedLine.fuse.burn_rate 
-        : 0;
-      
-      // Total delay = metaDelay + lead-in fuse burn + first shell's fuse delay + first shell's lift delay
-      // This is the delay from firing command until first shell effect appears
-      const firstShell = fusedLine.shells?.[0];
-      const delay = (metaDelaySec || 0) 
-        + lead_in_time_seconds  // Time for lead-in fuse to burn to first shell
-        + (firstShell?.fuse_delay || 0)  // Time for first shell's fuse to burn
-        + (firstShell?.lift_delay || 0);  // Time for first shell to lift
-      
+      const delay = (metaDelaySec || 0) + shellLineTiming(fusedLine).delay;
+
       emit({ 
         ...fusedLine, 
         startTime, 
@@ -736,75 +720,10 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
       });
       onClose();
     } else if (rackShells) {
-      // Calculate timing for rack shells
-      let delay = metaDelaySec || 0;
-      let duration = 2; // Default duration
-      
-      const fireableItem = rackShells.fireableItem;
-      const rackSpacing = rackShells.rackSpacing || { x: 2.75, y: 2.75 };
-      
-      if (fireableItem?.type === 'fused' && fireableItem.fuse) {
-        // For fused links, calculate timing similar to fused shell lines
-        const fuse = fireableItem.fuse;
-        const fuseItem = inventory.find(item => item.type === 'FUSE' && item.id === parseInt(fuse.type));
-        const burn_rate = fuseItem?.burn_rate || 0;
-        const leadInInches = fuse.leadIn || 0;
-        
-        // Calculate total fuse length between cells
-        // Sum up the distances between consecutive cells
-        let total_fuse_length_inches = 0;
-        for (let i = 0; i < fireableItem.cells.length - 1; i++) {
-          const cell1 = fireableItem.cells[i];
-          const cell2 = fireableItem.cells[i + 1];
-          const [x1, y1] = cell1.split('_').map(Number);
-          const [x2, y2] = cell2.split('_').map(Number);
-          
-          // Calculate distance using rack spacing
-          const xDiff = Math.abs(x2 - x1);
-          const yDiff = Math.abs(y2 - y1);
-          const distance = (xDiff * rackSpacing.x) + (yDiff * rackSpacing.y);
-          total_fuse_length_inches += distance;
-        }
-        
-        // Lead-in fuse burn time
-        const lead_in_time = (leadInInches / 12) * burn_rate;
-        
-        // Fuse burn time between cells
-        const fuse_burn_time = (total_fuse_length_inches / 12) * burn_rate;
-        
-        // Get the last shell's delays
-        const lastCellData = fireableItem.cellData?.[fireableItem.cellData.length - 1];
-        const lastShellId = lastCellData?.shellId;
-        const lastShell = inventory.find(item => item.id === lastShellId);
-        //const last_shell_delays = (lastShell?.lift_delay || 0) + (lastShell?.fuse_delay || 0);
-        
-        // Duration = fuse burn time between shells + last shell delays
-        // Note: lead-in time is NOT included because startTime represents when the first shot fires,
-        // and the lead-in happens before that (accounted for in delay, used by firing system)
-        // + 0.5 seconds for the shell to "go off"
-        duration = fuse_burn_time + 0.5;
-        
-        // Delay = metaDelay + lead-in fuse burn + first shell's fuse delay + first shell's lift delay
-        const firstCellData = fireableItem.cellData?.[0];
-        const firstShellId = firstCellData?.shellId;
-        const firstShell = inventory.find(item => item.id === firstShellId);
-        delay = (metaDelaySec || 0)
-          + lead_in_time  // Time for lead-in fuse to burn to first shell
-          + (firstShell?.fuse_delay || 0)  // Time for first shell's fuse to burn
-          + (firstShell?.lift_delay || 0);  // Time for first shell to lift
-      } else if (fireableItem?.type === 'single' && fireableItem.cellData) {
-        // For single shells, use the shell's delays
-        const cellData = fireableItem.cellData;
-        const shell = inventory.find(item => item.id === cellData.shellId);
-        if (shell) {
-          // A direct cell has the ignitor in the lift charge: no fuse delay,
-          // only the lift delay.
-          const fuseDelay = cellData.direct ? 0 : (shell.fuse_delay || 0);
-          delay = (metaDelaySec || 0) + fuseDelay + (shell.lift_delay || 0);
-          duration = (shell.duration || 2);
-        }
-      }
-      
+      const timing = rackTiming(rackShells, toInventoryById(inventory));
+      const duration = timing?.duration ?? 2;
+      const delay = (metaDelaySec || 0) + (timing?.delay ?? 0);
+
       emit({
         ...rackShells,
         startTime,
@@ -2352,7 +2271,7 @@ const TrackPlayer = ({
       barWidth: 2,
       barRadius: 3,
       cursorWidth: 1,
-      height: 80,
+      height: 'auto',
       barGap: 3,
       responsive: true,
       normalize: true,
@@ -2492,7 +2411,7 @@ const TrackPlayer = ({
   return (
     <div
       ref={containerRef}
-      className="w-full bg-gray-900 rounded min-h-[80px]"
+      className="w-full h-full overflow-hidden bg-gray-900 rounded"
       style={{ display: isActive ? 'block' : 'none' }}
     />
   );
@@ -2893,10 +2812,13 @@ const AudioWaveform = ({
 
   // All TrackPlayers stay mounted; only the active one is visible. Keeping the
   // others warm is the entire reason transitions between songs are gap-free.
-  // Shared between the full editor and the compact transport so playback keeps
-  // working in both.
+  // Keep this wrapper in the same position in both layouts so WaveSurfer
+  // resizes in place without reloading audio when the editor is toggled.
   const trackPlayers = (
-    <div>
+    <div className={cn(
+      compact ? "h-12 min-w-0 flex-1" : "h-20",
+      compact && !hasAudio && "hidden"
+    )}>
       {tracks?.map((t) => (
         <TrackPlayer
           key={t.id}
@@ -2914,40 +2836,40 @@ const AudioWaveform = ({
     </div>
   );
 
-  // Compact mode: play / pause / restart over the live waveform, with the BPM
-  // editor and upload/delete chrome hidden to give the timeline more room.
+  // Keep the waveform stationary when Play changes to Pause.
   if (compact) {
+    const buttonClass = "inline-flex items-center justify-center gap-1.5 h-8 sm:w-20 rounded text-sm text-white disabled:opacity-40";
     return (
-      <div className="p-2 bg-gray-800 rounded-b-sm rounded-tr-sm border border-t-0 border-gray-700">
+      <div className="flex items-center gap-2 p-2 bg-gray-800 rounded-b-sm rounded-tr-sm border border-t-0 border-gray-700">
         {hasAudio ? (
-          <div className="flex items-center gap-2 mb-2">
+          <div className="grid grid-cols-2 shrink-0 gap-x-1.5 sm:flex sm:items-center sm:gap-2">
             <button
               type="button"
               onClick={handlePlayClick}
               disabled={!isReady}
-              className="inline-flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white px-3 py-1.5 rounded text-sm"
+              className={cn(buttonClass, "bg-blue-600 hover:bg-blue-700")}
               title="Play / pause the show preview (Space)"
             >
               {isPlaying ? <FiPause aria-hidden /> : <FiPlay aria-hidden />}
-              {isPlaying ? 'Pause' : 'Play'}
+              <span className="sr-only sm:not-sr-only">{isPlaying ? 'Pause' : 'Play'}</span>
             </button>
             <button
               type="button"
               onClick={() => onRestart?.()}
               disabled={!isReady}
-              className="inline-flex items-center gap-1.5 bg-gray-700 hover:bg-gray-600 disabled:opacity-40 text-white px-3 py-1.5 rounded text-sm"
+              className={cn(buttonClass, "bg-gray-700 hover:bg-gray-600")}
               title="Restart this track from the beginning"
             >
               <FiRotateCcw aria-hidden />
-              Restart
+              <span className="sr-only sm:not-sr-only">Restart</span>
             </button>
-            <span className="text-xs text-gray-300 num ml-1">
+            <span className="col-span-2 min-w-20 whitespace-nowrap text-center text-xs text-gray-300 num">
               {formatTime(localTime || 0)} / {formatTime(localDuration || 0)}
             </span>
           </div>
         ) : (
           <label
-            className="flex w-full h-20 items-center justify-center gap-2 rounded border-2 border-dashed border-blue-500/60 bg-blue-600/10 hover:bg-blue-600/20 text-blue-200 hover:text-white text-sm cursor-pointer transition-colors"
+            className="flex w-full h-12 items-center justify-center gap-2 rounded border-2 border-dashed border-blue-500/60 bg-blue-600/10 hover:bg-blue-600/20 text-blue-200 hover:text-white text-sm cursor-pointer transition-colors"
             title="Load an audio file for this track"
           >
             <FiUpload aria-hidden className="text-base" />
@@ -2960,9 +2882,7 @@ const AudioWaveform = ({
             />
           </label>
         )}
-        {/* Keep the players mounted (warm for gap-free playback) but collapse
-            the empty waveform box when the active track has no audio yet. */}
-        <div style={{ display: hasAudio ? undefined : "none" }}>{trackPlayers}</div>
+        {trackPlayers}
       </div>
     );
   }
@@ -3439,7 +3359,7 @@ const SAVEABLE_ITEM_ATTRIBUTES = [
   "fireableItemId", "fuse", "spacing", "leadInInches", "shells", "multiple",
   "steps", "firstStepFuseDelay",
   "launchAngle", "launchElevationFt",
-  // Preserve the extra delay when refreshInventory recalculates cue timing
+  // Preserve the extra delay when reloading cue timing
   // from the item's current fuse and lift delays.
   "metaDelaySec",
   // Aerial shell lit directly into the lift charge: its delay omits the
@@ -3457,7 +3377,7 @@ const SAVEABLE_ITEM_ATTRIBUTES = [
   // Manual-sequence step the cue fires in (see util/showConfig).
   "stepId",
   // Section of a segmented inventory piece this cue fires (util/segments).
-  // Duration/colour are re-derived from the live segment on hydrate.
+  // Keep the saved section duration until inventory timing is reloaded.
   "segmentId",
   // A look: the light it runs on and what each channel group does (util/dmx).
   "dmx",
@@ -3482,7 +3402,7 @@ const cueName = (it) => (it && it.name ? `“${it.name}”` : "cue");
 const DIFF_FIELD_KEYS = ["duration", "zone", "target", "delay", "name", "type", "metaDelaySec", "noFuseDelay", "shellNumber", "stepId", "segmentId", "launchAngle", "launchElevationFt"];
 const itemFieldsDiffer = (p, n) =>
   DIFF_FIELD_KEYS.some((k) => String(p[k] ?? "") !== String(n[k] ?? "")) ||
-  ["dmx", "control"].some((k) => p[k] !== n[k] && JSON.stringify(p[k]) !== JSON.stringify(n[k]));
+  ["dmx", "control", "steps", "fuse"].some((k) => p[k] !== n[k] && JSON.stringify(p[k]) !== JSON.stringify(n[k]));
 // Firing order within manual-sequence steps (items-array order of cues that
 // carry a stepId). Timeline cues have no stepId, so their order never counts.
 const stepOrderKey = (arr) =>
@@ -3553,7 +3473,7 @@ const historyStorageKey = (showId) => (showId != null ? `${HISTORY_STORAGE_PREFI
 // Tolerates benign object churn (new refs, merged inventory fields).
 const itemsFingerprint = (arr) =>
   (arr || [])
-    .map((i) => `${i.id}:${i.stepId ?? ""}:${i.itemId ?? ""}:${i.startTime}:${i.duration}:${i.zone}:${i.target}:${i.locked ? 1 : 0}${i.dmx || i.control ? JSON.stringify(i.dmx || i.control) : ""}`)
+    .map((i) => `${i.id}:${i.stepId ?? ""}:${i.itemId ?? ""}:${i.startTime}:${i.duration}:${i.delay}:${i.zone}:${i.target}:${i.locked ? 1 : 0}${i.dmx || i.control ? JSON.stringify(i.dmx || i.control) : ""}`)
     .join("|");
 
 const saveHistoryToSession = (showId, hist) => {
@@ -3599,6 +3519,8 @@ const clearHistoryStorage = (showId) => {
 const compressItemsForSave = (items) =>
   items.map((obj) =>
     SAVEABLE_ITEM_ATTRIBUTES.reduce((acc, key) => {
+      // A missing legacy offset must not become a known zero after a save.
+      if (key === "metaDelaySec" && !hasRecordedExtraDelay(obj)) return acc;
       if (key in obj) {
         acc[key] = NUMERIC_ITEM_ATTRIBUTES.has(key) ? coerceNum(obj[key]) : obj[key];
       }
@@ -3636,13 +3558,20 @@ const computeSaveFingerprint = ({
   }
 };
 
+const panelTabClass = (active) => cn(
+  "inline-flex items-center gap-1.5 px-1.5 lg:px-2 xl:px-4 py-1.5 text-sm font-medium rounded-t-md border border-b-0 -mb-px transition-colors",
+  active
+    ? "bg-surface-2 border-border text-fg-primary"
+    : "bg-surface-1/40 border-transparent text-fg-muted hover:text-fg-secondary hover:bg-surface-2/60"
+);
+
 // Small warning-count chip on the Show Details tab: bordered, light amber
 // wash, caution icon + count.
 const WarningCountBadge = ({ count }) => (
   <span
     className="ml-1.5 inline-flex items-center gap-1 h-5 px-1.5 rounded-sm border border-warn/50 bg-warn/15 text-warn text-2xs font-semibold leading-none num"
     title={`${count} warning${count === 1 ? "" : "s"} — see Show Details`}
-    aria-label={`${count} warnings`}
+    aria-label={`${count} warning${count === 1 ? "" : "s"}`}
   >
     <FiAlertTriangle className="shrink-0" style={{ width: 11, height: 11 }} aria-hidden />
     {count > 99 ? "99+" : count}
@@ -3759,8 +3688,12 @@ const ShowBuilder = (props) => {
   // Non-blocking authoring warnings (Show Details tab + its header badge).
   // The Bilusocn spacing check needs the dongle's live repeat setting;
   // without a daemon (cloud editor) it falls back to the default.
-  const rf433StateData = useStateFields(["fw_state.settings.rf433_repeat_ct"]);
-  const rf433RepeatCt = rf433StateData?.fw_state?.settings?.rf433_repeat_ct;
+  const { fw_state: fw } = useStateFields([
+    "fw_state.settings.rf433_repeat_ct", "fw_state.loaded_show_id", "fw_state.show_loaded",
+    "fw_state.show_running", "fw_state.proto_handler_status",
+  ]);
+  const rf433RepeatCt = fw.settings?.rf433_repeat_ct;
+  const showLoaded = !!(fw.loaded_show_id || fw.show_loaded || fw.show_running || fw.proto_handler_status?.startsWith("START"));
   const bilusocnZones = useMemo(
     () => new Set(showReceivers.filter(isBilusocnEntry).map((e) => String(e.id))),
     [showReceivers]
@@ -3770,6 +3703,8 @@ const ShowBuilder = (props) => {
     () => computeShowWarnings(items, inventoryById, { bilusocnZones, rf433RepeatCt, showReceivers, dmxTypes, sequence: stepped }),
     [items, inventoryById, bilusocnZones, rf433RepeatCt, showReceivers, dmxTypes, stepped]
   );
+  const timingWarning = showWarnings.find((warning) => warning.kind === "inventory-timing");
+  const [reviewTiming, setReviewTiming] = useState(false);
   // Lights: the show's DMX receivers, and each light by receiver and ID.
   const lights = useMemo(() => fixtureIndex(showReceivers), [showReceivers]);
   const lookReceivers = useMemo(
@@ -3792,7 +3727,7 @@ const ShowBuilder = (props) => {
   // so they don't crowd the primary authoring tabs. Purely local UI state.
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   // Audio panel: collapse the full waveform / BPM editor down to a compact
-  // transport (play / pause / restart over the waveform) to give the timeline
+  // transport (play / pause / restart beside the waveform) to give the timeline
   // more room. The track tabs stay visible either way.
   const [audioCompact, setAudioCompact] = usePersistentState("byh.editor.audioCompact", false);
   // Shown when an "add from inventory" flow is triggered but the inventory is
@@ -3975,7 +3910,7 @@ const ShowBuilder = (props) => {
   const simulationEnabled = (showConfig.simulation3d ?? simulationDefault) && !isSequence;
   const showPreview = simulationEnabled && activeTab === "simulation" && !tabsCollapsed;
   const profiles = useTimelineProfiles(isSequence ? null : items);
-  const scene = usePreviewScene(showPreview, items, layoutReceivers, receiverLocations, inventory, profiles, showMetadata.id);
+  const scene = usePreviewScene(showPreview, items, layoutReceivers, receiverLocations, inventory, profiles, showMetadata.id, showReceivers);
   const previewEnd = Math.max(totalAudioDuration, scene?.duration || 0);
   const outsideAudio = !activeTrack?.url || (totalAudioDuration > 0 && audioCurrentTime >= totalAudioDuration);
   const silentPreview = !!scene && outsideAudio;
@@ -4212,6 +4147,7 @@ const ShowBuilder = (props) => {
     // Loading (or clearing) a show replaces `items` wholesale; the history
     // watcher below turns this into a clean baseline rather than an undo step.
     hydratingRef.current = true;
+    setReviewTiming(false);
     clearSelection();
 
     setSaveStatus("idle");
@@ -4230,7 +4166,7 @@ const ShowBuilder = (props) => {
       } catch (e) {
         console.error('Failed to parse display_payload for show:', source.id, e);
       }
-      refreshInventory(withPlacementIds(newItems));
+      setItems(withPlacementIds(newItems).map((cue) => hydrateShowCue(cue, inventoryById)));
       // Multi-track hydration. The store normalises legacy single-track
       // audioFile payloads into a one-element array, so we just trust
       // audioTracks here. Each track already carries its own bpm fields.
@@ -4352,33 +4288,37 @@ const ShowBuilder = (props) => {
     }
   };
 
-  const refreshInventory = (items_in) => {
-    setItems((items) => (items_in || items).map((item) => {
-      const inv_item = inventoryById[item.itemId];
-      if (!inv_item) return item;
-      const { id, ...InvItemWithoutId } = inv_item;
-      // The cue wins by default so its placement + identity fields
-      // (startTime/zone/target/id/name/metaDelaySec/...) survive. But the
-      // inventory item OWNS its length + fuse/lift timing, so re-derive those
-      // from the live item -- otherwise a cue's stale `duration` snapshot
-      // shadows a later inventory edit and "adding length to a non-lengthed
-      // item" never shows on the timeline, even after reload.
-      const merged = { ...InvItemWithoutId, ...item };
-      // Duration: prefer the item's current value when it has one set.
-      if (inv_item.duration != null && inv_item.duration !== "") {
-        merged.duration = Number(inv_item.duration);
-      }
-      // Delay: only safe to recompute when the cue persisted its extra delay
-      // (metaDelaySec). Legacy cues predating it keep their stored delay so we
-      // don't corrupt firing timing by guessing the operator's extra delay.
-      merged.fuse_delay = inv_item.fuse_delay ?? item.fuse_delay;
-      merged.lift_delay = inv_item.lift_delay ?? item.lift_delay;
-      if (Number.isFinite(Number(item.metaDelaySec))) {
-        merged.metaDelaySec = Number(item.metaDelaySec);
-        merged.delay = merged.metaDelaySec + inventoryDelay(inv_item, item);
-      }
-      return withDefaultShellDuration(applySegmentToCue(merged, inv_item));
-    }));
+  // Inventory edits in this app update the store directly. Check for edits
+  // made in another window when the operator returns to this editor.
+  useEffect(() => {
+    if (!stagedShow?.id || showLoaded) return;
+    const checkInventory = () => {
+      if (!document.querySelector('[role="dialog"]')) fetchInventory();
+    };
+    checkInventory();
+    window.addEventListener("focus", checkInventory);
+    return () => window.removeEventListener("focus", checkInventory);
+  }, [stagedShow?.id, showLoaded, fetchInventory]);
+
+  const refreshInventory = async () => {
+    const showId = currentShowIdRef.current;
+    const result = await fetchInventory();
+    if (currentShowIdRef.current !== showId) return;
+    if (result === false) {
+      showToast("Couldn’t refresh inventory. Try again.", "warn");
+      return;
+    }
+    const latest = useAppStore.getState().inventoryById;
+    if (inventoryTimingChanges(itemsRef.current, latest).length) setReviewTiming(true);
+    else showToast("Cue timing is up to date");
+  };
+
+  const reloadInventoryTiming = () => {
+    const updates = new Map(timingWarning.changes.map(({ before, after }) => [before, after]));
+    setItems((current) => current.map((cue) => updates.get(cue) || cue));
+    useAppStore.getState().shotProfileChanged();
+    setReviewTiming(false);
+    showToast("Reloaded inventory timing");
   };
 
   useEffect(() => {
@@ -5634,7 +5574,7 @@ const ShowBuilder = (props) => {
           {/* Audio editor: tab strip + per-track waveform/BPM card. The
               waveform body collapses (tabs stay) to give the timeline room.
               Manual sequences have no clock to sync audio to. */}
-          <div className={cn("mb-4 shrink-0", isSequence && "hidden")}>
+          <div className={cn("shrink-0", timingWarning ? "mb-2" : "mb-4", isSequence && "hidden")}>
             <div className="flex items-end justify-between gap-2">
               <div className="min-w-0 overflow-x-auto overflow-y-hidden">
                 <AudioTrackTabs
@@ -5693,12 +5633,25 @@ const ShowBuilder = (props) => {
                 isAutoDetecting={autoDetectingTrackIds.has(activeTrack.id)}
               />
             ) : (
-              <div className="p-4 bg-gray-800 rounded-b-sm rounded-tr-sm border border-t-0 border-gray-700 text-sm text-gray-400">
+              <div className={cn("px-4 bg-gray-800 rounded-b-sm rounded-tr-sm border border-t-0 border-gray-700 text-sm text-gray-400", timingWarning ? "py-2" : "py-4")}>
                 Click <span className="text-gray-200 font-semibold">+ Add track</span>{" "}
                 above to attach an audio file to this show.
               </div>
             )}
           </div>
+
+          {timingWarning && (
+            <InventoryTimingNotice
+              warning={timingWarning}
+              receiverLabels={receiverLabels}
+              placementTime={placementTime}
+              isSequence={isSequence}
+              reviewing={reviewTiming}
+              onReview={() => setReviewTiming(true)}
+              onClose={() => setReviewTiming(false)}
+              onReload={reloadInventoryTiming}
+            />
+          )}
 
           {/* Copy-mode instructions. The Copy/Cancel button itself now lives
               in the timeline header; this strip only appears while copying. */}
@@ -5911,25 +5864,32 @@ const ShowBuilder = (props) => {
             ) : null}
           </div>
           
-          {/* Drag divider: resize the tab panel (and the timeline) vertically. */}
-          {!tabsCollapsed && (
-            <div
-              onMouseDown={startPanelResize}
-              title="Drag to resize the panel"
-              className="group shrink-0 h-2.5 my-1 flex items-center justify-center cursor-row-resize"
-            >
-              <div className="h-1 w-12 rounded-full bg-border group-hover:bg-accent transition-colors" />
-            </div>
-          )}
+          {/* Keep the divider visible when collapsed and the full strip draggable when open. */}
+          <div
+            onMouseDown={tabsCollapsed ? undefined : startPanelResize}
+            title={tabsCollapsed ? undefined : "Drag to resize the panel"}
+            className={cn(
+              "relative shrink-0 flex items-center justify-center",
+              tabsCollapsed ? "h-2" : "group h-2.5 cursor-row-resize"
+            )}
+          >
+            <hr className="w-full border-border" />
+            {!tabsCollapsed && (
+              <div className="absolute h-1 w-12 rounded-full bg-border-strong group-hover:bg-accent transition-colors" />
+            )}
+          </div>
 
           {/* Tabs Section -- fixed (resizable) height; the timeline flex-fills
               the space above. Collapsed => just the nav row. */}
           <div
-            className={cn("flex flex-col shrink-0 min-h-0", tabsCollapsed && "pt-2")}
+            className="flex flex-col shrink-0 min-h-0"
             style={tabsCollapsed ? undefined : { height: effectivePanelHeight }}
           >
-            {/* Tab Navigation */}
-            <div className={cn("flex items-center justify-between border-b border-border shrink-0", tabsCollapsed ? "mb-0" : "mb-4")}>
+            {/* Leave room for the status bar's version label when the tabs sit at the bottom. */}
+            <div className={cn(
+              "flex items-end justify-between border-b border-border shrink-0",
+              tabsCollapsed ? "pr-14" : "mb-2"
+            )}>
               <div className="flex items-end gap-1">
                 {[
                   { key: "showdetails", label: "Show Details", Icon: FiInfo },
@@ -5950,16 +5910,11 @@ const ShowBuilder = (props) => {
                         handleTabChange(key);
                         e.currentTarget.blur();
                       }}
-                      className={cn(
-                        "inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-t-md border border-b-0 -mb-px transition-colors",
-                        isActive
-                          ? "bg-surface-2 border-border text-fg-primary"
-                          : "bg-surface-1/40 border-transparent text-fg-muted hover:text-fg-secondary hover:bg-surface-2/60"
-                      )}
+                      className={panelTabClass(isActive)}
                     >
                       <Icon
                         className={cn(
-                          "text-[15px] shrink-0",
+                          "hidden lg:block text-[15px] shrink-0",
                           isActive ? "text-accent" : "opacity-70"
                         )}
                         aria-hidden
@@ -5973,10 +5928,31 @@ const ShowBuilder = (props) => {
                 })}
               </div>
 
+              {activeTab === "target" && !tabsCollapsed && (
+                <div className="flex flex-1 items-center justify-center self-center gap-2 whitespace-nowrap [container-type:inline-size]">
+                  <span className="text-xs lg:text-sm text-fg-secondary">
+                    <span className="font-medium tabular-nums text-fg-primary">{showReceivers.length}</span>{" "}
+                    receiver{showReceivers.length === 1 ? "" : "s"}
+                    <span className="[@container(max-width:350px)]:hidden"> in this show</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={openAddReceiverModal}
+                    title="Add Receiver / Zone"
+                    className="inline-flex items-center gap-1.5 rounded bg-emerald-600 px-2 py-1 text-sm text-white hover:bg-emerald-700"
+                  >
+                    <FiPlus aria-hidden />
+                    <span className="[@container(max-width:150px)]:sr-only">
+                      Add<span className="[@container(max-width:270px)]:sr-only"> Receiver / Zone</span>
+                    </span>
+                  </button>
+                </div>
+              )}
+
               {/* Right-aligned cluster: the Tools overflow (secondary utility
                   tabs, hoisted out of the primary authoring row) and the
                   collapse/expand toggle. */}
-              <div className="flex items-end gap-1">
+              <div className="flex items-center gap-1">
                 {/* Tools overflow: secondary utility tabs (Test Show Builder,
                     History, Controls) tucked behind a single menu so they don't
                     crowd the primary authoring tabs. */}
@@ -5988,7 +5964,7 @@ const ShowBuilder = (props) => {
                   ];
                   const toolActive = !tabsCollapsed && TOOLS.some((t) => t.key === activeTab);
                   return (
-                    <div className="relative" onMouseDown={(e) => e.stopPropagation()}>
+                    <div className="relative flex" onMouseDown={(e) => e.stopPropagation()}>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -5999,16 +5975,11 @@ const ShowBuilder = (props) => {
                         }}
                         aria-haspopup="menu"
                         aria-expanded={toolsMenuOpen}
-                        className={cn(
-                          "inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-t-md border border-b-0 -mb-px transition-colors",
-                          toolActive
-                            ? "bg-surface-2 border-border text-fg-primary"
-                            : "bg-surface-1/40 border-transparent text-fg-muted hover:text-fg-secondary hover:bg-surface-2/60"
-                        )}
+                        className={panelTabClass(toolActive)}
                       >
                         <FiTool
                           className={cn(
-                            "text-[15px] shrink-0",
+                            "hidden lg:block text-[15px] shrink-0",
                             toolActive ? "text-accent" : "opacity-70"
                           )}
                           aria-hidden
@@ -6135,7 +6106,6 @@ const ShowBuilder = (props) => {
                   verification={verification}
                   dbReceivers={activeReceivers}
                   onMigrateCues={handleMigrateCues}
-                  onAddReceiver={openAddReceiverModal}
                   onEditReceiver={openEditReceiverModal}
                   onRemoveReceiver={handleRemoveReceiver}
                   onAddToTarget={openAddModalAtTarget}
@@ -6182,6 +6152,7 @@ const ShowBuilder = (props) => {
               {activeTab === "layout" && (
                 <SpatialLayoutMap
                   receivers={layoutReceivers}
+                  showReceivers={showReceivers}
                   items={items}
                   receiverLocations={receiverLocations}
                   setReceiverLocations={setReceiverLocations}
@@ -6295,6 +6266,7 @@ const ShowBuilder = (props) => {
             fixture={fixtureEdit?.fixture || null}
             address={fixtureEdit?.address ?? null}
             offerReceiver={!fixtureEdit?.fixture && !!activeReceivers?.[fixtureEdit?.receiverId]}
+            placement
             onSave={handleFixtureSave}
             onRemove={handleFixtureRemove}
             onClose={() => setFixtureEdit(null)}

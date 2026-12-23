@@ -25,8 +25,8 @@ import MigrateCuesModal from "./MigrateCuesModal";
 //
 // Each show owns its receivers list. The grid renders one row per
 // receiver/zone in `showReceivers`, in the order they were added. The
-// header strip carries an "Add Receiver/Zone" button (top of the
-// surface, always visible) and per-row edit/migrate/remove affordances.
+// editor tab bar owns the count and add button. Each receiver row
+// offers edit, migrate and remove actions.
 //
 // Verification is consumed for the *staged* show, but only HARD errors
 // (missing/disabled receiver) get the red error treatment here -- those
@@ -45,7 +45,6 @@ export default function ShowTargetGrid({
   verification, // { results: [...], hasError } or undefined
   dbReceivers = {},
   onMigrateCues, // ({ sourceId, mode, dest, addToShow }) -> parent applies
-  onAddReceiver,
   onEditReceiver,
   onRemoveReceiver,
   onAddToTarget,
@@ -114,36 +113,8 @@ export default function ShowTargetGrid({
     ));
   };
 
-  const hasAnyReceivers = showReceivers && showReceivers.length > 0;
-
   return (
     <>
-      {/* Top strip: the single "+ Add Receiver/Zone" entry point. Always
-          visible so an empty show has an obvious next step. */}
-      <div className="flex items-center justify-between mb-3">
-        <div className="text-sm text-gray-400">
-          {hasAnyReceivers ? (
-            <>
-              <span className="text-gray-200 font-medium">
-                {showReceivers.length}
-              </span>{" "}
-              receiver{showReceivers.length === 1 ? "" : "s"} in this show
-            </>
-          ) : (
-            <span>No receivers in this show yet.</span>
-          )}
-        </div>
-        <button
-          type="button"
-          onClick={() => onAddReceiver?.()}
-          className="flex items-center gap-2 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-sm"
-          title="Add a receiver / zone to this show"
-        >
-          <MdAdd className="text-base" />
-          <span>Add Receiver / Zone</span>
-        </button>
-      </div>
-
       <FixtureCheck
         className="mb-3"
         results={verification?.results}
@@ -279,7 +250,7 @@ export default function ShowTargetGrid({
                     onAddAt={(address) => onAddFixture?.(zoneName, address)}
                   />
                 ) : <div
-                  className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6"
+                  className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 min-[1152px]:grid-cols-8"
                 >
                   {targets.map((target) => {
                     const key = cellKey(zoneName, target);
@@ -320,7 +291,7 @@ export default function ShowTargetGrid({
             );
           })}
 
-          {!hasAnyReceivers && (
+          {showReceivers.length === 0 && (
             <div className="text-center py-10 px-4 border border-dashed border-gray-700 rounded-md text-gray-400 text-sm">
               Click <span className="text-gray-200 font-semibold">Add Receiver / Zone</span>{" "}
               above to wire a receiver into this show. Pick the

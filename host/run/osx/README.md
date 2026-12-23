@@ -33,10 +33,13 @@ cd host/run/osx
 
 Open <http://localhost:1776/> when it's up.
 
-For MCP development, open <http://127.0.0.1:1777/> to use the local UI,
-including pending inventory reviews. **Settings → AI agents** shows the
-same local MCP URL on both ports. The dev stack publishes 1777 exclusively
-on host loopback. Port 1776 still serves other devices on the LAN.
+For MCP, open <http://127.0.0.1:1777/> and go to **Settings → AI agents**.
+The first visit creates a host management key. Run
+`docker exec firework-system cat /config/agent-manager.key` and enter the
+result in the local UI. Enable access and connect an agent with its own key,
+or explicitly turn off **Require authentication** to test without a key.
+The MCP URL is `http://127.0.0.1:1777/api/mcp`. Port 1776 still serves
+other devices on the LAN. See the [MCP guide](../../mcp/README.md).
 
 Ctrl-C in the launcher terminal stops both the bridge and the Docker
 stack.

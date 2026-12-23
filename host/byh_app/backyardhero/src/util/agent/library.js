@@ -211,6 +211,9 @@ export function planningContext(inventory, profiles, receivers) {
   return {
     inventory: types,
     receivers: usable,
+    // Presence is enough to offer the option. Fixtures never add cue slots.
+    has_dmx_fixtures: (receivers || []).some(r =>
+      r.enabled !== false && Array.isArray(r.fixtures) && r.fixtures.some(f => f?.id)),
     total_cue_slots: usable.reduce((n, r) => n + r.cues, 0),
     max_cues_per_receiver: SHOW_RECEIVER_MAX_CUES,
     color_names: COLOR_NAMES,

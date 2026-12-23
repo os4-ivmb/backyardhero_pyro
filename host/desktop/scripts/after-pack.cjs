@@ -81,8 +81,10 @@ exports.default = async (context) => {
     }
     console.log('[after-pack] packaged Python OK');
   }
-  const reply = execFileSync(process.execPath, [path.join(root, 'mcp', 'byh-mcp.mjs')], {
-    input: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', encoding: 'utf8', timeout: 30000,
+  const reply = execFileSync(process.execPath, ['--input-type=module', '-e',
+    'import { handle } from "./byh-mcp.mjs"; console.log(JSON.stringify(await handle({id:1,method:"tools/list"})));'], {
+    cwd: path.join(root, 'mcp'),
+    encoding: 'utf8', timeout: 30000,
   });
   if (!JSON.parse(reply).result.tools.length) throw new Error('Packaged MCP helper lists no tools');
   console.log('[after-pack] packaged MCP helper OK');

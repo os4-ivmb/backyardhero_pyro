@@ -3,12 +3,14 @@
 //   device type    { id, manufacturer, model, kind, rdm, modes: [{ name, channels, groups }] }
 //   channel        { name, does, rest, ranges: [{ from, to, label, step, risky }] }
 //   saved fixture  { id, name, address, type: "<device type id>", mode: "<mode name>", uid }
-//   show fixture   { id, name, address, type: { id, manufacturer, model, kind, mode: { ... } } }
+//   show fixture   { id, name, address, type: { id, manufacturer, model, kind, mode: { ... } }, place }
 //   look           { fixture, groups: [{ group, value, fadeMs, holdMs, then }] }
 //
 // A receiver's fixtures name a device type in the library. A show carries its
 // own copy, cut down to the mode in use, so a later correction never changes a
 // finished show. Channel numbers in a device type count from 1 within the mode.
+// A mode's `sources` and a show fixture's `place` are for the 3D preview
+// (dmxSources.js).
 //
 // Turning looks into DMX levels happens in the daemon only (dmx_compile.py).
 
@@ -264,7 +266,8 @@ export const savedFixture = (fixture) => ({
 });
 
 /** The form a show stores. */
-export const showFixture = ({ id, name, address, type }) => ({ id, name, address, type });
+export const showFixture = ({ id, name, address, type, place }) => (
+  { id, name, address, type, ...(place && { place }) });
 
 const byAddress = (a, b) => a.address - b.address;
 export const sortedFixtures = (fixtures) => [...list(fixtures)].sort(byAddress);
@@ -322,8 +325,11 @@ export function compareFixtures(entry, savedFixtures) {
 /** True when the library's copy of a fixture's type has changed since. */
 export function typeOutdated(fixture, typesById) {
   const current = showCopy(typesById?.[fixture?.type?.id], fixture?.type?.mode?.name);
-  return !!current && canonical(current) !== canonical(fixture.type);
+  return !!current && canonical(withoutLooks(current)) !== canonical(withoutLooks(fixture.type));
 }
+
+// How a light is drawn changes nothing about how it runs.
+const withoutLooks = ({ mode: { sources: _drawn, ...mode }, ...type }) => ({ ...type, mode });
 
 function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join()}]`;

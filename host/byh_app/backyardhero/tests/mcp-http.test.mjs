@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { permissions } from "../src/util/agent/permissions.js";
 import { serveMcp } from "../src/util/agent/http.js";
 import { CORE_TOOLS, PROTOCOLS } from "../src/util/agent/protocol.mjs";
 import { planningContext } from "../src/util/agent/library.js";
@@ -27,7 +28,10 @@ async function request(body, {
     json(value) { reply.body = value; },
     end() { reply.body = null; },
   };
-  await serveMcp(req, res, { enabled, tools, invoke });
+  const authenticate = async () => await enabled()
+    ? { id: "test", scopes: Object.keys(permissions) }
+    : { error: "Agent access is off", status: 403 };
+  await serveMcp(req, res, { authenticate, tools, invoke });
   assert.equal(reply.headers["cache-control"], "no-store");
   assert.equal(reply.headers["mcp-session-id"], undefined);
   return reply;
@@ -70,7 +74,7 @@ test("discovery includes core and inventory tools but never an approval action",
   assert.deepEqual(body.result.tools, tools);
   const names = tools.map(t => t.name);
   assert.equal(new Set(names).size, names.length);
-  for (const name of ["inventory_search", "draft_submit", "shell_pack_propose", "change_status"]) {
+  for (const name of ["inventory_search", "show_search", "show_details", "draft_submit", "shell_pack_propose", "change_status"]) {
     assert.ok(names.includes(name));
   }
   assert.ok(!names.some(name => /apply|approve|decide|decline/.test(name)));
@@ -89,12 +93,14 @@ test("show planning starts with missing preferences and requires receiver confir
   for (const text of [init.body.result.instructions, byName.planning_context.description]) {
     assert.match(text, /before planning.*missing.*cue count.*receiver count.*themes.*duration if no songs.*optional budget/i);
     assert.match(text, /show_design/);
+    assert.match(text, /leave DMX out by default.*has_dmx_fixtures.*may ask.*explicit opt-in/i);
   }
   for (const text of [init.body.result.instructions, byName.draft_submit.description]) {
     assert.match(text, /before calling draft_submit.*receiver IDs.*wait for explicit confirmation/i);
     assert.match(text, /reconfirm.*changes/i);
   }
   assert.match(byName.draft_submit.inputSchema.properties.notes.description, /left to right.*clusters.*spacing/i);
+  assert.match(byName.draft_submit.description, /leave DMX out by default.*explicit opt-in.*notes/i);
 });
 
 test("HTTP, stdio and tools-only clients get the same show design guide", async () => {
@@ -111,6 +117,8 @@ test("HTTP, stdio and tools-only clients get the same show design guide", async 
   const { show_design: text } = JSON.parse(context.body.result.content[0].text);
   assert.deepEqual(prompt.result.messages, [{ role: "user", content: { type: "text", text } }]);
   assert.match(text, /prior shows.*arrangements.*themes.*item choices/i);
+  assert.match(text, /leave DMX out by default.*past shows never imply consent/i);
+  assert.match(text, /draft_submit cannot add fixtures or DMX looks/i);
   assert.match(text, /straight line.*perpendicular/i);
   assert.match(text, /ring radius.*largest shell/i);
   assert.match(text, /1\.75 inches.*artillery.*1\.2 inches.*cakes.*estimates.*compound cakes/i);
@@ -137,6 +145,7 @@ test("new clients discover the product research, shot timing and manual workflow
   const byName = Object.fromEntries(list.body.result.tools.map(t => [t.name, t]));
   assert.match(byName.shell_pack_propose.description, /video.*average.*5 seconds.*numbered descriptions.*box photos/i);
   assert.match(byName.dmx_propose.description, /manual.*asking.*complete channel map/i);
+  assert.match(byName.dmx_propose.description, /preview_parts.*wash, spot, beam or glow.*without channels.*show editor/i);
   assert.match(byName.piece_propose.description, /watch.*video.*colored shot timings/i);
   assert.match(byName.visual_propose.description, /video.*piece_propose.*preserve/i);
   assert.deepEqual(byName.piece_propose.inputSchema.required, ["operation", "video", "simulation3d"]);
@@ -185,7 +194,7 @@ test("disabling agent access after initialization blocks discovery and calls imm
   assert.equal((await request(rpc("initialize"), { enabled })).status, 200);
   active = false;
   for (const message of [rpc("initialize"), rpc("tools/list"), rpc("prompts/list"), rpc("prompts/get", { name: "show_design" }),
-    call("planning_context"), call("visual_propose")]) {
+    call("planning_context"), call("show_search"), call("show_details", { show_id: 1 }), call("visual_propose")]) {
     const reply = await request(message, { enabled });
     assert.equal(reply.status, 403);
     assert.match(reply.body.error, /access is off/i);

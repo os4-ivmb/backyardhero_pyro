@@ -12,6 +12,7 @@ import {
 } from "@/design";
 
 import FusedLineBuilderModal from "./FusedLineBuilderModal";
+import { fusedLineDuration } from "@/util/showInventoryTiming";
 import { isSingleShot, singleShotOptions, singleShotTypes } from "@/util/singleShot";
 
 // Inventory item types that can be a step in a FUSED_LINE.
@@ -41,7 +42,7 @@ const MULTIPLE_FIRE_TYPES = new Set([
 // Compute the visual duration of a single step.
 const stepDuration = (step) => {
   if (!step) return 0;
-  return Number.isFinite(step.duration) ? step.duration : 0;
+  return Number.isFinite(Number(step.duration)) ? Number(step.duration) : 0;
 };
 
 const emptyStep = () => ({
@@ -176,10 +177,7 @@ const FusedItemLineBuilderModal = ({
 
   // Project the live state of the line for display (right-rail + total).
   const projectedSteps = stepsWithDraft();
-  const projectedTotal = projectedSteps.reduce((sum, s, i) => {
-    const inter = i === 0 ? 0 : Math.max(0, Number(s.fuseDelay) || 0);
-    return sum + inter + stepDuration(s);
-  }, 0);
+  const projectedTotal = fusedLineDuration(projectedSteps);
   const validProjected = projectedSteps.filter((s) =>
     s.type === "FUSED_SHELL_LINE" ? s.fusedShellLine : s.itemId
   );
@@ -191,11 +189,6 @@ const FusedItemLineBuilderModal = ({
       s.type === "FUSED_SHELL_LINE" ? s.fusedShellLine : s.itemId
     );
     if (!validSteps.length) return;
-
-    const totalDuration = validSteps.reduce((sum, s, i) => {
-      const inter = i === 0 ? 0 : Math.max(0, Number(s.fuseDelay) || 0);
-      return sum + inter + stepDuration(s);
-    }, 0);
 
     const defaultName = validSteps
       .map((s) => s.name)
@@ -220,7 +213,7 @@ const FusedItemLineBuilderModal = ({
         unit_cost: s.unit_cost ?? null,
         fusedShellLine: s.fusedShellLine || null,
       })),
-      duration: totalDuration,
+      duration: fusedLineDuration(validSteps),
       firstStepFuseDelay: Math.max(
         0,
         Number(validSteps[0].fuseDelay) || 0

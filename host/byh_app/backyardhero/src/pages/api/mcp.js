@@ -1,6 +1,5 @@
 import { ensureLocalDb } from "@/util/apiGuards";
-import { readMergedSystemConfig } from "@/util/systemcfg";
-import { agentAccess } from "@/util/agent/access";
+import { authenticateAgent } from "@/util/agent/registry";
 import { dispatchTool } from "@/util/agent/dispatch";
 import { CORE_TOOLS } from "@/util/agent/protocol.mjs";
 import { serveMcp } from "@/util/agent/http";
@@ -13,8 +12,8 @@ const tools = [...CORE_TOOLS, ...inventoryToolDefinitions()];
 export default async function handler(req, res) {
   if (!ensureLocalDb(res)) return;
   return serveMcp(req, res, {
-    enabled: async () => agentAccess(await readMergedSystemConfig()),
+    authenticate: authenticateAgent,
     tools,
-    invoke: async (name, args) => (await dispatchTool(req, name, args)).body,
+    invoke: async (name, args, client) => (await dispatchTool(req, name, args, client)).body,
   });
 }

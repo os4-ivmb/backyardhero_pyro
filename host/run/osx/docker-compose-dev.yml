@@ -57,6 +57,7 @@ services:
       - LED_STATE_FILE=/data/ledstate
       - NODE_ENV=development
       - BYH_DEV_LOOPBACK=1
+      - BYH_MCP_ADMIN_TOKEN=${BYH_MCP_ADMIN_TOKEN:-}
     privileged: true
 
 # Reused across dev runs so node_modules / .next aren't re-created (and

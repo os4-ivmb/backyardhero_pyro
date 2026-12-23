@@ -26,6 +26,17 @@ export const schemas = {
   inventory_details: z.strictObject({
     item_ids: z.array(itemId).min(1).max(25),
   }),
+  show_search: z.strictObject({
+    query: z.string().trim().max(200).optional(),
+    archived: z.boolean().optional(),
+    limit: z.number().int().min(1).max(25).default(10),
+    offset: z.number().int().min(0).default(0),
+  }),
+  show_details: z.strictObject({
+    show_id: z.number().int().positive(),
+    limit: z.number().int().min(1).max(100).default(30),
+    offset: z.number().int().min(0).default(0),
+  }),
   draft_submit: z.strictObject({
     name: text(120),
     track: z.strictObject({ name: text(300), duration_s: z.number().positive().max(86400).optional() }).optional(),

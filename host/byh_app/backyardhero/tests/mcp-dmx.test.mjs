@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { z } from 'zod';
 import { validateDeviceType } from '../src/util/dmx.js';
-import { dmxProposeSchema, dmxSearchSchema, proposeDmx, searchDmx } from '../src/util/mcp/inventory/dmx.js';
+import { dmxProposeSchema, dmxSearchSchema, movementGaps, proposeDmx, searchDmx } from '../src/util/mcp/inventory/dmx.js';
 
 const channel = (does, extra = {}) => ({ name: does, does, rest: 0, ...extra });
 const basic = { name: '1CH', channels: [channel('dimmer')] };
@@ -135,6 +135,7 @@ test('an explicit update preserves unrelated modes, provenance and receiver-faci
   assert.deepEqual(result.after.rdm, old.rdm);
   assert.deepEqual(result.after.library, old.library);
   assert.match(result.warnings.join(' '), /receivers/);
+  assert.doesNotMatch(result.warnings.join(' '), /3D preview/);
 });
 
 test('search is paginated, scoped to public device fields and only expands the requested channel map', () => {
@@ -148,4 +149,81 @@ test('search is paginated, scoped to public device fields and only expands the r
   const detail = searchDmx(types, { id: first.id });
   assert.equal(detail.items[0].modes[0].channels[0].does, 'dimmer');
   assert.doesNotMatch(JSON.stringify([result, detail]), /private|secret/);
+});
+
+// A mover with two arms on one color, and a white lamp behind its own dimmer.
+const arms = { name: 'Main', channels: ['pan', 'tilt', 'tilt', 'dimmer', 'r', 'g', 'dimmer'].map(does => channel(does)), groups: [
+  { id: 'c', name: 'Arms', type: 'color', channels: { r: 5, g: 6 }, opens: [{ channel: 4, value: 255 }] },
+  { id: 'p', name: 'Turn', type: 'position', pan: { channel: 1, min: 0, max: 360 } },
+  { id: 't1', name: 'Arm 1', type: 'position', tilt: { channel: 2, min: 0, max: 180 } },
+  { id: 't2', name: 'Arm 2', type: 'position', tilt: { channel: 3, min: 0, max: 180 } },
+  { id: 'l', name: 'Lamp', type: 'level', channel: 7, from: 0, to: 255 },
+] };
+const parts = [
+  { name: 'Left arm', pattern: 'beam', angle: 2.5, color: 'Arms', pan: 'turn', tilt: 't1' },
+  { name: 'Right arm', pattern: 'beam', color: 'c', pan: 'p', tilt: 'Arm 2' },
+  { name: 'Lamp', pattern: 'glow', level: 'Lamp' },
+];
+const make = (extra = {}, types = []) => proposeDmx(types, { ...fixture, modes: [{ ...arms, ...extra }] });
+const change = (type, mode) => proposeDmx([type], { ...fixture, id: type.id, modes: [{ name: 'main', ...mode }] });
+
+test('preview parts are set by group ID or name and saved the way the 3D preview reads them', () => {
+  const { after, blockers } = make({ preview_parts: parts });
+  assert.deepEqual(blockers, []);
+  assert.deepEqual(after.modes[0].sources, [
+    { id: 's1', name: 'Left arm', pattern: 'beam', angle: 2.5, color: 'c', level: null, pan: 'p', tilt: 't1' },
+    { id: 's2', name: 'Right arm', pattern: 'beam', angle: 4, color: 'c', level: null, pan: 'p', tilt: 't2' },
+    { id: 's3', name: 'Lamp', pattern: 'glow', angle: null, color: null, level: 'l', pan: null, tilt: null },
+  ]);
+  const wrong = part => () => make({ preview_parts: [{ ...parts[0], ...part }] });
+  assert.throws(wrong({ tilt: 'p' }), /cannot use p for tilt\. Choose from t1 \(Arm 1\), t2 \(Arm 2\)/);
+  assert.throws(wrong({ color: 'Lamp' }), /cannot use Lamp for color/);
+  assert.throws(wrong({ color: null }), /needs a color or level group/);
+  assert.throws(wrong({ pattern: 'gobo' }));
+  assert.throws(wrong({ angle: 400 }));
+});
+
+test('a search result can be edited and sent back, without the channels', () => {
+  const saved = make().after;
+  const [found] = searchDmx([saved], { id: saved.id }).items;
+  assert.equal(found.modes[0].preview_automatic, true);
+  assert.equal(Object.hasOwn(found.modes[0], 'sources'), false);
+  const edited = found.modes[0].preview_parts.map(p => ({ ...p, pattern: 'spot', angle: 12 }));
+  const review = change(saved, { preview_parts: edited });
+  assert.deepEqual([review.warnings, review.blockers], [[], []]);
+  const { sources, ...rest } = review.after.modes[0];
+  assert.deepEqual(rest, saved.modes[0]);
+  assert.ok(sources.length && sources.every(s => s.pattern === 'spot' && s.angle === 12));
+  const [again] = searchDmx([review.after], { id: saved.id }).items;
+  assert.equal(again.modes[0].preview_automatic, false);
+  assert.deepEqual(again.modes[0].preview_parts, edited);
+  assert.equal(Object.hasOwn(change(review.after, { preview_parts: null }).after.modes[0], 'sources'), false);
+});
+
+test('saved preview parts outlive a new channel map only while their groups still fit', () => {
+  const saved = make({ preview_parts: parts }).after;
+  assert.deepEqual(make({}, []).after.modes[0].sources, undefined);
+  const same = change(saved, { channels: arms.channels, groups: arms.groups });
+  assert.deepEqual(same.after.modes[0].sources, saved.modes[0].sources);
+  // Correcting the travel keeps them too, and needs no channels.
+  const groups = arms.groups.map(g => g.tilt ? { ...g, tilt: { ...g.tilt, max: 200 } } : g);
+  const travel = change(saved, { groups });
+  assert.deepEqual(travel.after.modes[0].sources, saved.modes[0].sources);
+  assert.equal(travel.after.modes[0].groups[2].tilt.max, 200);
+  // The same ID on another channel is another part of the light.
+  const moved = change(saved, { groups: arms.groups.map(g => g.id === 't1' ? { ...g, tilt: { ...g.tilt, channel: 1 } } : g) });
+  assert.equal(moved.after.modes[0].sources, undefined);
+  assert.match(moved.warnings.join(' '), /Main loses its 3D preview parts/);
+  assert.throws(() => change(saved, {}), /nothing to change/);
+  assert.throws(() => change(saved, { name: 'Other', preview_parts: parts }), /complete channel list/);
+  assert.throws(() => make({ channels: undefined }), /complete channel list/);
+});
+
+test('the agent hears about movements the preview cannot follow', () => {
+  const gaps = extra => movementGaps(make(extra).after, { modes: [arms] });
+  assert.deepEqual(gaps(), []);
+  // Suggested groups cover one tilt only.
+  assert.match(gaps({ groups: undefined }).join(), /^Main, channel 3 \(tilt\) is in no tilt group/);
+  const level = { id: 't2', name: 'Arm 2', type: 'level', channel: 3, from: 0, to: 255 };
+  assert.match(gaps({ groups: arms.groups.map(g => g.id === 't2' ? level : g) }).join(), /channel 3 .*assumes 0 to 180°/);
 });

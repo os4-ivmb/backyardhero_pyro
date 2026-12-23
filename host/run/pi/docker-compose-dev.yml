@@ -43,10 +43,14 @@ services:
     ports:
       - "80:1776"    # Friendly URL: http://backyardhero/
       - "1776:1776"  # Historical URL: http://<host>:1776
+      # Host-only MCP and review UI. Never publish this relay to the LAN.
+      - "127.0.0.1:1777:1777"
       - "8090:8090"  # WebSocket server
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
+      - BYH_DEV_LOOPBACK=1
+      - BYH_MCP_ADMIN_TOKEN=${BYH_MCP_ADMIN_TOKEN:-}
       - SERIAL_PORT=${SERIAL_PORT:-/dev/byh_dongle}
       - SERIAL_BAUD=115200
       - LED_STATE_FILE=/data/ledstate

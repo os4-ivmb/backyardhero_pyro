@@ -33,6 +33,8 @@
 # baking in basePath=/builder so the app 404s at "/" -- and it bakes the
 # Supabase secret key into a distributed image.
 data/
+config/agent-connections.sqlite*
+config/agent-manager.key
 **/.env
 **/.env.local
 **/.env.development
