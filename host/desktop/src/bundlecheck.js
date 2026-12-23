@@ -12,8 +12,10 @@
  * main.js checks that list on the first start of each version.
  */
 
-const fs = require('fs');
 const path = require('path');
+// Electron's own fs shows app.asar as an empty folder, so its size never
+// matches the one recorded by the build, which runs in plain Node.
+const fs = process.versions.electron ? require('original-fs') : require('fs');
 
 const MANIFEST = 'bundle-files.json';
 const STAT_BATCH = 64;

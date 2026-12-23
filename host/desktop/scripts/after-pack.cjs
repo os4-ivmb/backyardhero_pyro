@@ -8,7 +8,9 @@
 //      modules are there.
 //   2. On macOS, checks that all native code is for the target CPU.
 //   3. Starts the packaged MCP helper and checks that it lists its tools.
-//   4. Lists the packaged files for the installed app to check (bundlecheck.js).
+//   4. Lists the packaged files for the installed app to check (bundlecheck.js),
+//      then runs that check in the packaged Electron, as the app will. Plain
+//      Node reads app.asar differently, so passing there proves nothing.
 
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -32,6 +34,22 @@ function checkPackagesExist(root) {
   const site = path.join(lib, version, 'site-packages');
   const missing = PACKAGES.filter((m) => !fs.existsSync(path.join(site, m, '__init__.py')));
   if (missing.length) throw new Error(`Packaged Python is missing: ${missing.join(', ')}`);
+}
+
+/** Run the app's own install check in the packaged Electron. */
+function checkInElectron(context, root) {
+  const name = context.packager.appInfo.productFilename;
+  const exe = context.electronPlatformName === 'darwin'
+    ? path.join(context.appOutDir, `${name}.app`, 'Contents', 'MacOS', name)
+    : path.join(context.appOutDir, `${name}.exe`);
+  const script = 'const { checkBundle } = require(process.argv[1]);'
+    + 'checkBundle(process.argv[2]).then((r) => console.log(JSON.stringify(r)));';
+  const out = execFileSync(exe, ['-e', script, path.join(__dirname, '..', 'src', 'bundlecheck.js'), root], {
+    encoding: 'utf8', timeout: 120000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  });
+  const r = JSON.parse(out);
+  if (!r.ok) throw new Error(`The app would reject this package as incomplete: ${r.bad.slice(0, 20).join(', ')}`);
+  console.log(`[after-pack] install check passes in Electron (${r.total} files)`);
 }
 
 exports.default = async (context) => {
@@ -69,4 +87,8 @@ exports.default = async (context) => {
   if (!JSON.parse(reply).result.tools.length) throw new Error('Packaged MCP helper lists no tools');
   console.log('[after-pack] packaged MCP helper OK');
   console.log(`[after-pack] listed ${writeManifest(root)} files`);
+  if (['win32', 'darwin'].includes(process.platform)
+      && context.electronPlatformName === process.platform && arch === process.arch) {
+    checkInElectron(context, root);
+  }
 };
