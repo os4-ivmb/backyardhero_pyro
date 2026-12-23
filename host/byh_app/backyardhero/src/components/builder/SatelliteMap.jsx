@@ -52,12 +52,25 @@ function MapView({ center, zoom }) {
 
 // Surface map-level ready / move events to the parent (used to record
 // the operator's pan/zoom into `_meta` so the saved layout reopens to
-// the same view).
+// the same view). Leaflet only measures its container on window resizes, so
+// also follow the editor's divider and full screen. Those resizes keep the
+// center, and shouldn't count as the operator moving the view.
 function MapEvents({ onMoveEnd }) {
   const map = useMap();
+  const resizing = useRef(false);
+  useEffect(() => {
+    const observer = new ResizeObserver(() => {
+      resizing.current = true;
+      map.invalidateSize();
+      resizing.current = false;
+    });
+    observer.observe(map.getContainer());
+    return () => observer.disconnect();
+  }, [map]);
   useEffect(() => {
     if (!onMoveEnd) return;
     const fn = () => {
+      if (resizing.current) return;
       const c = map.getCenter();
       onMoveEnd({ lat: c.lat, lng: c.lng, zoom: map.getZoom() });
     };
@@ -100,11 +113,12 @@ function MapReadyHandshake({ onReady }) {
 }
 
 // Receiver pin: small blue dot with the receiver short name underneath
-// and a red badge for the assigned-item count. Built as a divIcon so
+// and a badge for the assigned-item count. `bearing` (degrees clockwise
+// from north) adds an arrow toward the audience. Built as a divIcon so
 // we can style it with the app's existing tailwind tokens instead of
 // shipping bitmap icons through webpack (also dodges leaflet's
 // well-known "default marker icon 404 in webpack" issue).
-function makeReceiverIcon({ label, badge }) {
+function makeReceiverIcon({ label, badge, bearing }) {
   const labelHtml = label
     ? `<span class="byh-pin__label">${escapeHtml(String(label))}</span>`
     : "";
@@ -112,11 +126,25 @@ function makeReceiverIcon({ label, badge }) {
     badge != null && badge !== ""
       ? `<span class="byh-pin__badge">${escapeHtml(String(badge))}</span>`
       : "";
+  const aimHtml = bearing != null
+    ? `<span class="byh-pin__aim" style="transform:rotate(${Number(bearing)}deg)"></span>`
+    : "";
+  // Keep the label out from under an arrow that points down the map.
+  const above = bearing != null && Math.abs(bearing) > 90;
   return L.divIcon({
-    className: "byh-pin",
-    html: `<div class="byh-pin__dot">${badgeHtml}</div>${labelHtml}`,
+    className: above ? "byh-pin byh-pin--label-above" : "byh-pin",
+    html: `${aimHtml}<div class="byh-pin__dot">${badgeHtml}</div>${labelHtml}`,
     iconSize: [22, 22],
     iconAnchor: [11, 11],
+  });
+}
+
+function makeAudienceIcon() {
+  return L.divIcon({
+    className: "byh-pin byh-pin--audience",
+    html: `<div class="byh-pin__dot"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm-8 0a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm0 2c-2.3 0-7 1.2-7 3.5V19h14v-2.5C15 14.2 10.3 13 8 13Zm8 0-1 .1c1.2.8 2 2 2 3.4V19h6v-2.5c0-2.3-4.7-3.5-7-3.5Z"/></svg></div><span class="byh-pin__label">Audience</span>`,
+    iconSize: [30, 30],
+    iconAnchor: [15, 15],
   });
 }
 
@@ -202,38 +230,39 @@ function escapeHtml(s) {
   );
 }
 
-// Single draggable receiver marker. Memoised on label/badge/draggable
-// so updating other markers doesn't recreate this one's leaflet handle.
-function ReceiverMarker({
-  receiverKey,
-  position,
-  label,
-  badge,
-  draggable,
-  onDragEnd,
-}) {
-  const ref = useRef(null);
-  const icon = useMemo(
-    () => makeReceiverIcon({ label, badge }),
-    [label, badge]
-  );
-
+// react-leaflet moves a marker whenever `position` is a new array, even with
+// equal coordinates. The builder re-renders on every status poll and autosave,
+// so an inline array put a pin back at its saved spot in the middle of a drag.
+// Keep the array until the coordinates themselves change.
+function DragMarker({ position: { lat, lng }, onDragEnd, ...props }) {
+  const position = useMemo(() => [lat, lng], [lat, lng]);
   return (
     <Marker
-      ref={ref}
-      position={[position.lat, position.lng]}
-      icon={icon}
-      draggable={draggable}
+      position={position}
+      riseOnHover
       eventHandlers={{
-        dragend: () => {
-          const m = ref.current;
-          if (!m) return;
-          const ll = m.getLatLng();
-          onDragEnd?.(receiverKey, { lat: ll.lat, lng: ll.lng });
+        dragend: (e) => {
+          const ll = e.target.getLatLng();
+          onDragEnd?.({ lat: ll.lat, lng: ll.lng });
         },
       }}
+      {...props}
     />
   );
+}
+
+// Memoised on label/badge/bearing. A new icon also interrupts a drag.
+function ReceiverMarker({ label, badge, bearing, ...props }) {
+  const icon = useMemo(
+    () => makeReceiverIcon({ label, badge, bearing }),
+    [label, badge, bearing]
+  );
+  return <DragMarker icon={icon} {...props} />;
+}
+
+function AudienceMarker(props) {
+  const icon = useMemo(makeAudienceIcon, []);
+  return <DragMarker icon={icon} zIndexOffset={1000} {...props} />;
 }
 
 // Concentric safety-distance rings around a receiver. Radii come in as
@@ -256,6 +285,8 @@ function SafetyRings({ center, rings, mapZoom }) {
   }
   const visible = mapZoom == null || mapZoom >= 14;
   if (!visible) return null;
+  // Rings are under 15px apart below this, too tight for their labels.
+  const labelled = mapZoom == null || mapZoom >= 18;
 
   // Equirectangular approx: ~111,320 m per degree of latitude. Plenty
   // accurate for the <100m radii we're drawing.
@@ -297,12 +328,14 @@ function SafetyRings({ center, rings, mapZoom }) {
                 }}
               />
             </>
-            <Marker
-              position={[labelLat, center.lng]}
-              icon={makeRingLabelIcon(r.label)}
-              interactive={false}
-              keyboard={false}
-            />
+            {labelled ? (
+              <Marker
+                position={[labelLat, center.lng]}
+                icon={makeRingLabelIcon(r.label)}
+                interactive={false}
+                keyboard={false}
+              />
+            ) : null}
           </React.Fragment>
         );
       })}
@@ -318,6 +351,9 @@ export default function SatelliteMap({
   onMarkerDragEnd,
   onMoveEnd,
   onMapReady,
+  // Optional { lat, lng } of the audience, draggable like a receiver.
+  audience = null,
+  onAudienceDragEnd,
   // Optional concentric safety rings drawn around every marker.
   // Pass an array of `{ radiusM, label }` -- e.g. NFPA "70 ft per inch
   // of shell diameter" rule of thumb fed in from SpatialLayoutMap.
@@ -388,16 +424,23 @@ export default function SatelliteMap({
                 />
               ) : null}
               <ReceiverMarker
-                receiverKey={m.key}
                 position={m.position}
                 label={m.label}
                 badge={m.badge}
+                bearing={m.bearing}
                 draggable={draggable}
-                onDragEnd={onMarkerDragEnd}
+                onDragEnd={(point) => onMarkerDragEnd?.(m.key, point)}
               />
             </React.Fragment>
           ) : null
         )}
+        {audience ? (
+          <AudienceMarker
+            position={audience}
+            draggable={draggable}
+            onDragEnd={onAudienceDragEnd}
+          />
+        ) : null}
         {highlight ? (
           <DistanceHighlight
             a={highlight.a}

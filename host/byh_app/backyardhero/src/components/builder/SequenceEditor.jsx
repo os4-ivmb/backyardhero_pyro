@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { FiPlus, FiX, FiTrash2 } from "react-icons/fi";
 import { MdDragIndicator } from "react-icons/md";
 
@@ -95,9 +95,10 @@ function StepModeBar({ step, onUpdateStep }) {
   );
 }
 
-function StepItem({ item, receiverLabels, lights, offsetMs, dropBefore, dragging, onDragState, onEdit, onRemove }) {
+function StepItem({ item, selected, revealRef, receiverLabels, lights, offsetMs, dropBefore, dragging, onDragState, onEdit, onRemove }) {
   return (
     <div
+      ref={revealRef}
       draggable
       data-seq-item-id={item.id}
       onDragStart={(e) => {
@@ -116,6 +117,7 @@ function StepItem({ item, receiverLabels, lights, offsetMs, dropBefore, dragging
         "group relative flex items-stretch gap-2 rounded-sm border border-border-subtle bg-surface-2 pr-1 cursor-grab active:cursor-grabbing",
         isDmxItem(item) && "border-dashed",
         isControlItem(item) && "border-purple-500/70",
+        selected && "ring-2 ring-accent",
         dragging && "opacity-40"
       )}
     >
@@ -157,6 +159,8 @@ function StepItem({ item, receiverLabels, lights, offsetMs, dropBefore, dragging
 
 export default function SequenceEditor({
   steps,
+  selectedItem,
+  revealRequest,
   receiverLabels,
   lights,
   onAddToStep,
@@ -172,6 +176,13 @@ export default function SequenceEditor({
   // Where a dragged cue would be inserted: { stepId, beforeId }.
   const [cueDrop, setCueDrop] = useState(null);
   const [draggingItemId, setDraggingItemId] = useState(null);
+
+  // A fresh request also brings the same cue back after a manual scroll.
+  // Its step and the step's cue list scroll on separate axes.
+  const revealRef = useRef(null);
+  useEffect(() => {
+    if (revealRequest) revealRef.current?.scrollIntoView({ inline: "center", block: "center" });
+  }, [revealRequest]);
 
   const handleDragState = (itemId) => {
     setDraggingItemId(itemId);
@@ -287,6 +298,8 @@ export default function SequenceEditor({
                   <StepItem
                     key={item.id}
                     item={item}
+                    selected={selectedItem?.id === item.id}
+                    revealRef={revealRequest?.id === item.id ? revealRef : null}
                     receiverLabels={receiverLabels}
                     lights={lights}
                     offsetMs={

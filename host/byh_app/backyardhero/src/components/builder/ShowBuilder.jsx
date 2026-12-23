@@ -40,6 +40,7 @@ import HistoryPanel from "./HistoryPanel";
 import SequenceEditor from "./SequenceEditor";
 import ControlDialog from "./ControlDialog";
 import { ITEM_TYPE_CONTROL, cueNumber } from "@/util/control";
+import { describeReceiverChange, removeShowReceiver, withPlacementIds } from "@/util/showEdits";
 import { AddInventoryForm } from "../inventory/InventoryManager";
 import { inventoryDelay, isSingleShot, singleShotOptions, singleShotTypes } from "@/util/singleShot";
 import { SegmentsBadge } from "../inventory/InventoryList";
@@ -93,9 +94,7 @@ import {
   availableDevicesFromShowReceivers,
   deriveShowReceiversFromLegacy,
   entryKind,
-  highestUsedCueForReceiver,
   isBilusocnEntry,
-  itemsCountForReceiver,
   buildShowReceiverCueMap,
   verifyShowReceivers,
 } from "@/util/showReceivers";
@@ -3490,8 +3489,7 @@ const stepOrderKey = (arr) =>
   arr.filter((i) => i.stepId != null).map((i) => `${i.stepId}:${i.id}`).join("|");
 // Whether two item lists differ in a way worth recording as a history step.
 // A pure object-reference churn with identical ids/placement/fields (e.g. a
-// no-op inventory refresh) is NOT a change; an id remap (new ids) IS -- that
-// path is folded into the current step by the reassign flag, not recorded.
+// no-op inventory refresh) is NOT a change; an id remap (new ids) IS.
 const itemsDiffer = (prev, next) => {
   prev = prev || [];
   next = next || [];
@@ -3555,7 +3553,7 @@ const historyStorageKey = (showId) => (showId != null ? `${HISTORY_STORAGE_PREFI
 // Tolerates benign object churn (new refs, merged inventory fields).
 const itemsFingerprint = (arr) =>
   (arr || [])
-    .map((i) => `${i.id}:${i.startTime}:${i.duration}:${i.zone}:${i.target}:${i.locked ? 1 : 0}${i.dmx || i.control ? JSON.stringify(i.dmx || i.control) : ""}`)
+    .map((i) => `${i.id}:${i.stepId ?? ""}:${i.itemId ?? ""}:${i.startTime}:${i.duration}:${i.zone}:${i.target}:${i.locked ? 1 : 0}${i.dmx || i.control ? JSON.stringify(i.dmx || i.control) : ""}`)
     .join("|");
 
 const saveHistoryToSession = (showId, hist) => {
@@ -3690,18 +3688,18 @@ const ShowBuilder = (props) => {
   const [addType, setAddType] = useState(null);
   // Adding several looks in a row should not mean picking the type each time.
   const lastAddWasLookRef = useRef(false);
-  const [selectedItem, setSelectedItem] = useState(false);
+  // Keep the selection live across grid reassignments and timeline drags.
+  const [selectedId, setSelectedId] = useState(null);
+  const selectedItem = useMemo(
+    () => selectedId == null ? null : items.find((it) => it.id === selectedId),
+    [items, selectedId]
+  );
+  const setSelectedItem = (item) => setSelectedId(item?.id ?? null);
   const [selectedItems, setSelectedItems] = useState([]);
-  // ---- Undo / redo history for timeline items ---------------------------
-  // A linear list of `items` snapshots with human labels, plus an `index`
-  // pointing at the current state. Every timeline mutation routes through the
-  // single `setItems` in this component and always produces a fresh array of
-  // fresh item objects (moves/edits/deletes all spread), so a captured `items`
-  // reference is an immutable point-in-time snapshot -- safe to stash and
-  // restore wholesale. Kept in state (not a ref) so the History panel can
-  // render it and let the operator jump to any step. `timeTravelRef` marks a
-  // setItems that came from a history jump so the watcher doesn't re-record it;
-  // `hydratingRef` marks a fresh show load so history resets to a clean base.
+  const [revealRequest, setRevealRequest] = useState(null);
+  // History stores the items and receiver list from each edit together.
+  // Both arrays are updated immutably so the History panel can restore them
+  // by reference. Skip recording a jump, and reset on a fresh show load.
   const HISTORY_LIMIT = 100;
   const [history, setHistory] = useState({ entries: [], index: -1 });
   const historyStateRef = useRef(history);
@@ -3709,16 +3707,12 @@ const ShowBuilder = (props) => {
   const historyIdRef = useRef(0);
   const timeTravelRef = useRef(false);
   const hydratingRef = useRef(false);
-  // Marks the internal id-renumber `setItems` (see the itemsFixed effect) so the
-  // history watcher folds it into the current step instead of logging a phantom
-  // "Change" entry -- the renumber is cosmetic and must never be its own undo.
-  const reassignRef = useRef(false);
-  // The last `items` the history watcher actually processed. Starts null so the
+  // The last snapshot the history watcher actually processed. Starts null so the
   // watcher's unavoidable mount run (which fires with the pre-hydration items,
   // before a staged show's cues have committed) is skipped instead of eating
   // the hydration reset -- otherwise the real load lands as a recordable
   // [] -> cues change and one undo wipes the whole timeline.
-  const lastSeenItemsRef = useRef(null);
+  const lastSnapshotRef = useRef(null);
   // Latest items, so the global keydown listener + undo/redo read current
   // state without re-subscribing on every change.
   const itemsRef = useRef(items);
@@ -3762,7 +3756,6 @@ const ShowBuilder = (props) => {
   // derived from it below. Persisted via the `show_receivers` column.
   const [showReceivers, setShowReceivers] = useState([]);
   const [currentIndex, setCurrentIndex] = useState(50);
-  const [itemsFixed, setItemsFixed] = useState(false);
   // Non-blocking authoring warnings (Show Details tab + its header badge).
   // The Bilusocn spacing check needs the dongle's live repeat setting;
   // without a daemon (cloud editor) it falls back to the default.
@@ -3995,6 +3988,13 @@ const ShowBuilder = (props) => {
     () => groupItemsIntoSteps(showConfig.steps, items),
     [showConfig.steps, items]
   );
+  const stepNumbers = useMemo(
+    () => isSequence ? new Map(sequenceSteps.map((s) => [s.id, s.number])) : null,
+    [isSequence, sequenceSteps]
+  );
+  const placementTime = (item) => stepNumbers
+    ? `Step ${stepNumbers.get(String(item.stepId)) ?? "?"}`
+    : formatShowClock(Number(item.startTime) || 0);
   const updateShowConfig = (updater) =>
     setShowMetadata((md) => ({
       ...md,
@@ -4177,21 +4177,6 @@ const ShowBuilder = (props) => {
   }, [showReceivers, receiverLabels]);
 
   useEffect(() => {
-    if (items.length && !itemsFixed) {
-      // Reassign IDs sequentially starting from 1
-      const updatedItems = items.map((item, index) => ({
-        ...item,
-        id: index + 1
-      }));
-      // Cosmetic renumber only: fold it into the current history step rather
-      // than recording an undoable "Change".
-      reassignRef.current = true;
-      setItems(updatedItems);
-      setItemsFixed(true);
-    }
-  }, [items, itemsFixed]);
-
-  useEffect(() => {
     if(items.length > 0){
       setCurrentIndex(items.reduce((max, obj) => (obj.id > max.id ? obj : max), items[0]).id + 1);
     }
@@ -4227,6 +4212,7 @@ const ShowBuilder = (props) => {
     // Loading (or clearing) a show replaces `items` wholesale; the history
     // watcher below turns this into a clean baseline rather than an undo step.
     hydratingRef.current = true;
+    clearSelection();
 
     setSaveStatus("idle");
     const recovered = recoverDraft(stagedShow);
@@ -4244,7 +4230,7 @@ const ShowBuilder = (props) => {
       } catch (e) {
         console.error('Failed to parse display_payload for show:', source.id, e);
       }
-      refreshInventory(newItems);
+      refreshInventory(withPlacementIds(newItems));
       // Multi-track hydration. The store normalises legacy single-track
       // audioFile payloads into a one-element array, so we just trust
       // audioTracks here. Each track already carries its own bpm fields.
@@ -4513,6 +4499,7 @@ const ShowBuilder = (props) => {
   };
 
   const handleItemSelect = (item, isMultiSelect) => {
+    setRevealRequest(null);
     if (isMultiSelect) {
       // Locked cues can't join a multi-selection (they can't be multi-dragged);
       // they show a red outline on the timeline to signal this. Single-select
@@ -4568,6 +4555,7 @@ const ShowBuilder = (props) => {
   const clearSelection = () => {
     setSelectedItem(false);
     setSelectedItems([]);
+    setRevealRequest(null);
   };
 
   // Keep the multi-selection pointing at the LIVE item objects. selectedItems
@@ -4592,54 +4580,39 @@ const ShowBuilder = (props) => {
     });
   }, [items]);
 
-  // Record timeline changes into the undo history. Runs after each `items`
-  // change. Each user action (drag, add, delete, edit, chain) commits to
-  // `items` exactly once, so one change == one recordable history step.
+  // React batches both updates for receiver removal or migration. Capture
+  // them together so a history jump never restores cues without their row.
   useEffect(() => {
-    // Mount run (or any re-run without a real items change): adopt items as the
-    // starting point but DON'T consume the hydration flag -- the staged show's
-    // cues commit on a later pass, and that pass is the one that should reset.
-    if (lastSeenItemsRef.current === null || items === lastSeenItemsRef.current) {
-      lastSeenItemsRef.current = items;
-      return;
-    }
-    lastSeenItemsRef.current = items;
+    const last = lastSnapshotRef.current;
+    const snapshot = { items, showReceivers };
+    lastSnapshotRef.current = snapshot;
+    // The mount render precedes hydration. Don't consume its reset flag.
+    if (!last || (last.items === items && last.showReceivers === showReceivers)) return;
     // Fresh show load / clear: restore this show's saved history if it still
     // matches the loaded cues; otherwise start a clean baseline entry.
     if (hydratingRef.current) {
       hydratingRef.current = false;
       const saved = loadHistoryFromSession(currentShowIdRef.current);
-      if (saved && itemsFingerprint(saved.entries[saved.index].items) === itemsFingerprint(items)) {
+      const present = saved?.entries[saved.index];
+      if (present && saved.entries.every((e) => Array.isArray(e.showReceivers)) &&
+          !describeReceiverChange(present.showReceivers, showReceivers) &&
+          itemsFingerprint(present.items) === itemsFingerprint(items)) {
         // Point the restored "present" entry at the live (freshly merged) items
         // so a jump back to it restores live-shaped objects, and bump the id
         // counter past anything restored so new steps stay unique.
         const entries = saved.entries.slice();
-        entries[saved.index] = { ...entries[saved.index], items };
+        entries[saved.index] = { ...present, ...snapshot };
         historyIdRef.current = entries.reduce((m, e) => Math.max(m, e.id || 0), historyIdRef.current);
         setHistory({ entries, index: saved.index });
         return;
       }
       historyIdRef.current += 1;
-      setHistory({ entries: [{ id: historyIdRef.current, parentId: null, label: "Loaded show", items }], index: 0 });
+      setHistory({ entries: [{ id: historyIdRef.current, parentId: null, label: "Loaded show", ...snapshot }], index: 0 });
       return;
     }
     // The change produced by a history jump itself -- index already moved.
     if (timeTravelRef.current) {
       timeTravelRef.current = false;
-      return;
-    }
-    // The cosmetic id-renumber (itemsFixed effect): fold the new item refs into
-    // the current step so future diffs stay accurate, but don't log a phantom
-    // step. Must run before the record branch, which id-based diffing would
-    // otherwise treat as a wholesale change (every id is "new").
-    if (reassignRef.current) {
-      reassignRef.current = false;
-      setHistory((h) => {
-        if (h.index < 0) return h;
-        const entries = h.entries.slice();
-        entries[h.index] = { ...entries[h.index], items };
-        return { ...h, entries };
-      });
       return;
     }
     // Record a new step. Append-only: we never truncate the "redo" branch, so
@@ -4648,13 +4621,13 @@ const ShowBuilder = (props) => {
     // can compare against the right snapshot even after undo+edit.
     setHistory((h) => {
       const cur = h.entries[h.index];
-      if (cur && cur.items === items) return h;
+      const receiverChange = cur && describeReceiverChange(cur.showReceivers, showReceivers);
       // Object-identity churn with no meaningful field/placement change (e.g. a
       // no-op inventory refresh): keep the present entry pointed at the live
       // refs so later diffs compare correctly, but add no step.
-      if (cur && !itemsDiffer(cur.items, items)) {
+      if (cur && !receiverChange && !itemsDiffer(cur.items, items)) {
         const entries = h.entries.slice();
-        entries[h.index] = { ...cur, items };
+        entries[h.index] = { ...cur, ...snapshot };
         return { ...h, entries };
       }
       let entries = [...h.entries];
@@ -4668,11 +4641,15 @@ const ShowBuilder = (props) => {
         // “Reverted to …”") when jumping to a marker and editing from it.
         const label = cur.kind === "revert" ? cur.label : `Reverted to “${cur.label}”`;
         historyIdRef.current += 1;
-        base = { id: historyIdRef.current, parentId: cur.id, kind: "revert", label, items: cur.items };
+        base = { ...cur, id: historyIdRef.current, parentId: cur.id, kind: "revert", label };
         entries.push(base);
       }
       historyIdRef.current += 1;
-      const entry = { id: historyIdRef.current, parentId: base ? base.id : null, label: describeItemsChange(base ? base.items : [], items), items };
+      const entry = {
+        id: historyIdRef.current, parentId: base ? base.id : null,
+        label: receiverChange || describeItemsChange(base ? base.items : [], items),
+        ...snapshot,
+      };
       entries.push(entry);
       let index = entries.length - 1;
       if (entries.length > HISTORY_LIMIT) {
@@ -4682,7 +4659,7 @@ const ShowBuilder = (props) => {
       }
       return { entries, index };
     });
-  }, [items]);
+  }, [items, showReceivers]);
 
   // Persist the current show's history to sessionStorage on every change, so it
   // survives switching shows / a remount within the session. Reads the show id
@@ -4698,8 +4675,11 @@ const ShowBuilder = (props) => {
   const goToHistory = (index) => {
     const h = historyStateRef.current;
     if (index < 0 || index >= h.entries.length || index === h.index) return;
-    timeTravelRef.current = true;
+    // A revert marker may share both references with its original entry.
+    // In that case there is no state change for the watcher to consume.
+    timeTravelRef.current = h.entries[index].items !== items || h.entries[index].showReceivers !== showReceivers;
     setItems(h.entries[index].items);
+    setShowReceivers(h.entries[index].showReceivers);
     setHistory((prev) => ({ ...prev, index }));
     clearSelection();
   };
@@ -4712,7 +4692,7 @@ const ShowBuilder = (props) => {
   const clearHistory = () => {
     clearHistoryStorage(currentShowIdRef.current);
     historyIdRef.current += 1;
-    setHistory({ entries: [{ id: historyIdRef.current, parentId: null, label: "Current state", items: itemsRef.current }], index: 0 });
+    setHistory({ entries: [{ id: historyIdRef.current, parentId: null, label: "Current state", items, showReceivers }], index: 0 });
   };
 
   // Refs so the global keydown listener always calls the latest closures.
@@ -4761,12 +4741,18 @@ const ShowBuilder = (props) => {
 
   const handleItemDelete = async (item) => {
     if (!item) return;
+    const cue = cueNumber(item);
+    const where = cue == null ? itemPlace(item, receiverLabels, lights) : `Cue ${cue}`;
+    const showId = currentShowIdRef.current;
     const ok = await asyncConfirm({
-      message: `Remove "${item.name}" from the show?`,
+      title: `Remove “${item.name}” from this show?`,
+      message: `${item.zone} · ${where} · ${placementTime(item)}`,
+      okLabel: "Remove",
       destructive: true,
     });
-    if (!ok) return;
+    if (!ok || currentShowIdRef.current !== showId || itemsRef.current !== items) return;
     setItems((prevItems) => prevItems.filter((it) => it.id !== item.id));
+    if (copySourceItem?.id === item.id) cancelCopyItem();
     clearSelection();
   };
 
@@ -5150,6 +5136,7 @@ const ShowBuilder = (props) => {
       audioTracks: tracksForState,
       audioOffsetMs: audioOffsetMsForState,
       showReceivers,
+      receiverLabels,
       receiverLocations,
       showConfig,
     };
@@ -5441,7 +5428,7 @@ const ShowBuilder = (props) => {
     } else {
       setItems(newItems);
     }
-    setItemsFixed(false); // Allow ID reassignment
+    clearSelection();
   };
 
   // ---- Show receivers (target grid) editing -----------------------------
@@ -5520,25 +5507,13 @@ const ShowBuilder = (props) => {
     setFixtureEdit(null);
   };
 
-  // Remove a receiver/zone from the show. Blocked when items still target
-  // it; the operator must delete those items first to avoid orphaning.
-  const handleRemoveReceiver = async (receiverId) => {
-    const count = itemsCountForReceiver(items, receiverId);
-    if (count > 0 && isDmxEntry(showReceivers.find((e) => e?.id === receiverId))) {
-      await asyncAlert(`${count} look${count === 1 ? " runs" : "s run"} on ${receiverId}. Delete or move ${count === 1 ? "it" : "them"} first.`);
-      return;
-    }
-    if (count > 0) {
-      const highest = highestUsedCueForReceiver(items, receiverId);
-      await asyncAlert(
-        `${count} item${count === 1 ? '' : 's'} on this show still target ` +
-          `${receiverId} (highest cue: ${highest}). Delete or move those ` +
-          `items first.`
-      );
-      return;
-    }
-    if (!(await asyncConfirm({ message: `Remove ${receiverId} from this show?`, destructive: true }))) return;
-    setShowReceivers((prev) => prev.filter((e) => !e || e.id !== receiverId));
+  // The grid confirms the full count first, including actions sharing a cue.
+  const handleRemoveReceiver = (receiverId) => {
+    const next = removeShowReceiver(items, showReceivers, receiverId);
+    setItems(next.items);
+    setShowReceivers(next.showReceivers);
+    clearSelection();
+    if (copyMode) cancelCopyItem();
   };
 
   // Migrate / swap every cue on one receiver to another (from the Target
@@ -5766,6 +5741,8 @@ const ShowBuilder = (props) => {
               {isSequence ? (
                 <SequenceEditor
                   steps={sequenceSteps}
+                  selectedItem={selectedItem}
+                  revealRequest={revealRequest}
                   receiverLabels={receiverLabels}
                   lights={lights}
                   onAddToStep={openAddModalForStep}
@@ -5779,6 +5756,7 @@ const ShowBuilder = (props) => {
               ) : (
               <Timeline
                 persistKey="editor"
+                revealRequest={revealRequest}
                 inventory={inventory}
                 firingProfiles={profiles}
                 onPreview={simulationEnabled ? (cue) => {
@@ -6138,8 +6116,19 @@ const ShowBuilder = (props) => {
 
               {activeTab === "target" && (
                 <ShowTargetGrid
+                  key={`grid-${showMetadata.id}`}
                   items={items}
                   setItems={setItems}
+                  selectedItem={selectedItem}
+                  selectedItems={selectedItems}
+                  stepNumbers={stepNumbers}
+                  placementTime={placementTime}
+                  onSelectItem={(item) => handleItemSelect(item, false)}
+                  onRevealItem={(item) => {
+                    handleItemSelect(item, false);
+                    setRevealRequest({ id: item.id });
+                  }}
+                  onDeleteItem={handleItemDelete}
                   availableDevices={availableDevices}
                   showReceivers={showReceivers}
                   receiverLabels={receiverLabels}
@@ -6150,7 +6139,10 @@ const ShowBuilder = (props) => {
                   onEditReceiver={openEditReceiverModal}
                   onRemoveReceiver={handleRemoveReceiver}
                   onAddToTarget={openAddModalAtTarget}
-                  onEditItem={openEditModal}
+                  onEditItem={(item) => {
+                    handleItemSelect(item, false);
+                    openEditModal(item);
+                  }}
                   onAddFixture={(receiverId, address) => setFixtureEdit({ receiverId, fixture: null, address })}
                   onEditFixture={(receiverId, fixture) => setFixtureEdit({ receiverId, fixture, address: null })}
                   onChangeFixtures={setReceiverFixtures}
@@ -6194,6 +6186,8 @@ const ShowBuilder = (props) => {
                   receiverLocations={receiverLocations}
                   setReceiverLocations={setReceiverLocations}
                   onSaveLocations={saveReceiverLocations}
+                  audienceYaw={showConfig.audienceAngle?.yaw}
+                  className="h-full min-h-[14rem]"
                 />
               )}
 

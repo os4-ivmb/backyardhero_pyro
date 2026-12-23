@@ -1303,6 +1303,81 @@ test("custom fans face the audience, and elevation, rising tails and fountain sp
   assert.ok(sizes.every((size, i) => !i || size > sizes[i - 1]));
 });
 
+test("receivers face the audience's spot from wherever they stand", () => {
+  const receivers = { A: { cues: { A: [1] } }, B: { cues: { B: [1] } } };
+  const cues = [{ zone: "A", target: 1 }, { zone: "B", target: 1 }];
+  const pins = { A: { lat: 47, lng: -121.0004 }, B: { lat: 47, lng: -120.9996 } };
+  const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-6, `${actual} != ${expected}`);
+
+  // South of the midpoint: the outer receivers toe in by the same amount.
+  const south = layoutOrigins(cues, receivers, { ...pins, _audience: { lat: 46.9995, lng: -121 } });
+  near(south.audience.yaw, 0);
+  assert.ok(south.audience.z > 50 && south.audience.z < 60);
+  const [a, b] = cues.map(south.originOf);
+  assert.ok(a.yaw > 0.4 && a.yaw < 0.6);
+  near(a.yaw, -b.yaw);
+  // An audience to the east is viewed from +X.
+  near(layoutOrigins(cues, receivers, { ...pins, _audience: { lat: 47, lng: -120.999 } }).audience.yaw, Math.PI / 2);
+
+  assert.equal(south.pins.length, 2, "the audience isn't a receiver");
+  for (const locations of [pins, { ...pins, _audience: { lat: "47", lng: -121 } }, { _audience: { lat: 47, lng: -121 } }, null]) {
+    const layout = layoutOrigins(cues, receivers, locations);
+    assert.equal(layout.audience, null);
+    assert.ok(layout.pins.every((pin) => pin.yaw === undefined));
+  }
+});
+
+test("a fan spreads across its own sightline to the audience, not the shared angle", (t) => {
+  const { canvas, draw } = captureFrames(t);
+  const effect = { ...generateEffect({ type: "CAKE_200G" }, "comet"), shots: 5, fanSize: 5 };
+  const item = { type: "CAKE_200G", duration: 5, zone: "A", target: 1, metadata: withEffect({}, effect) };
+  const width = (locations, yaw) => {
+    const scene = buildScene({ items: [item], locations });
+    const xs = draw(makeRenderer(canvas(), scene, { yaw, pitch: 0.2, zoom: 1 }, true, 0), 0.85).map(([x,,w]) => x + w / 2);
+    return Math.max(...xs) - Math.min(...xs);
+  };
+  const A = { lat: 47, lng: -121 };
+  const east = { A, _audience: { lat: 47, lng: -120.999 } };
+  assert.ok(width(east, Math.PI / 2) > 3 * width(east, 0));
+  assert.ok(width({ A }, 0) > 3 * width({ A }, Math.PI / 2));
+});
+
+test("the audience view stands at the spot, frames the show and hides what is behind it", () => {
+  const seat = { eye: true, yaw: 0, pitch: 0, zoom: 1 };
+  const at = (x, z) => ({ x, z, yaw: Math.atan2(x, z) });
+  const pins = [{ x: -20, z: 0 }, { x: 20, z: 0 }];
+  for (const audience of [at(0, 50), at(0, 15), at(60, 0), at(-30, -200)]) {
+    for (const [w, h] of [[1500, 420], [360, 320]]) {
+      const scene = { pins, height: 80, audience };
+      const project = cameraFor(scene, w, h, seat);
+      for (const pin of pins) {
+        const base = project(pin.x, 0, pin.z), top = project(pin.x, 60, pin.z);
+        assert.ok(base.scale > 0 && base.y < h, JSON.stringify([audience, w, base]));
+        // Right up close in a narrow window, the lens stops at 110 degrees.
+        if (w > 360 || audience.z !== 15) assert.ok(base.x > 0 && base.x < w, JSON.stringify([audience, w, base]));
+        assert.ok(top.y < base.y);
+      }
+      // The eye-height horizon crosses every upright at 1.6 m.
+      const far = project(audience.x - Math.sin(audience.yaw) * 1e7, 0, audience.z - Math.cos(audience.yaw) * 1e7);
+      assert.ok(Math.abs(far.y - project.horizon) < 0.5);
+      assert.equal(project(audience.x * 1.5, 1, audience.z * 1.5).scale, 0);
+    }
+  }
+  // Off to one side, the outermost receivers still sit evenly in the frame.
+  const aside = cameraFor({ pins, height: 80, audience: at(30, 45) }, 1500, 420, seat);
+  const [first, last] = pins.map((pin) => aside(pin.x, 1.6, pin.z).x - 750);
+  assert.ok(first < 0 && last > 0 && Math.abs(first + last) < 1);
+  // Closer receivers look bigger, and moving back shrinks the whole show.
+  const project = (z) => cameraFor({ pins, height: 80, audience: at(0, z) }, 1500, 420, seat);
+  assert.ok(project(150)(0, 0, 20).scale > project(150)(0, 0, -20).scale);
+  assert.ok(project(400)(0, 0, 0).scale < project(150)(0, 0, 0).scale);
+  // Turning right moves the show left. Looking up moves it down.
+  const scene = { pins, height: 80, audience: at(0, 80) };
+  const straight = cameraFor(scene, 1500, 420, seat)(0, 0, 0);
+  assert.ok(cameraFor(scene, 1500, 420, { ...seat, yaw: -0.2 })(0, 0, 0).x < straight.x);
+  assert.ok(cameraFor(scene, 1500, 420, { ...seat, pitch: 0.2 })(0, 0, 0).y > straight.y);
+});
+
 test("fan paths face the saved audience, independent of the current camera", (t) => {
   const { canvas, draw } = captureFrames(t);
   const audience = Math.PI / 2;

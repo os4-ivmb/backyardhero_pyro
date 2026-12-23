@@ -4,7 +4,7 @@
 
 1. In **Settings → Show config**, enable **3D previews in this browser**. It starts off. A timeline show's **Show Details → 3D simulation** can also override this default. Save the show to share that choice.
 2. Open **Inventory**, edit an item and expand **3D simulation**. For a pack, select a numbered shell or the default for cues without a shell number. Use the player to check the animation. The dashed line marks its visual height.
-3. Open **Show Layout** to check the placement of receivers. The preview uses the relative positions of assigned map pins. Amber markers indicate estimated positions for missing coordinates. Moving the map viewport doesn't move the effects.
+3. Open **Show Layout** to check the placement of receivers. The preview uses the relative positions of assigned map pins. Amber markers indicate estimated positions for missing coordinates. Moving the map viewport doesn't move the effects. Choose **Place audience** and drag the green dot to where people will watch from.
 4. In the editor, open **3D Preview** or right-click a cue and choose **Preview in 3D**. Play, pause, rewind or scrub the shared timeline. Drag the sky to orbit, use the zoom buttons or reset the camera. The console also shows the preview before a show is loaded. Manual sequences have no fixed timeline and don't use this view.
 
 ### Cue angle and elevation
@@ -19,9 +19,17 @@ In **Racks**, click the pencil above the grid for the left-to-right spread acros
 
 Both sweeps default to 0°. The preview spaces the angles evenly across the whole grid, including empty cells. A single row or column stays at 90°. Saved sweeps apply to existing single and fused rack cues the next time you open the preview. Drag the sky to see the spread from the side.
 
+### Audience position
+
+In **Show Layout**, choose **Place audience** and drag the green dot to the viewing area. The arrow on each receiver shows where it faces. In 3D, each receiver turns toward the dot, so its fans and column sweeps spread across its own line of sight. The caption shows the distance from the dot to the closest receiver. **Show distances** lists the rest.
+
+In the 3D preview, **Audience view** stands at the dot at eye level. Distance and height appear as they would from that spot, so a closer audience looks up more steeply. Drag to look around. Choose **Audience view** again to return to the overview, which looks from the same side.
+
+The dot saves with the receiver positions and overrides the audience angle below. **Remove audience** returns to the saved angle.
+
 ### Audience angle and framing
 
-In the editor or console, drag the sky until you see the show from the audience's position. Choose **Set audience angle**. The show remembers the direction and tilt. Fans and sweeps now spread left to right across that sightline. Orbit to inspect them from another side, then choose **Update audience angle** to change the saved angle or **×** to clear it.
+For a show without an audience position, you can save a viewing direction instead. In the editor or console, drag the sky until you see the show from the audience's position. Choose **Set audience angle**. The show remembers the direction and tilt. Fans and sweeps now spread left to right across that sightline. Orbit to inspect them from another side, then choose **Update audience angle** to change the saved angle or **×** to clear it.
 
 **Fit to window** returns to the saved angle and centers the receiver pins with about 15% of the width free on each side. Deep layouts may need more side space to keep every pin visible. The framing adjusts when you resize the preview or enter full screen. For closely spaced receivers, tall effects may extend above the window. Choose **Reset view** to see the full height from the saved angle.
 

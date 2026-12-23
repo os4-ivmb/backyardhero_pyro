@@ -194,18 +194,47 @@ a { color: inherit; text-decoration: none; }
   cursor: grab;
 }
 .byh-pin__dot:active { cursor: grabbing; }
+/* Arrow from the receiver toward the audience, rotated by its bearing. */
+.byh-pin__aim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.byh-pin__aim::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% - 1px);
+  transform: translateX(-50%);
+  border: 6px solid transparent;
+  border-top-width: 0;
+  border-bottom: 10px solid rgb(var(--ok));
+  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.9));
+}
+.byh-pin--audience .byh-pin__dot {
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  background: rgb(var(--ok));
+  color: rgb(var(--fg-oncritical));
+}
+.byh-pin--audience .byh-pin__dot svg { width: 16px; height: 16px; }
+.byh-pin--audience .byh-pin__label { top: 31px; }
+.byh-pin--label-above .byh-pin__label { top: auto; bottom: 25px; }
 .byh-pin__label {
   position: absolute;
-  top: 22px;
+  top: 24px;
   left: 50%;
   transform: translateX(-50%);
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.02em;
+  line-height: 1.2;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(10, 12, 16, 0.78);
   color: rgb(var(--accent-fg));
-  text-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.85),
-    0 0 4px rgba(0, 0, 0, 0.6);
   white-space: nowrap;
   pointer-events: none;
 }
@@ -217,14 +246,14 @@ a { color: inherit; text-decoration: none; }
   height: 16px;
   padding: 0 4px;
   border-radius: 999px;
-  background: rgb(var(--danger));
-  color: rgb(var(--fg-oncritical));
+  background: rgb(var(--surface-2));
+  color: rgb(var(--fg-primary));
   font-size: 9px;
   font-weight: 700;
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 1.5px solid rgb(var(--surface-base));
+  border: 1px solid rgb(var(--fg-muted));
   pointer-events: none;
   line-height: 1;
 }

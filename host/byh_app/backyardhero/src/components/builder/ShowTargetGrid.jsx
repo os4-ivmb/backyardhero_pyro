@@ -1,7 +1,10 @@
 import React, { useMemo, useState } from "react";
 import {
   DndContext,
-  useDraggable,
+  useSensor,
+  useSensors,
+  PointerSensor,
+  KeyboardSensor,
   useDroppable,
   closestCenter,
   DragOverlay,
@@ -9,7 +12,9 @@ import {
 import { MdEdit, MdSwapHoriz, MdAdd, MdDeleteOutline } from "react-icons/md";
 import { FaTriangleExclamation, FaCircleQuestion } from "react-icons/fa6";
 import { itemColorOf } from "@/constants";
-import { controlItems, cueNumber } from "@/util/control";
+import { cellKey, indexCueItems } from "@/util/showEdits";
+import TargetCue from "./TargetCue";
+import RemoveReceiverModal from "./RemoveReceiverModal";
 import { SHOW_RECEIVER_STATUS, isBilusocnEntry, isDmxEntry } from "@/util/showReceivers";
 import FixtureRows from "@/components/dmx/FixtureRows";
 import FixtureCheck from "@/components/dmx/FixtureCheck";
@@ -44,14 +49,32 @@ export default function ShowTargetGrid({
   onEditReceiver,
   onRemoveReceiver,
   onAddToTarget,
-  onEditItem, // (item) -> opens it
+  selectedItem,
+  selectedItems,
+  stepNumbers,
+  placementTime,
+  onSelectItem,
+  onRevealItem,
+  onDeleteItem,
+  onEditItem,
   onAddFixture, // (receiverId, address | null)
   onEditFixture, // (receiverId, fixture)
   onChangeFixtures, // (receiverId, fixtures) -> parent applies
 }) {
   const [activeItem, setActiveItem] = useState(null);
   const [migrateSourceZone, setMigrateSourceZone] = useState(null);
-  const [showMigrateModal, setShowMigrateModal] = useState(false);
+  const [removeId, setRemoveId] = useState(null);
+  const cells = useMemo(() => indexCueItems(items, stepNumbers), [items, stepNumbers]);
+  const selectedIds = new Set(selectedItems.map((item) => item.id));
+  if (selectedItem) selectedIds.add(selectedItem.id);
+  // A normal click or double-click should never start a drag. Leave Enter
+  // available for selection, with Space for keyboard dragging.
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(KeyboardSensor, { keyboardCodes: {
+      start: ["Space"], cancel: ["Escape"], end: ["Space", "Enter", "Tab"],
+    } })
+  );
 
   // Quick lookup: receiverId -> verification result. Lets us tag rows
   // with their status without re-walking the array per render.
@@ -65,20 +88,10 @@ export default function ShowTargetGrid({
     return out;
   }, [verification]);
 
-  const handleMigrateClick = (sourceZone) => {
-    setMigrateSourceZone(sourceZone);
-    setShowMigrateModal(true);
-  };
-
-  const handleMigrateCancel = () => {
-    setShowMigrateModal(false);
-    setMigrateSourceZone(null);
-  };
-
   const handleMigrateConfirm = ({ mode, dest, addToShow }) => {
     if (!migrateSourceZone || !dest?.id) return;
     onMigrateCues?.({ sourceId: migrateSourceZone, mode, dest, addToShow });
-    handleMigrateCancel();
+    setMigrateSourceZone(null);
   };
 
   const handleDragStart = (event) => {
@@ -86,30 +99,19 @@ export default function ShowTargetGrid({
     setActiveItem(item);
   };
 
-  const handleDragEnd = (event) => {
-    const { over } = event;
-    if (!over) return;
-
-    const [newZone, newTarget] = over.id.split("-");
-
-    const isOccupato = items.some(
-      (item) => item.id !== activeItem?.id && item.zone === newZone && cueNumber(item) === parseInt(newTarget, 10)
-    );
-
-    if (isOccupato) {
+  const handleDragEnd = ({ active, over }) => {
+    setActiveItem(null);
+    const dest = over?.data.current;
+    if (!dest) return;
+    const occupants = cells.get(over.id);
+    if (occupants?.some((item) => item.id === active.id)) return;
+    if (occupants?.length) {
       asyncAlert("Seat's Taken!");
-      setActiveItem(null);
       return;
     }
-
-    const updatedItems = items.map((item) =>
-      item.id === activeItem.id
-        ? { ...item, zone: newZone, target: parseInt(newTarget) }
-        : item
-    );
-
-    setItems(updatedItems);
-    setActiveItem(null);
+    setItems((prev) => prev.map((item) =>
+      item.id === active.id ? { ...item, zone: dest.zone, target: dest.target } : item
+    ));
   };
 
   const hasAnyReceivers = showReceivers && showReceivers.length > 0;
@@ -149,6 +151,8 @@ export default function ShowTargetGrid({
       />
 
       <DndContext
+        sensors={sensors}
+        onDragCancel={() => setActiveItem(null)}
         onDragStart={handleDragStart}
         onDragEnd={handleDragEnd}
         collisionDetection={closestCenter}
@@ -226,7 +230,7 @@ export default function ShowTargetGrid({
                   ) : null}
                   {!isDmx && items.some((item) => item.zone === zoneName) && (
                     <button
-                      onClick={() => handleMigrateClick(zoneName)}
+                      onClick={() => setMigrateSourceZone(zoneName)}
                       className="text-blue-400 hover:text-blue-300 transition-colors"
                       title="Migrate or swap all cues to another receiver"
                     >
@@ -234,13 +238,11 @@ export default function ShowTargetGrid({
                     </button>
                   )}
                   <button
-                    onClick={() => onRemoveReceiver?.(zoneName)}
+                    type="button"
+                    onClick={() => setRemoveId(zoneName)}
+                    aria-label={`Remove ${displayLabel} from this show`}
                     className="text-gray-400 hover:text-red-400 transition-colors ml-auto"
-                    title={
-                      items.some((it) => it.zone === zoneName)
-                        ? "Remove receiver (blocked while items use it)"
-                        : "Remove receiver from this show"
-                    }
+                    title="Remove from this show"
                   >
                     <MdDeleteOutline size={18} />
                   </button>
@@ -277,48 +279,24 @@ export default function ShowTargetGrid({
                     onAddAt={(address) => onAddFixture?.(zoneName, address)}
                   />
                 ) : <div
-                  className="grid grid-cols-12 gap-4"
-                  style={{ gridTemplateColumns: "repeat(6, minmax(0, 1fr))" }}
+                  className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6"
                 >
                   {targets.map((target) => {
-                    const item = items.find(
-                      (it) => it.zone === zoneName && it.target === target
-                    );
-                    const controls = item ? [] : controlItems(items)
-                      .filter((it) => it.zone === zoneName && cueNumber(it) === target);
+                    const key = cellKey(zoneName, target);
+                    const placements = cells.get(key);
                     return (
-                      <DroppableCell
-                        key={`droppable-${zoneName}-${target}`}
-                        id={`${zoneName}-${target}`}
-                      >
-                        {item ? (
-                          <DraggableItem
-                            id={item.id}
-                            color={itemColorOf(item)}
-                          >
-                            {item.image && (
-                              <div
-                                className="absolute top-0 right-0 h-full w-1/3 bg-cover bg-center opacity-100"
-                                style={{
-                                  backgroundImage: `url(${item.image})`,
-                                  mixBlendMode: "multiply",
-                                }}
-                              />
-                            )}
-                            <div className="relative z-10">{item.name}</div>
-                          </DraggableItem>
-                        ) : controls.length ? (
-                          <button
-                            type="button"
-                            onClick={() => onEditItem?.(controls[0])}
-                            title={`Cue ${target} is a control cue: ${controls.map((it) => it.name).join(", ")}`}
-                            className="flex h-full w-full flex-col items-start justify-center overflow-hidden rounded border border-purple-500 bg-purple-950/60 px-2 text-left text-xs font-semibold text-white hover:bg-purple-900/70"
-                          >
-                            <span className="w-full truncate">{controls[0].name}</span>
-                            <span className="w-full truncate text-[10px] font-normal text-purple-200">
-                              Control action{controls.length > 1 ? ` ×${controls.length}` : ""}
-                            </span>
-                          </button>
+                      <DroppableCell key={key} id={key} zone={zoneName} target={target}>
+                        {placements ? (
+                          <TargetCue
+                            placements={placements}
+                            selectedIds={selectedIds}
+                            isSequence={!!stepNumbers}
+                            placementTime={placementTime}
+                            onSelect={onSelectItem}
+                            onReveal={onRevealItem}
+                            onEdit={onEditItem}
+                            onDelete={onDeleteItem}
+                          />
                         ) : (
                           // Empty cue -- "+" to add an inventory item routed to
                           // this exact receiver:cue.
@@ -376,9 +354,22 @@ export default function ShowTargetGrid({
         </DragOverlay>
       </DndContext>
 
+      <RemoveReceiverModal
+        entry={showReceivers.find((e) => e?.id === removeId)}
+        items={items}
+        onCancel={() => setRemoveId(null)}
+        onMigrate={() => {
+          setRemoveId(null);
+          setMigrateSourceZone(removeId);
+        }}
+        onConfirm={() => {
+          onRemoveReceiver(removeId);
+          setRemoveId(null);
+        }}
+      />
       <MigrateCuesModal
-        isOpen={showMigrateModal && !!migrateSourceZone}
-        onClose={handleMigrateCancel}
+        isOpen={!!migrateSourceZone}
+        onClose={() => setMigrateSourceZone(null)}
         onConfirm={handleMigrateConfirm}
         sourceEntry={showReceivers.find((e) => e?.id === migrateSourceZone) || null}
         items={items}
@@ -390,38 +381,14 @@ export default function ShowTargetGrid({
   );
 }
 
-function DraggableItem({ id, children }) {
-  const { attributes, listeners, setNodeRef, transform } = useDraggable({ id });
-
-  const style = {
-    transform: transform
-      ? `translate(${transform.x}px, ${transform.y}px)`
-      : undefined,
-    backgroundColor: "#FFF6",
-    color: "#FFF",
-  };
+function DroppableCell({ id, zone, target, children }) {
+  const { isOver, setNodeRef } = useDroppable({ id, data: { zone, target } });
 
   return (
     <div
       ref={setNodeRef}
-      {...listeners}
-      {...attributes}
-      className="flex h-full w-full items-center p-2 text-white text-xs font-bold rounded-md cursor-grab overflow-hidden"
-      style={style}
-    >
-      {children}
-    </div>
-  );
-}
-
-function DroppableCell({ id, children }) {
-  const { isOver, setNodeRef } = useDroppable({ id });
-
-  return (
-    <div
-      ref={setNodeRef}
-      className={`relative p-2 border border-gray-800 rounded-md col-span-1 h-16 ${
-        isOver ? "bg-blue-100" : "bg-gray-900"
+      className={`relative min-w-0 p-1 border border-gray-800 rounded-md h-16 ${
+        isOver ? "bg-accent/20 ring-2 ring-accent" : "bg-gray-900"
       }`}
     >
       {children}

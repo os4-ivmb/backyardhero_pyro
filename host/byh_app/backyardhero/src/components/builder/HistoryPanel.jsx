@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { FiRotateCcw, FiRotateCw, FiClock, FiTrash2, FiPlus, FiMinus, FiMove, FiEdit2, FiLock } from "react-icons/fi";
 import { cn } from "@/design";
+import { describeReceiverChange } from "@/util/showEdits";
 
 const cueName = (it) => (it && it.name) || "cue";
 
@@ -89,8 +90,9 @@ function DiffView({ entry, entries, formatTime, receiverLabels }) {
   }
 
   const { added, removed, moved, edited, lockedChanged } = computeChanges(parent.items, entry.items);
+  const receiverChange = describeReceiverChange(parent.showReceivers, entry.showReceivers);
   const nothing =
-    !added.length && !removed.length && !moved.length && !edited.length && !lockedChanged.length;
+    !receiverChange && !added.length && !removed.length && !moved.length && !edited.length && !lockedChanged.length;
 
   return (
     <div>
@@ -99,6 +101,9 @@ function DiffView({ entry, entries, formatTime, receiverLabels }) {
         <p className="text-sm text-fg-muted italic">No field-level changes detected.</p>
       ) : (
         <ul className="divide-y divide-border-subtle/50">
+          {receiverChange && (
+            <Row icon={<FiEdit2 aria-hidden />} tone="text-fg-muted">{receiverChange}</Row>
+          )}
           {added.map((it) => (
             <Row key={`a-${it.id}`} icon={<FiPlus aria-hidden />} tone="text-emerald-500">
               Added <span className="text-fg-primary font-medium">{cueName(it)}</span>{" "}

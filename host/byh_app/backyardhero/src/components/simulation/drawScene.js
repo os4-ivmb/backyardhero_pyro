@@ -1,12 +1,75 @@
 import { densities, sample, starPath, starPosition } from "./starPaths.js";
 import { visibleEvents } from "../../util/simulation/scene.js";
+import { yawToward } from "../../util/simulation/audience.js";
 
 // World-space positions are evaluated analytically at the playhead. No
 // simulation history, per-particle DOM nodes, or replay from zero on seek.
 const tau = Math.PI * 2;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
+// Stand at the audience's spot at eye height. The default aim splits the
+// angle between the outermost receivers, keeps the ground at the bottom of
+// the frame and fits the tallest effect above it.
+// view.yaw and view.pitch turn the head away from that aim.
+const eyeHeight = 1.6;
+function audienceCamera(scene, w, h, view) {
+  const { x: eyeX, z: eyeZ, yaw: middle } = scene.audience;
+  const ground = Math.min(0, scene.floor || 0) - eyeHeight;
+  const top = Math.max(1, scene.height - eyeHeight);
+  let low = 0, high = 0, left = Infinity, right = -Infinity;
+  for (const pin of scene.pins) {
+    const turn = yawToward(pin, scene.audience) - middle;
+    const bearing = Math.atan2(Math.sin(turn), Math.cos(turn));
+    left = Math.min(left, bearing);
+    right = Math.max(right, bearing);
+    const away = Math.max(1, Math.hypot(pin.x - eyeX, pin.z - eyeZ));
+    low = Math.min(low, Math.atan2(ground, away));
+    high = Math.max(high, Math.atan2(top, away));
+  }
+  const yaw = scene.pins.length ? middle + (left + right) / 2 : middle;
+  low -= 0.06;
+  // Never narrower than about 40 degrees, so a distant show looks distant.
+  const half = clamp((high - low) * 0.52, 0.35, 0.78);
+  const aim = low + half;
+  const orient = (heading, tilt) => {
+    const cos = Math.cos(heading), sin = Math.sin(heading);
+    const level = Math.cos(tilt), lift = Math.sin(tilt);
+    return (x, y, z) => {
+      const dx = x - eyeX, dz = z - eyeZ, rise = y - eyeHeight;
+      const ahead = -(dx * sin + dz * cos);
+      return {
+        across: dx * cos - dz * sin,
+        depth: ahead * level + rise * lift,
+        up: rise * level - ahead * lift,
+      };
+    };
+  };
+  const straight = orient(yaw, aim);
+  let widest = 0;
+  for (const pin of scene.pins) {
+    for (const y of [0, scene.height]) {
+      const { across, depth } = straight(pin.x, y, pin.z);
+      if (depth > 1) widest = Math.max(widest, (Math.abs(across) + (scene.reach || 0)) / depth);
+    }
+  }
+  // Widen for the outer receivers, up to about 110 degrees across.
+  const across = widest ? Math.max(w * 0.35, w * 0.46 / widest) : Infinity;
+  const focal = Math.min(h / 2 / Math.tan(half), across) * view.zoom;
+  const tilt = clamp(aim + view.pitch, -0.35, 1.45);
+  const locate = orient(yaw + view.yaw, tilt);
+  const project = (x, y, z) => {
+    const { across, depth, up } = locate(x, y, z);
+    const scale = focal / Math.max(0.5, depth);
+    // Points behind the viewer keep an off-screen position for trails that
+    // cross the edge, but have no size of their own.
+    return { x: w / 2 + across * scale, y: h / 2 - up * scale, scale: depth > 0.5 ? scale : 0 };
+  };
+  project.horizon = Math.max(1, h / 2 + focal * Math.tan(tilt));
+  return project;
+}
+
 export function cameraFor(scene, w, h, view, audienceYaw = 0) {
+  if (view.eye && scene.audience) return audienceCamera(scene, w, h, view);
   const { yaw, pitch, zoom } = view;
   const cos = Math.cos(yaw), sin = Math.sin(yaw);
   const up = Math.cos(pitch), tilt = Math.sin(pitch);
@@ -115,7 +178,7 @@ function sprite(color) {
 
 function sky(ctx, w, h, project, scene, labels, compact) {
   const base = project(0, 0, 0);
-  const horizon = clamp(base.y - h * 0.09, h * 0.24, h);
+  const horizon = project.horizon ?? clamp(base.y - h * 0.09, h * 0.24, h);
   const sky = ctx.createLinearGradient(0, 0, 0, horizon);
   sky.addColorStop(0, "#020513");
   sky.addColorStop(0.68, "#0c1630");
@@ -138,7 +201,7 @@ function sky(ctx, w, h, project, scene, labels, compact) {
     ctx.fill();
   }
   if (compact) return;
-  const unit = Math.max(1, 22 / base.scale);
+  const unit = base.scale ? Math.max(1, 22 / base.scale) : 5;
   ctx.beginPath();
   for (let i = -Math.ceil(w / 24); i <= Math.ceil(w / 24); i++) {
     for (let j = -4; j <= 5; j++) {
@@ -169,6 +232,7 @@ function sky(ctx, w, h, project, scene, labels, compact) {
   const occupied = [];
   for (const pin of scene.pins) {
     const p = project(pin.x, 0, pin.z);
+    if (!p.scale) continue;
     ctx.fillStyle = pin.mapped ? "#6edafc" : "#ffd28b";
     ctx.beginPath();
     ctx.ellipse(p.x, p.y, 4, 2, 0, 0, tau);
@@ -822,10 +886,12 @@ export function makeRenderer(canvas, scene, view, labels, audienceYaw = 0, compa
   const back = bg.getContext("2d", { alpha: false });
   const project = cameraFor(scene, w, h, view, audienceYaw);
   // Every path is local to its receiver. Its +X runs to the audience's
-  // right, perpendicular to the saved sightline even as the camera orbits.
-  const cos = Math.cos(audienceYaw), sin = Math.sin(audienceYaw);
+  // right, perpendicular to its own sightline to a placed audience or else
+  // to the saved angle, even as the camera orbits.
   const projectAt = new Map();
   for (const pin of scene.pins) {
+    const facing = pin.yaw ?? audienceYaw;
+    const cos = Math.cos(facing), sin = Math.sin(facing);
     projectAt.set(pin, (x, y, z) => project(
       pin.x + x * cos + z * sin, y, pin.z - x * sin + z * cos,
     ));

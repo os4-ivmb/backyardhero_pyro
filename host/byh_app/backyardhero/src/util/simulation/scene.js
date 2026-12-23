@@ -8,10 +8,8 @@ import {
   generateEffect, generateSectionEffect, savedEffect, isBreak, isColor, shellEntries, firePeriod, fanAngles,
   BREAK_HEIGHTS, MAX_TIMELINE_SECONDS, TAIL_EFFECTS, validateEntry, withSectionStarts,
 } from "./effects.js";
+import { AUDIENCE_KEY, offsetFrom, validPoint, yawToward } from "./audience.js";
 
-const metersPerDegree = 6371000 * Math.PI / 180;
-const validPoint = (p) => Number.isFinite(p?.lat) && Math.abs(p.lat) <= 90 &&
-  Number.isFinite(p?.lng) && Math.abs(p.lng) <= 180;
 const seconds = (n) => Number.isFinite(Number(n)) ? Math.max(0, Number(n)) : 0;
 
 // Resolve old multi-zone hardware maps as well as show-owned, id-as-zone
@@ -33,10 +31,7 @@ export function layoutOrigins(items, receivers, locations) {
   const origins = new Map();
   let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
   for (const id of mapped) {
-    const pin = locations[id];
-    const delta = ((pin.lng - reference.lng + 540) % 360) - 180;
-    const x = delta * metersPerDegree * Math.cos(reference.lat * Math.PI / 180);
-    const z = (reference.lat - pin.lat) * metersPerDegree;
+    const { x, z } = offsetFrom(reference, locations[id]);
     minX = Math.min(x, minX);
     maxX = Math.max(x, maxX);
     minZ = Math.min(z, minZ);
@@ -51,7 +46,16 @@ export function layoutOrigins(items, receivers, locations) {
   missing.forEach((id, i) => {
     origins.set(id, { id, mapped: false, x: (i - (missing.length - 1) / 2) * 22, z: mapped.length ? (maxZ - minZ) / 2 + 18 : 0 });
   });
-  return { pins: [...origins.values()], missing: missing.length, originOf: (cue) => origins.get(key(cue)) };
+  // Aim every receiver at the audience's spot, so a wide layout toes in
+  // rather than sharing one direction. Needs a mapped pin for reference.
+  let audience = null;
+  if (reference && validPoint(locations[AUDIENCE_KEY])) {
+    const spot = offsetFrom(reference, locations[AUDIENCE_KEY]);
+    audience = { x: spot.x - (minX + maxX) / 2, z: spot.z - (minZ + maxZ) / 2 };
+    audience.yaw = yawToward({ x: 0, z: 0 }, audience);
+    for (const pin of origins.values()) pin.yaw = yawToward(pin, audience);
+  }
+  return { pins: [...origins.values()], missing: missing.length, audience, originOf: (cue) => origins.get(key(cue)) };
 }
 
 const crossetteBranchLife = 1.8;
@@ -169,7 +173,7 @@ function eventPalette({ colors, fadeTo }, index) {
 export function buildScene({ items: all, receivers, locations, inventory = [], profiles = {}, racks = [] }) {
   // Lights are not drawn.
   const items = cueItems(all);
-  const { pins, missing, originOf } = layoutOrigins(items, receivers, locations);
+  const { pins, missing, audience, originOf } = layoutOrigins(items, receivers, locations);
   const byId = Object.fromEntries(inventory.map((item) => [item.id, item]));
   const rackById = new Map(racks.map(rack => [String(rack.id), rack]));
   let missingRack = false;
@@ -363,7 +367,7 @@ export function buildScene({ items: all, receivers, locations, inventory = [], p
     if (!windows.has(width)) windows.set(width, []);
     windows.get(width).push(event);
   }
-  return { events, pins, missing, missingRack, duration, height, floor, reach, depthReach, maxRise, windows };
+  return { events, pins, missing, audience, missingRack, duration, height, floor, reach, depthReach, maxRise, windows };
 }
 
 // Binary search handles scrubbing, replay and out-of-order cues equally.

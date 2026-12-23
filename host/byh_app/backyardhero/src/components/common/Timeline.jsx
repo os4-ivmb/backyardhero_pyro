@@ -70,7 +70,7 @@ const fmtDuration = (sec) => {
 const TimelineItem = memo(function TimelineItem({
   item, start, width, top, hasNoLength, labelMaxPx,
   barH, rowH, topPad, compactItems,
-  showZoneCue, showStartTime, showEndTime, groupMembers,
+  showZoneCue, showStartTime, showEndTime, groupMembers, selectedMember,
   isSelected, isDragging, isLocked, canDrag, isReadOnly,
   receiverLabels, lights, firingProfiles, inventory, handlers, pxPerSec,
 }) {
@@ -79,6 +79,8 @@ const TimelineItem = memo(function TimelineItem({
   const isLook = isDmxItem(item);
   const light = lightOf(item, lights);
   const groupCount = item.dmx?.groups?.length || 0;
+  // Always identify the selected placement when a bar represents several cues.
+  const routeBadges = showZoneCue ? groupMembers || [item] : selectedMember ? [selectedMember] : [];
   const isControl = isControlItem(item);
   const { shots, fusedLineStepBoundariesSec } = useMemo(
     () => computeShots(item, firingProfiles, inventory),
@@ -136,17 +138,19 @@ const TimelineItem = memo(function TimelineItem({
           >
             {item.name}
           </span>
-          {showZoneCue &&
-            (groupMembers || [item]).map((m) => (
-              <span
-                key={m.id}
-                className="shrink-0 rounded-xs bg-white/80 border border-white/40 px-1 py-px text-[10px] font-semibold leading-none text-black shadow-e2 whitespace-nowrap"
-              >
-                {isLook
-                  ? lightOf(m, lights)?.name || "Missing light"
-                  : `${receiverLabels?.[m.zone] || m.zone}:${cueNumber(m)}`}
-              </span>
-            ))}
+          {routeBadges.map((m) => (
+            <span
+              key={m.id}
+              className={cn(
+                "shrink-0 rounded-xs border px-1 py-px text-[10px] font-semibold leading-none shadow-e2 whitespace-nowrap",
+                m === selectedMember ? "bg-accent border-accent text-fg-oncritical" : "bg-white/80 border-white/40 text-black"
+              )}
+            >
+              {isLook
+                ? lightOf(m, lights)?.name || "Missing light"
+                : `${receiverLabels?.[m.zone] || m.zone}:${cueNumber(m)}`}
+            </span>
+          ))}
           {isLook && (
             <span className="shrink-0 rounded-xs px-1 py-px text-[10px] font-semibold leading-none text-white shadow-e2 whitespace-nowrap" style={{ backgroundColor: color }}>
               {groupCount} group{groupCount === 1 ? "" : "s"}
@@ -207,7 +211,7 @@ const TimelineItem = memo(function TimelineItem({
           isDragging
             ? "opacity-60 ring-2 ring-accent shadow-e3"
             : isLocked
-            ? "ring-2 ring-danger shadow-e2"
+            ? cn("ring-2 ring-danger shadow-e2", isSelected && "ring-offset-2 ring-offset-accent")
             : isSelected
             ? "ring-2 ring-accent ring-offset-1 ring-offset-surface-inset"
             : "shadow-e2"
@@ -352,7 +356,7 @@ const Timeline = memo((props) => {
   // (pinch-to-zoom) can read the current value without re-binding.
   const zoomRef = useRef(ZOOM_DEFAULT);
   zoomRef.current = zoom;
-  const { items, setItems, firingProfiles, inventory } = props; // Track item positions
+  const { items, setItems, firingProfiles, inventory, revealRequest } = props;
   const timelineRef = useRef(null); // Reference to the timeline container
   const ticksRef = useRef(null); // Reference to the ticks container
   const isReadOnly = props.readOnly
@@ -1705,7 +1709,28 @@ const Timeline = memo((props) => {
   // the viewport, and so the gridlines / time cursor (which pin to the inner
   // div via bottom-0) extend down to the last row instead of stopping at the
   // viewport edge.
-  const contentMinHeight = stackedItems.length * rowH + topPad + rowGap;
+  // Leave room to scroll the last row above the editor's selection strip.
+  const bottomPad = props.selectedItem ? 72 : topPad + rowGap;
+  const contentMinHeight = stackedItems.length * rowH + bottomPad;
+
+  // Go to a cue without seeking the audio or changing the zoom. A new request
+  // for the same id should pan again, but subsequent drags/edits should not.
+  const lastRevealRef = useRef(null);
+  useEffect(() => {
+    if (revealRequest?.id == null || revealRequest === lastRevealRef.current) return;
+    lastRevealRef.current = revealRequest;
+    const el = timelineRef.current;
+    const row = rowOf.get(revealRequest.id); // Includes hidden group members.
+    const cue = items.find((it) => it.id === revealRequest.id);
+    if (!el || !cue || row == null) return;
+
+    // Treat this as a manual pan so Follow playhead won't immediately undo it.
+    programmaticScrollRef.current = 0;
+    const startX = (calculatePosition(cue.startTime) / 100) * el.clientWidth * zoom;
+    el.scrollLeft = Math.max(0, startX - el.clientWidth * 0.2);
+    el.scrollTop = Math.max(0, row * rowH - Math.max(0, el.clientHeight - bottomPad - rowH) / 2);
+  }, [revealRequest, items, rowOf, rowH, bottomPad, zoom]);
+
   // Time-grid snap for dragging cues (seconds; 0 = off). Independent of the
   // beat-snap toggle. Hold Alt while dragging to bypass.
   const [snapSeconds, setSnapSeconds] = usePersistentState(pkey("snapSeconds"), 0);
@@ -2157,6 +2182,7 @@ const Timeline = memo((props) => {
                 showStartTime={showStartTime}
                 showEndTime={showEndTime}
                 groupMembers={members}
+                selectedMember={members?.find((m) => m.id === props.selectedItem?.id)}
                 isSelected={members ? members.some(isSel) : isSel(item)}
                 isDragging={draggingId === item.id}
                 isLocked={isLocked}

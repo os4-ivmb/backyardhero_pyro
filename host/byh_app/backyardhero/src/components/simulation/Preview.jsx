@@ -5,9 +5,12 @@ import {
 } from "react-icons/fi";
 import EffectLegend from "./EffectLegend";
 import { effectAtCursor } from "@/util/simulation/examples";
+import usePersistentState from "@/utils/usePersistentState";
 import { makeRenderer } from "./drawScene";
 
 const home = { yaw: -0.16, pitch: 0.17, zoom: 1 };
+// From the audience's spot. Yaw and pitch are offsets from its default aim.
+const seat = { eye: true, yaw: 0, pitch: 0, zoom: 1 };
 const clock = (sec) => {
   const ticks = Math.max(0, Math.round(sec * 10));
   return Math.floor(ticks / 600) + ":" + ((ticks % 600) / 10).toFixed(1).padStart(4, "0");
@@ -30,11 +33,19 @@ export default function Preview({
 }) {
   const wrapper = useRef(null);
   const canvas = useRef(null);
-  const audienceYaw = audienceAngle?.yaw, audiencePitch = audienceAngle?.pitch;
+  // A spot placed on the map sets the direction. The saved angle covers
+  // shows without one.
+  const { audience } = scene;
+  const audienceYaw = audience?.yaw ?? audienceAngle?.yaw;
+  const audiencePitch = audienceAngle?.pitch ?? home.pitch;
+  const hasDirection = audienceYaw != null;
   const overview = useMemo(() => audienceYaw == null ? home :
     { yaw: audienceYaw, pitch: audiencePitch, zoom: 1 }, [audienceYaw, audiencePitch]);
   const [manualView, setManualView] = useState(null);
-  const view = manualView || overview;
+  // Remembered so that trying another spot on the map returns to this view.
+  const [fromAudience, setFromAudience] = usePersistentState("byh.simulation.fromAudience", false);
+  const seated = !!audience && fromAudience;
+  const view = manualView && !!manualView.eye === seated ? manualView : seated ? seat : overview;
   const atAudience = view.yaw === audienceYaw && view.pitch === audiencePitch;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -101,6 +112,7 @@ export default function Preview({
       setSaving(false);
     }
   };
+  const dragHint = seated ? "Drag to look around" : "Drag to orbit";
   const angleLabel = audienceAngle ? "Update audience angle" : "Set audience angle";
 
   return (
@@ -108,7 +120,7 @@ export default function Preview({
       style={{ height: expanded ? "100%" : height }}>
       <div className="relative flex-1 min-h-0 [container-type:inline-size]">
         <canvas ref={canvas} className="block w-full h-full touch-none cursor-grab active:cursor-grabbing"
-          aria-label="3D simulation. Drag to orbit."
+          aria-label={"3D simulation. " + dragHint + "."}
           onPointerDown={(e) => {
             e.currentTarget.setPointerCapture(e.pointerId);
             drag.current = { x: e.clientX, y: e.clientY, view };
@@ -116,7 +128,13 @@ export default function Preview({
           onLostPointerCapture={() => { drag.current = null; }}
           onPointerMove={(e) => {
             const d = drag.current;
-            if (d) setManualView({
+            if (!d) return;
+            if (d.view.eye) setManualView({
+              ...d.view,
+              yaw: d.view.yaw + (e.clientX - d.x) * 0.0026 / d.view.zoom,
+              pitch: Math.max(-1.4, Math.min(1.4, d.view.pitch + (e.clientY - d.y) * 0.0026 / d.view.zoom)),
+            });
+            else setManualView({
               ...d.view,
               yaw: d.view.yaw - (e.clientX - d.x) * 0.009,
               pitch: Math.max(0.01, Math.min(1.4, d.view.pitch + (e.clientY - d.y) * 0.008)),
@@ -139,7 +157,16 @@ export default function Preview({
         <div className="absolute right-2 top-1 flex items-center bg-black/20 rounded">
           {!single && (
             <>
-              {atAudience ? (
+              {audience ? (
+                <button type="button" aria-pressed={seated}
+                  title={seated ? "Return to the overview" : "See the show from the audience's spot on Show Layout"}
+                  onClick={() => { setManualView(null); setFromAudience(!seated); }}
+                  className={"mr-1 inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-xs " +
+                    (seated ? "bg-sky-400/25 text-sky-200" : "text-white/90 hover:bg-white/15")}>
+                  <FiUsers aria-hidden />
+                  <span className="[@container(max-width:465px)]:sr-only">Audience view</span>
+                </button>
+              ) : atAudience ? (
                 <span className="inline-flex items-center gap-1.5 px-1.5 text-sky-300" title="Audience angle set">
                   <FiCheck aria-hidden />
                   <span className="text-xs [@container(max-width:680px)]:sr-only">Audience angle set</span>
@@ -151,13 +178,13 @@ export default function Preview({
                   <FiUsers />
                 </Tool>
               )}
-              {audienceAngle && (
+              {audienceAngle && !audience && (
                 <Tool label="Clear audience angle" disabled={saving} onClick={() => changeAudience(null)}><FiX /></Tool>
               )}
               <Tool label="Fit to window" caption="Fit to window"
-                title={audienceAngle ? "Fit all receivers from the audience angle" : "Set an audience angle first"}
-                disabled={!audienceAngle || !scene.pins.length || saving}
-                onClick={() => setManualView({ ...overview, fit: true })}>
+                title={hasDirection ? "Fit all receivers from the audience's direction" : "Set an audience angle first"}
+                disabled={!hasDirection || !scene.pins.length || saving}
+                onClick={() => { setFromAudience(false); setManualView({ ...overview, fit: true }); }}>
                 <FiMaximize2 />
               </Tool>
               <span className="mx-1 h-4 w-px bg-white/20" />
@@ -165,7 +192,7 @@ export default function Preview({
           )}
           <Tool label="Zoom out" onClick={() => zoom(0.8)}><FiMinus /></Tool>
           <Tool label="Zoom in" onClick={() => zoom(1.25)}><FiPlus /></Tool>
-          <Tool label="Reset view" title={audienceAngle ? "Reset view to full height at the audience angle" : "Reset view"}
+          <Tool label="Reset view" title={hasDirection && !seated ? "Reset view to full height from the audience's direction" : "Reset view"}
             onClick={() => setManualView(null)}><FiRefreshCcw /></Tool>
           {typeof document !== "undefined" && document.fullscreenEnabled && (
             <Tool label={expanded ? "Exit full screen" : "Full screen"} onClick={() => {
@@ -190,7 +217,7 @@ export default function Preview({
           onChange={(e) => onSeek(Number(e.target.value))} />
         <span className="text-xs tabular-nums text-white/70">{clock(duration)}</span>
         {!single && <EffectLegend effect={() => effectAtCursor(scene, time)} />}
-        {!single && <span className="hidden sm:block text-[11px] text-white/60 px-1">Drag to orbit</span>}
+        {!single && <span className="hidden sm:block text-[11px] text-white/60 px-1">{dragHint}</span>}
       </div>
     </div>
   );

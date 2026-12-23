@@ -11,6 +11,7 @@ import { buildShowReceiverCueMap } from "@/util/showReceivers";
 import { buildWireLabelsHtml, describeCueItem } from "@/util/wireLabels";
 import { audioFieldFromShow } from "@/utils/audioTracks";
 import { HARDWARE } from "@/util/clientEnv";
+import { showConfigOf } from "@/util/showConfig";
 import LoadoutChecklist from "../loadout/LoadoutChecklist";
 import dynamic from "next/dynamic";
 
@@ -64,7 +65,8 @@ function SpatialLayout({ stagedShow, receivers }) {
     <summary className="font-semibold cursor-pointer mb-3">Spatial layout</summary>
     {open && <SpatialLayoutMap receivers={receivers} items={stagedShow.items || []}
       receiverLocations={receiverLocations} setReceiverLocations={setReceiverLocations}
-      onSaveLocations={saveReceiverLocations} showSaveButton />}
+      onSaveLocations={saveReceiverLocations} showSaveButton
+      audienceYaw={showConfigOf(stagedShow).audienceAngle?.yaw} />}
   </details>;
 }
 

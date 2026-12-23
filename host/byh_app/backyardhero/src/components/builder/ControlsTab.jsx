@@ -39,7 +39,7 @@ const ControlsTab = () => {
   return (
     <div className="max-w-3xl">
       <p className="text-sm text-fg-secondary mb-5">
-        Mouse and keyboard controls for the timeline. Modifier keys are shown as
+        Mouse and keyboard controls for the timeline and Target Grid. Modifier keys are shown as
         they behave on the current wheel mode (toggle{" "}
         <span className="font-medium text-fg-primary">Scroll zoom</span> in the
         timeline toolbar to swap the wheel's default between panning and zooming).
@@ -89,6 +89,15 @@ const ControlsTab = () => {
         <Row keys={["Ctrl / ⌘", "Y"]}>
           Redo (also <Key>Ctrl / ⌘</Key> + <Key>Shift</Key> + <Key>Z</Key>).
         </Row>
+      </Section>
+
+      <Section title="Target Grid">
+        <Row keys={["Click"]}>Select the same item in both views. For a shared cue, choose the time or step.</Row>
+        <Row keys={["Double-click"]}>Edit the item.</Row>
+        <Row keys={["Right-click"]}>Find the item in the timeline or step list, edit it, or remove it from this show.</Row>
+        <Row keys={["× button"]}>Remove one item from the show, even when the timeline groups duplicates.</Row>
+        <Row keys={["Drag"]}>Move an item to an empty cue.</Row>
+        <Row keys={["Receiver trash button"]}>Remove the receiver and its assigned items together. Undo restores both.</Row>
       </Section>
 
       <Section title="Selection">

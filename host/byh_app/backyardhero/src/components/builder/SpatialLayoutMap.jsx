@@ -7,9 +7,14 @@ import React, {
   useState,
 } from "react";
 import dynamic from "next/dynamic";
-import { MdSave, MdMyLocation, MdCenterFocusStrong } from "react-icons/md";
+import {
+  MdSave, MdMyLocation, MdGridView, MdZoomOutMap, MdGroups, MdStraighten,
+  MdFullscreen, MdFullscreenExit, MdClose,
+} from "react-icons/md";
 
 import useAppStore from "@/store/useAppStore";
+import { Button, IconButton, cn } from "@/design";
+import { AUDIENCE_KEY, offsetFrom, pointAt, validPoint } from "@/util/simulation/audience";
 import AddressSearch from "./AddressSearch";
 
 // NFPA-1123 / Display Fireworks Operator's Handbook rule of thumb:
@@ -59,7 +64,7 @@ const SAFETY_RINGS_PREF_KEY = "byh.spatialLayoutMap.showSafetyRings";
 const SatelliteMap = dynamic(() => import("./SatelliteMap"), {
   ssr: false,
   loading: () => (
-    <div className="w-full h-[28rem] bg-surface-inset rounded-md flex items-center justify-center text-fg-muted text-sm">
+    <div className="w-full h-full bg-surface-inset rounded-md flex items-center justify-center text-fg-muted text-sm">
       Loading map…
     </div>
   ),
@@ -68,6 +73,7 @@ const SatelliteMap = dynamic(() => import("./SatelliteMap"), {
 // `receiverLocations` shape (per-show, persisted in shows.receiver_locations):
 //   {
 //     "_meta":  { lat, lng, zoom, address? },   // map view + display name
+//     "_audience": { lat, lng },                 // optional, see audience.js
 //     "RX001":  { lat, lng },                    // per-receiver position
 //     "RX002":  { lat, lng },
 //     ...
@@ -80,10 +86,6 @@ const SatelliteMap = dynamic(() => import("./SatelliteMap"), {
 // map doesn't move them, just like real racks on the ground.
 
 const META_KEY = "_meta";
-
-function isMeta(k) {
-  return k === META_KEY;
-}
 
 function getMeta(receiverLocations) {
   return receiverLocations?.[META_KEY] || null;
@@ -116,7 +118,7 @@ function seedPositionsAround(center, receiverKeys) {
 
 // Lay receivers out across the visible map bounds so they all land
 // inside the current viewport regardless of zoom level. Used by the
-// "Center zones in window" action -- the operator pans / zooms to the
+// "Arrange in view" action -- the operator pans / zooms to the
 // site, then clicks once and every pin appears on a grid that fits the
 // chosen view (margin-padded so pins aren't flush with the edges).
 function fitPositionsToBounds(bounds, receiverKeys, center) {
@@ -166,6 +168,11 @@ const SpatialLayoutMap = ({
   setReceiverLocations,
   onSaveLocations,
   showSaveButton = true,
+  // Direction the show was already viewed from in 3D, if any. A new
+  // audience dot starts on that side of the receivers.
+  audienceYaw = 0,
+  // The map takes whatever height the toolbar leaves.
+  className = "h-[34rem]",
 }) => {
   const systemConfig = useAppStore((s) => s.systemConfig);
   const defaultLocation = systemConfig?.default_location || null;
@@ -344,6 +351,15 @@ const SpatialLayoutMap = ({
     });
   }, [defaultLocation, handleAddressPick]);
 
+  const audience = validPoint(receiverLocations?.[AUDIENCE_KEY])
+    ? receiverLocations[AUDIENCE_KEY]
+    : null;
+
+  const moveAudience = useCallback(
+    (point) => setReceiverLocations((prev) => ({ ...(prev || {}), [AUDIENCE_KEY]: point })),
+    [setReceiverLocations]
+  );
+
   // Held imperatively (not in state) so reading bounds on click doesn't
   // require a re-render. SatelliteMap calls onMapReady(map) once mounted
   // and onMapReady(null) on unmount.
@@ -352,7 +368,7 @@ const SpatialLayoutMap = ({
     mapRef.current = map;
   }, []);
 
-  // "Center zones in window" -- snap every active receiver onto a grid
+  // "Arrange in view" -- snap every active receiver onto a grid
   // that fits inside whatever the map is currently showing. Useful when
   // the operator pans the map far away from the saved pins and wants to
   // pull them all back into view.
@@ -366,11 +382,16 @@ const SpatialLayoutMap = ({
       lng: c.lng,
     });
     if (Object.keys(placed).length === 0) return;
+    // Bring along an audience left behind at another site.
+    if (audience && !bounds.contains(audience)) {
+      const height = bounds.getNorth() - bounds.getSouth();
+      placed[AUDIENCE_KEY] = { lat: bounds.getSouth() + height * 0.08, lng: c.lng };
+    }
     setReceiverLocations((prev) => ({
       ...(prev || {}),
       ...placed,
     }));
-  }, [activeReceivers, setReceiverLocations]);
+  }, [activeReceivers, audience, setReceiverLocations]);
 
   // Markers fed into the leaflet wrapper. Filtered to the set of
   // receivers with an actual position so we don't render stale meta
@@ -383,37 +404,109 @@ const SpatialLayoutMap = ({
         badge: itemCounts[k] || 0,
         position: receiverLocations?.[k] || null,
       }))
-      .filter((m) => m.position && Number.isFinite(m.position.lat));
-  }, [activeReceivers, itemCounts, receiverLocations]);
+      .filter((m) => m.position && Number.isFinite(m.position.lat))
+      .map((m) => {
+        if (!audience) return m;
+        const { x, z } = offsetFrom(m.position, audience);
+        return { ...m, bearing: Math.round((Math.atan2(x, -z) * 180) / Math.PI) };
+      });
+  }, [activeReceivers, itemCounts, receiverLocations, audience]);
 
-  // Pairwise distance matrix (feet) between every positioned receiver.
+  const placeAudience = () => {
+    const map = mapRef.current;
+    if (!map) return;
+    const points = markers.map((m) => m.position);
+    const mean = (key) => points.reduce((sum, p) => sum + p[key], 0) / points.length;
+    const middle = points.length
+      ? { lat: mean("lat"), lng: mean("lng") }
+      : { lat: map.getCenter().lat, lng: map.getCenter().lng };
+    // About 200 ft in front of the row of receivers closest to them.
+    const sin = Math.sin(audienceYaw), cos = Math.cos(audienceYaw);
+    const front = Math.max(0, ...points.map((p) => {
+      const { x, z } = offsetFrom(middle, p);
+      return x * sin + z * cos;
+    }));
+    const away = front + ftToM(200);
+    const spot = pointAt(middle, { x: sin * away, z: cos * away });
+    moveAudience(spot);
+    if (!map.getBounds().pad(-0.08).contains(spot)) {
+      map.fitBounds([...points, spot].map((p) => [p.lat, p.lng]), { padding: [56, 56], maxZoom: 19 });
+    }
+  };
+
+  const removeAudience = () => setReceiverLocations((prev) => {
+    const next = { ...(prev || {}) };
+    delete next[AUDIENCE_KEY];
+    return next;
+  });
+
+  const fitView = () => {
+    const points = [...markers.map((m) => m.position), audience].filter(Boolean);
+    const map = mapRef.current;
+    if (!map || !points.length) return;
+    // The distances panel may have just changed the map's width.
+    map.invalidateSize();
+    map.fitBounds(points.map((p) => [p.lat, p.lng]), { padding: [56, 56], maxZoom: 19 });
+  };
+
+  // Everything that can be measured between, the audience first.
+  const places = useMemo(
+    () => audience ? [{ key: AUDIENCE_KEY, label: "Audience", position: audience }, ...markers] : markers,
+    [audience, markers]
+  );
+
+  // Pairwise distance matrix (feet) between every positioned receiver
+  // and the audience.
   // Symmetric; diagonal is 0. We compute once whenever the set of
   // positioned receivers (or any of their positions) changes, and reuse
   // it both for the NxN grid and the "longest pair" summary.
   const distanceGrid = useMemo(() => {
-    const N = markers.length;
+    const N = places.length;
     const matrix = Array.from({ length: N }, () => Array(N).fill(0));
     let maxFt = 0;
     let maxPair = null; // [labelA, labelB]
     for (let i = 0; i < N; i++) {
       for (let j = i + 1; j < N; j++) {
-        const ft = haversineMeters(markers[i].position, markers[j].position) *
+        const ft = haversineMeters(places[i].position, places[j].position) *
           FT_PER_M;
         matrix[i][j] = ft;
         matrix[j][i] = ft;
         if (ft > maxFt) {
           maxFt = ft;
-          maxPair = [markers[i].label, markers[j].label];
+          maxPair = [places[i].label, places[j].label];
         }
       }
     }
     return { matrix, maxFt, maxPair };
-  }, [markers]);
+  }, [places]);
+
+  // Closest receiver to the audience: the one its stand-off depends on.
+  let nearest = null;
+  if (audience) {
+    markers.forEach((m, i) => {
+      const ft = distanceGrid.matrix[0][i + 1];
+      if (!nearest || ft < nearest.ft) nearest = { ft, label: m.label };
+    });
+  }
+  const [showDistances, setShowDistances] = useState(false);
+  // Bring every measured point into what's left of the map.
+  useEffect(() => {
+    if (showDistances) fitView();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showDistances]);
+
+  const frameRef = useRef(null);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    const change = () => setExpanded(!!frameRef.current && document.fullscreenElement === frameRef.current);
+    document.addEventListener("fullscreenchange", change);
+    return () => document.removeEventListener("fullscreenchange", change);
+  }, []);
 
   // Which distance-grid cell the operator is hovering, if any. Drives
   // the map overlay (line + midpoint label). Stored as the two marker
   // indices to keep equality cheap; the rendered overlay is derived
-  // from this + the live `markers` / `distanceGrid` values, so a drag
+  // from this + the live `places` / `distanceGrid` values, so a drag
   // on either receiver updates the line in real time while it's
   // highlighted.
   const [hoveredPair, setHoveredPair] = useState(null); // { i, j } | null
@@ -428,12 +521,12 @@ const SpatialLayoutMap = ({
     if (
       i == null || j == null || i === j ||
       i < 0 || j < 0 ||
-      i >= markers.length || j >= markers.length
+      i >= places.length || j >= places.length
     ) {
       return null;
     }
-    const a = markers[i];
-    const b = markers[j];
+    const a = places[i];
+    const b = places[j];
     if (!a?.position || !b?.position) return null;
     const ft = distanceGrid.matrix[i][j];
     return {
@@ -441,86 +534,64 @@ const SpatialLayoutMap = ({
       b: b.position,
       label: `${Math.round(ft)} ft`,
     };
-  }, [hoveredPair, markers, distanceGrid]);
+  }, [hoveredPair, places, distanceGrid]);
 
   return (
-    <div>
-      <div className="flex items-center justify-between mb-3 print:hidden gap-3 flex-wrap">
-        <div>
-          <h2 className="text-xl font-bold">Receiver Layout</h2>
-          <p className="text-xs text-fg-muted">
-            Drag receivers to their real-world rack positions. The view
-            saves with the show.
-          </p>
+    <div
+      ref={frameRef}
+      className={cn("flex flex-col gap-2", expanded ? "h-full bg-surface-base p-3" : className)}
+    >
+      <div className="flex flex-wrap items-start gap-2 print:hidden">
+        <div className="flex-1 min-w-[16rem]">
+          <AddressSearch
+            value={addressLabel}
+            onChange={() => { /* free-typed text isn't authoritative */ }}
+            onPick={handleAddressPick}
+            placeholder="Search address, place, or paste lat,lng"
+          />
         </div>
-        <div className="flex items-center gap-3">
-          <label
-            className="inline-flex items-center gap-1.5 text-xs text-fg-secondary cursor-pointer select-none"
-            title="Concentric rings every 35 ft, labelled with the corresponding shell-diameter rule (70 ft per inch)."
+        {defaultLocation ? (
+          <Button
+            leading={<MdMyLocation />}
+            onClick={useDefaultLocation}
+            title={
+              defaultLocation.address
+                ? `Use default: ${defaultLocation.address}`
+                : "Use default location"
+            }
           >
-            <input
-              type="checkbox"
-              checked={showSafetyRings}
-              onChange={(e) => setShowSafetyRings(e.target.checked)}
-              className="h-3.5 w-3.5 accent-accent"
-            />
-            Safety rings
-          </label>
-          {showSaveButton && onSaveLocations ? (
-            <button
-              onClick={onSaveLocations}
-              className="flex items-center gap-2 px-3 h-9 bg-surface-2 border border-border text-fg-primary rounded hover:bg-surface-3 text-sm"
-            >
-              <MdSave />
-              Save Layout
-            </button>
-          ) : null}
-        </div>
+            Use default
+          </Button>
+        ) : null}
+        {center && !audience ? (
+          <Button
+            leading={<MdGroups />}
+            onClick={placeAudience}
+            title="Mark where the audience watches from. Receivers face this spot in the 3D preview."
+          >
+            Place audience
+          </Button>
+        ) : null}
+        {center && activeReceivers.length > 0 ? (
+          <Button
+            leading={<MdGridView />}
+            onClick={centerZonesInWindow}
+            title="Move every receiver onto a grid inside the current map view"
+          >
+            Arrange in view
+          </Button>
+        ) : null}
+        {showSaveButton && onSaveLocations ? (
+          <Button leading={<MdSave />} onClick={onSaveLocations}>
+            Save layout
+          </Button>
+        ) : null}
       </div>
 
-      <div className="bg-surface-1 border border-border rounded-md p-3 print:border-0 print:p-0">
-        <div className="flex flex-col sm:flex-row gap-2 mb-3 print:hidden">
-          <div className="flex-1">
-            <AddressSearch
-              value={addressLabel}
-              onChange={() => { /* free-typed text isn't authoritative */ }}
-              onPick={handleAddressPick}
-              placeholder="Search address, place, or paste lat,lng"
-            />
-          </div>
-          {center && activeReceivers.length > 0 ? (
-            <button
-              type="button"
-              onClick={centerZonesInWindow}
-              title="Lay every receiver out on a grid that fits the current map view"
-              className="h-9 px-3 inline-flex items-center gap-1.5 rounded bg-surface-2 border border-border text-fg-secondary hover:text-fg-primary hover:bg-surface-3 text-sm whitespace-nowrap"
-            >
-              <MdCenterFocusStrong />
-              Center zones in window
-            </button>
-          ) : null}
-          {defaultLocation ? (
-            <button
-              type="button"
-              onClick={useDefaultLocation}
-              title={
-                defaultLocation.address
-                  ? `Use default: ${defaultLocation.address}`
-                  : "Use default location"
-              }
-              className="h-9 px-3 inline-flex items-center gap-1.5 rounded bg-surface-2 border border-border text-fg-secondary hover:text-fg-primary hover:bg-surface-3 text-sm whitespace-nowrap"
-            >
-              <MdMyLocation />
-              Use default
-            </button>
-          ) : null}
-        </div>
-
+      <div className="flex flex-1 min-h-0 gap-2">
         {!center ? (
-          <div className="w-full h-[28rem] bg-surface-inset rounded-md flex flex-col items-center justify-center text-center px-6 gap-2">
-            <p className="text-sm text-fg-secondary">
-              No location set yet.
-            </p>
+          <div className="w-full h-full bg-surface-inset rounded-md flex flex-col items-center justify-center text-center px-6 gap-2">
+            <p className="text-sm text-fg-secondary">No location set yet.</p>
             <p className="text-xs text-fg-muted max-w-md">
               Use the search above to find your show site, or set a default
               location under <strong>Settings → Show config</strong> so future
@@ -528,151 +599,195 @@ const SpatialLayoutMap = ({
             </p>
           </div>
         ) : (
-          <SatelliteMap
-            center={center}
-            zoom={zoom}
-            markers={markers}
-            onMarkerDragEnd={handleMarkerDragEnd}
-            onMoveEnd={handleMoveEnd}
-            onMapReady={handleMapReady}
-            safetyRings={showSafetyRings ? SAFETY_RINGS : null}
-            highlight={mapHighlight}
-          />
-        )}
+          <>
+            <div className="relative flex-1 min-w-0">
+              <SatelliteMap
+                height="100%"
+                center={center}
+                zoom={zoom}
+                markers={markers}
+                onMarkerDragEnd={handleMarkerDragEnd}
+                audience={audience}
+                onAudienceDragEnd={moveAudience}
+                onMoveEnd={handleMoveEnd}
+                onMapReady={handleMapReady}
+                safetyRings={showSafetyRings ? SAFETY_RINGS : null}
+                highlight={mapHighlight}
+              />
 
-        {activeReceivers.length === 0 ? (
-          <p className="text-xs text-fg-muted mt-3 print:hidden">
-            No receivers with assigned items yet — pins will appear here as
-            soon as cues are placed in the editor.
-          </p>
-        ) : (
-          <p className="text-xs text-fg-muted mt-3 print:hidden">
-            {activeReceivers.length} receiver
-            {activeReceivers.length === 1 ? "" : "s"} on map. Numbers show
-            assigned items per receiver. Edits auto-save with the show.
-          </p>
-        )}
+              <div className="absolute top-2 right-2 z-10 flex items-center gap-1 rounded-md border border-border bg-surface-1/90 p-1 print:hidden">
+                <label
+                  className="inline-flex h-7 items-center gap-1.5 px-2 text-xs text-fg-secondary cursor-pointer select-none hover:text-fg-primary"
+                  title="Concentric rings every 35 ft, labelled with the corresponding shell-diameter rule (70 ft per inch)."
+                >
+                  <input
+                    type="checkbox"
+                    checked={showSafetyRings}
+                    onChange={(e) => setShowSafetyRings(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-accent"
+                  />
+                  Safety rings
+                </label>
+                {places.length >= 2 ? (
+                  <IconButton
+                    size="sm"
+                    label={showDistances ? "Hide distances" : "Show distances"}
+                    aria-expanded={showDistances}
+                    className={showDistances ? "bg-surface-3 text-fg-primary" : undefined}
+                    onClick={() => { setHoveredPair(null); setShowDistances((v) => !v); }}
+                  >
+                    <MdStraighten />
+                  </IconButton>
+                ) : null}
+                {places.length ? (
+                  <IconButton size="sm" label="Zoom to receivers and audience" onClick={fitView}>
+                    <MdZoomOutMap />
+                  </IconButton>
+                ) : null}
+                {typeof document !== "undefined" && document.fullscreenEnabled ? (
+                  <IconButton
+                    size="sm"
+                    label={expanded ? "Exit full screen" : "Full screen"}
+                    onClick={() => {
+                      if (expanded) document.exitFullscreen();
+                      else frameRef.current?.requestFullscreen().catch(() => {});
+                    }}
+                  >
+                    {expanded ? <MdFullscreenExit /> : <MdFullscreen />}
+                  </IconButton>
+                ) : null}
+              </div>
 
-        {/* Pairwise distances between every positioned receiver. Hidden
-            behind a native <details> disclosure so it doesn't crowd the
-            map for shows where the operator doesn't need it. Receivers
-            without saved positions are excluded -- we can't compute a
-            real-world distance for them. */}
-        {markers.length >= 2 ? (
-          <details className="mt-3 group print:hidden">
-            <summary className="cursor-pointer text-xs text-fg-secondary hover:text-fg-primary inline-flex items-center gap-1.5 select-none">
-              <span className="inline-block transition-transform group-open:rotate-90">
-                ▶
-              </span>
-              Pairwise distances
-              {distanceGrid.maxPair ? (
-                <span className="text-fg-muted">
-                  · longest {Math.round(distanceGrid.maxFt)} ft (
-                  {distanceGrid.maxPair[0]} ↔ {distanceGrid.maxPair[1]})
+              <div className="absolute bottom-2 left-2 z-10 flex max-w-[70%] items-center gap-2 rounded-md bg-surface-base/85 px-2 py-1 text-xs text-fg-secondary print:hidden">
+                <span>
+                  {activeReceivers.length === 0
+                    ? "Receivers appear here once they have cues."
+                    : nearest
+                    ? `Receivers face the audience. The closest is ${nearest.label}, ${Math.round(nearest.ft)} ft away.`
+                    : "Drag receivers to their rack positions."}
                 </span>
-              ) : null}
-            </summary>
-            <div
-              className="mt-2 overflow-x-auto"
-              onMouseLeave={() => setHoveredPair(null)}
-            >
-              <table className="text-xs border-collapse">
-                <thead>
-                  <tr>
-                    {/* Top-left corner: empty so column headers align
-                        with the row of labels below it. Sticky-left so
-                        the row labels stay readable when the table is
-                        scrolled horizontally. */}
-                    <th className="sticky left-0 z-10 bg-surface-1 border border-border px-2 py-1"></th>
-                    {markers.map((colMarker, j) => {
-                      const isActiveCol =
+                {audience ? (
+                  <button
+                    type="button"
+                    onClick={removeAudience}
+                    className="inline-flex shrink-0 items-center gap-0.5 text-fg-muted hover:text-fg-primary"
+                  >
+                    <MdClose aria-hidden />
+                    Remove audience
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            {/* Distances between every positioned receiver and the audience.
+                Beside the map so the hovered cell's line stays in sight. */}
+            {showDistances && places.length >= 2 ? (
+              <div
+                className="max-w-[45%] shrink-0 overflow-auto rounded-md border border-border bg-surface-1 p-2 print:hidden"
+                onMouseLeave={() => setHoveredPair(null)}
+              >
+                <p className="mb-1.5 text-xs text-fg-secondary">
+                  Distances in feet. Hover a cell to see it on the map.
+                  {distanceGrid.maxPair ? (
+                    <span className="text-fg-muted">
+                      {" "}Longest is {Math.round(distanceGrid.maxFt)} ft, {distanceGrid.maxPair[0]} to {distanceGrid.maxPair[1]}.
+                    </span>
+                  ) : null}
+                </p>
+                <table className="text-xs border-collapse">
+                  <thead>
+                    <tr>
+                      {/* Top-left corner: empty so column headers align
+                          with the row of labels below it. Sticky-left so
+                          the row labels stay readable when the table is
+                          scrolled horizontally. */}
+                      <th className="sticky left-0 z-10 bg-surface-1 border border-border px-2 py-1"></th>
+                      {places.map((colMarker, j) => {
+                        const isActiveCol =
+                          hoveredPair &&
+                          (hoveredPair.i === j || hoveredPair.j === j);
+                        return (
+                          <th
+                            key={colMarker.key}
+                            className={
+                              "border border-border px-2 py-1 font-mono font-normal text-center min-w-[4.5rem] " +
+                              (isActiveCol
+                                ? "bg-surface-2 text-fg-primary"
+                                : "text-fg-secondary")
+                            }
+                          >
+                            {colMarker.label}
+                          </th>
+                        );
+                      })}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {places.map((rowMarker, i) => {
+                      const isActiveRow =
                         hoveredPair &&
-                        (hoveredPair.i === j || hoveredPair.j === j);
+                        (hoveredPair.i === i || hoveredPair.j === i);
                       return (
-                        <th
-                          key={colMarker.key}
-                          className={
-                            "border border-border px-2 py-1 font-mono font-normal text-center min-w-[4.5rem] " +
-                            (isActiveCol
-                              ? "bg-surface-2 text-fg-primary"
-                              : "text-fg-secondary")
-                          }
-                        >
-                          {colMarker.label}
-                        </th>
+                        <tr key={rowMarker.key}>
+                          <th
+                            className={
+                              "sticky left-0 z-10 border border-border px-2 py-1 font-mono font-normal text-left " +
+                              (isActiveRow
+                                ? "bg-surface-2 text-fg-primary"
+                                : "bg-surface-1 text-fg-secondary")
+                            }
+                          >
+                            {rowMarker.label}
+                          </th>
+                          {places.map((colMarker, j) => {
+                            const isDiag = i === j;
+                            // Symmetric: hover on (i,j) lights up (j,i)
+                            // too, since they're the same measurement.
+                            const isHovered =
+                              !isDiag &&
+                              hoveredPair &&
+                              ((hoveredPair.i === i && hoveredPair.j === j) ||
+                                (hoveredPair.i === j && hoveredPair.j === i));
+                            return (
+                              <td
+                                key={colMarker.key}
+                                onMouseEnter={
+                                  isDiag
+                                    ? undefined
+                                    : () => setHoveredPair({ i, j })
+                                }
+                                className={
+                                  "border border-border px-2 py-1 text-center tabular-nums transition-colors " +
+                                  (isDiag
+                                    ? "text-fg-muted "
+                                    : "text-fg-primary cursor-crosshair ") +
+                                  (isHovered
+                                    ? "bg-yellow-500/20 ring-1 ring-yellow-400 "
+                                    : "")
+                                }
+                                title={
+                                  isDiag
+                                    ? ""
+                                    : `${rowMarker.label} ↔ ${colMarker.label}: ${
+                                        distanceGrid.matrix[i][j].toFixed(1)
+                                      } ft`
+                                }
+                              >
+                                {isDiag
+                                  ? "—"
+                                  : `${Math.round(distanceGrid.matrix[i][j])}`}
+                              </td>
+                            );
+                          })}
+                        </tr>
                       );
                     })}
-                  </tr>
-                </thead>
-                <tbody>
-                  {markers.map((rowMarker, i) => {
-                    const isActiveRow =
-                      hoveredPair &&
-                      (hoveredPair.i === i || hoveredPair.j === i);
-                    return (
-                      <tr key={rowMarker.key}>
-                        <th
-                          className={
-                            "sticky left-0 z-10 border border-border px-2 py-1 font-mono font-normal text-left " +
-                            (isActiveRow
-                              ? "bg-surface-2 text-fg-primary"
-                              : "bg-surface-1 text-fg-secondary")
-                          }
-                        >
-                          {rowMarker.label}
-                        </th>
-                        {markers.map((colMarker, j) => {
-                          const isDiag = i === j;
-                          // Symmetric: hover on (i,j) lights up (j,i)
-                          // too, since they're the same measurement.
-                          const isHovered =
-                            !isDiag &&
-                            hoveredPair &&
-                            ((hoveredPair.i === i && hoveredPair.j === j) ||
-                              (hoveredPair.i === j && hoveredPair.j === i));
-                          return (
-                            <td
-                              key={colMarker.key}
-                              onMouseEnter={
-                                isDiag
-                                  ? undefined
-                                  : () => setHoveredPair({ i, j })
-                              }
-                              className={
-                                "border border-border px-2 py-1 text-center tabular-nums transition-colors " +
-                                (isDiag
-                                  ? "text-fg-muted "
-                                  : "text-fg-primary cursor-crosshair ") +
-                                (isHovered
-                                  ? "bg-yellow-500/20 ring-1 ring-yellow-400 "
-                                  : "")
-                              }
-                              title={
-                                isDiag
-                                  ? ""
-                                  : `${rowMarker.label} ↔ ${colMarker.label}: ${
-                                      distanceGrid.matrix[i][j].toFixed(1)
-                                    } ft`
-                              }
-                            >
-                              {isDiag
-                                ? "—"
-                                : `${Math.round(distanceGrid.matrix[i][j])}`}
-                            </td>
-                          );
-                        })}
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-              <p className="mt-1 text-[10px] text-fg-muted">
-                Distances in feet (great-circle). Hover a cell to draw
-                the line on the map above; drag receivers to update.
-              </p>
-            </div>
-          </details>
-        ) : null}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+          </>
+        )}
       </div>
     </div>
   );
