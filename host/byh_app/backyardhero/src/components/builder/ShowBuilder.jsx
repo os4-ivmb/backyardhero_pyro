@@ -38,6 +38,8 @@ import RacksTab from "./RacksTab";
 import ControlsTab from "./ControlsTab";
 import HistoryPanel from "./HistoryPanel";
 import SequenceEditor from "./SequenceEditor";
+import ControlDialog from "./ControlDialog";
+import { ITEM_TYPE_CONTROL, cueNumber } from "@/util/control";
 import { AddInventoryForm } from "../inventory/InventoryManager";
 import { inventoryDelay, isSingleShot, singleShotOptions, singleShotTypes } from "@/util/singleShot";
 import { SegmentsBadge } from "../inventory/InventoryList";
@@ -97,6 +99,12 @@ import {
   buildShowReceiverCueMap,
   verifyShowReceivers,
 } from "@/util/showReceivers";
+import {
+  ITEM_TYPE_DMX, addressProblem, dmxEntries, fixtureChannels, fixtureIndex, isDmxEntry,
+  isDmxItem, itemPlace, resolveFixtures, savedFixture, showFixture,
+} from "@/util/dmx";
+import LookDialog from "@/components/dmx/LookDialog";
+import FixtureDialog from "@/components/dmx/FixtureDialog";
 
 // Stamp a kind on every entry that lacks one. Legacy showReceivers
 // payloads (saved before the Bilusocn-zone rework) only carry id/cues/
@@ -126,7 +134,12 @@ const ADD_ITEM_TYPES = [
   { value: "FUSED_SHELL_LINE", label: "Fused shell line" },
   { value: "FUSED_LINE", label: "Fused line" },
   { value: "RACK_SHELLS", label: "Rack shells" },
+  // Has its own dialog (LookDialog): a look picks a light, not a cue.
+  { value: ITEM_TYPE_DMX, label: "DMX light" },
+  // Has its own dialog (ControlDialog): it switches a cue instead of firing it.
+  { value: ITEM_TYPE_CONTROL, label: "Control action" },
 ];
+const OWN_DIALOG_TYPES = [ITEM_TYPE_DMX, ITEM_TYPE_CONTROL];
 
 export const mergeCues = (receivers) => {
   const mergedCues = {};
@@ -188,7 +201,7 @@ const packShellOf = (item, shellNumber) => {
 const aerialShellLabel = (item, shellNumber) =>
   item ? (shellNumber != null ? `${item.name} #${shellNumber}` : item.name) : "";
 
-const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, items, inventory, availableDevices, receiverLabels, showMetadata, editItem, presetTarget, stepLabel = null }) => {
+const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, items, inventory, availableDevices, receiverLabels, showMetadata, editItem, presetTarget, stepLabel = null, initialType = null, onChooseOther }) => {
   // editItem present => the modal is editing an already-placed cue rather than
   // adding a new one. Same UI, but it pre-populates from the cue, keeps the
   // existing start time, excludes the cue itself from occupancy checks, and on
@@ -288,7 +301,7 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
   const nextFreeTarget = (zoneName, after = null) => {
     const list = availableDevices?.[zoneName] || [];
     const free = (t) =>
-      !items.some((it) => it.id !== editItem?.id && it.zone === zoneName && it.target === t);
+      !items.some((it) => it.id !== editItem?.id && it.zone === zoneName && cueNumber(it) === t);
     const start = after == null ? 0 : list.indexOf(after) + 1;
     for (let i = 0; i < list.length; i++) {
       const t = list[(start + i) % list.length];
@@ -368,6 +381,12 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
     setTarget(presetTarget.target);
   }, [isOpen, presetTarget, isEdit]);
 
+  // Coming back from the look dialog with another type picked there.
+  useEffect(() => {
+    if (isOpen && !isEdit && initialType) onTypeChange(initialType);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, isEdit, initialType]);
+
   // The modal stays mounted. Clear cancelled edits and Target Grid routing
   // so they don't carry over to the next add.
   useEffect(() => {
@@ -429,7 +448,7 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
   // Helper function to check if a zone+target combination is occupied. The cue
   // currently being edited never counts as occupying its own slot.
   const isOccupied = (zoneName, targetValue) => {
-    return items.some(item => item.id !== editItem?.id && item.zone === zoneName && item.target === targetValue);
+    return items.some(item => item.id !== editItem?.id && item.zone === zoneName && cueNumber(item) === targetValue);
   };
 
   // Check if all targets in a zone are occupied
@@ -461,11 +480,11 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
   // Update target if current selection becomes occupied
   useEffect(() => {
     if (zone && target !== null && availableDevices[zone]) {
-      const isCurrentlyOccupied = items.some(item => item.id !== editItem?.id && item.zone === zone && item.target === target);
+      const isCurrentlyOccupied = items.some(item => item.id !== editItem?.id && item.zone === zone && cueNumber(item) === target);
       if (isCurrentlyOccupied) {
         // Current target is occupied, find first available target in this zone
         const availableTarget = availableDevices[zone].find(
-          t => !items.some(item => item.id !== editItem?.id && item.zone === zone && item.target === t)
+          t => !items.some(item => item.id !== editItem?.id && item.zone === zone && cueNumber(item) === t)
         );
         if (availableTarget !== undefined) {
           setTarget(availableTarget);
@@ -571,7 +590,7 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
         return;
       }
       const occupied = items.find(
-        (item) => item.id !== editItem?.id && item.zone === r.zone && item.target === r.target
+        (item) => item.id !== editItem?.id && item.zone === r.zone && cueNumber(item) === r.target
       );
       if (occupied) {
         setError(`Zone ${label} Target ${r.target} is currently used by ${occupied.name}`);
@@ -877,6 +896,10 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
     selectedType !== "GENERIC";
 
   const onTypeChange = (newType) => {
+    if (OWN_DIALOG_TYPES.includes(newType)) {
+      onChooseOther?.(newType);
+      return;
+    }
     setSelectedType(newType);
     setSelectedItem(null);
     setFireMultiple(false);
@@ -955,7 +978,7 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
               value={selectedType}
               onChange={(e) => onTypeChange(e.target.value)}
             >
-              {ADD_ITEM_TYPES.map((t) => (
+              {ADD_ITEM_TYPES.filter((t) => !OWN_DIALOG_TYPES.includes(t.value) || (onChooseOther && !isEdit)).map((t) => (
                 <option key={t.value} value={t.value}>
                   {t.label}
                 </option>
@@ -3267,7 +3290,7 @@ const CopyItemTargetModal = ({ isOpen, onClose, onConfirm, sourceItem, items, av
   const [error, setError] = useState("");
 
   const isOccupied = (zoneName, targetValue) =>
-    items.some((it) => it.zone === zoneName && it.target === targetValue);
+    items.some((it) => it.zone === zoneName && cueNumber(it) === targetValue);
 
   const isZoneFullyOccupied = (zoneName) => {
     if (!availableDevices?.[zoneName]) return false;
@@ -3437,6 +3460,10 @@ const SAVEABLE_ITEM_ATTRIBUTES = [
   // Section of a segmented inventory piece this cue fires (util/segments).
   // Duration/colour are re-derived from the live segment on hydrate.
   "segmentId",
+  // A look: the light it runs on and what each channel group does (util/dmx).
+  "dmx",
+  // A control action: its cue, type, frequency and duty cycle (util/control).
+  "control",
 ];
 // Item fields that MUST persist as real numbers. A few authoring paths
 // (and older imported payloads) can leave these as strings, which then
@@ -3455,7 +3482,8 @@ const cueName = (it) => (it && it.name ? `“${it.name}”` : "cue");
 // separately). Kept in sync with the History panel's diff view.
 const DIFF_FIELD_KEYS = ["duration", "zone", "target", "delay", "name", "type", "metaDelaySec", "noFuseDelay", "shellNumber", "stepId", "segmentId", "launchAngle", "launchElevationFt"];
 const itemFieldsDiffer = (p, n) =>
-  DIFF_FIELD_KEYS.some((k) => String(p[k] ?? "") !== String(n[k] ?? ""));
+  DIFF_FIELD_KEYS.some((k) => String(p[k] ?? "") !== String(n[k] ?? "")) ||
+  ["dmx", "control"].some((k) => p[k] !== n[k] && JSON.stringify(p[k]) !== JSON.stringify(n[k]));
 // Firing order within manual-sequence steps (items-array order of cues that
 // carry a stepId). Timeline cues have no stepId, so their order never counts.
 const stepOrderKey = (arr) =>
@@ -3527,7 +3555,7 @@ const historyStorageKey = (showId) => (showId != null ? `${HISTORY_STORAGE_PREFI
 // Tolerates benign object churn (new refs, merged inventory fields).
 const itemsFingerprint = (arr) =>
   (arr || [])
-    .map((i) => `${i.id}:${i.startTime}:${i.duration}:${i.zone}:${i.target}:${i.locked ? 1 : 0}`)
+    .map((i) => `${i.id}:${i.startTime}:${i.duration}:${i.zone}:${i.target}:${i.locked ? 1 : 0}${i.dmx || i.control ? JSON.stringify(i.dmx || i.control) : ""}`)
     .join("|");
 
 const saveHistoryToSession = (showId, hist) => {
@@ -3636,6 +3664,9 @@ const ShowBuilder = (props) => {
     createShow,
     createInventoryItem,
     fetchInventory,
+    dmxTypes,
+    fetchDmxTypes,
+    updateReceiver,
   } = useAppStore();
   const [items, setItems] = useState([]);
   const [showMetadata, setShowMetadata] = useState({});
@@ -3655,6 +3686,10 @@ const ShowBuilder = (props) => {
   // Receiver:cue to pre-seed the Add modal with (set when the "+" on an empty
   // Target Grid cell is clicked). { zone, target } | null.
   const [addPresetTarget, setAddPresetTarget] = useState(null);
+  // Item type the open Add dialog is on; "DMX" shows the look dialog instead.
+  const [addType, setAddType] = useState(null);
+  // Adding several looks in a row should not mean picking the type each time.
+  const lastAddWasLookRef = useRef(false);
   const [selectedItem, setSelectedItem] = useState(false);
   const [selectedItems, setSelectedItems] = useState([]);
   // ---- Undo / redo history for timeline items ---------------------------
@@ -3737,10 +3772,21 @@ const ShowBuilder = (props) => {
     () => new Set(showReceivers.filter(isBilusocnEntry).map((e) => String(e.id))),
     [showReceivers]
   );
+  const stepped = showMetadata?.showConfig?.showType === SHOW_TYPE_MANUAL_SEQUENCE;
   const showWarnings = useMemo(
-    () => computeShowWarnings(items, inventoryById, { bilusocnZones, rf433RepeatCt }),
-    [items, inventoryById, bilusocnZones, rf433RepeatCt]
+    () => computeShowWarnings(items, inventoryById, { bilusocnZones, rf433RepeatCt, showReceivers, dmxTypes, sequence: stepped }),
+    [items, inventoryById, bilusocnZones, rf433RepeatCt, showReceivers, dmxTypes, stepped]
   );
+  // Lights: the show's DMX receivers, and each light by receiver and ID.
+  const lights = useMemo(() => fixtureIndex(showReceivers), [showReceivers]);
+  const lookReceivers = useMemo(
+    () => dmxEntries(showReceivers).map((e) => ({ id: e.id, label: e.label || e.id, fixtures: e.fixtures || [] })),
+    [showReceivers]
+  );
+  const hasLights = lookReceivers.length > 0;
+  useEffect(() => { if (hasLights) fetchDmxTypes(); }, [hasLights, fetchDmxTypes]);
+  // { receiverId, fixture, address } while a light is being added or edited.
+  const [fixtureEdit, setFixtureEdit] = useState(null);
   const [activeTab, setActiveTab] = usePersistentState("byh.editor.activeTab", "target");
   // Older sessions may have saved the retired Inventory tab.
   useEffect(() => {
@@ -3894,7 +3940,7 @@ const ShowBuilder = (props) => {
     const out = {};
     for (const entry of showReceivers) {
       if (!entry || !entry.id) continue;
-      if (isBilusocnEntry(entry)) continue;
+      if (isBilusocnEntry(entry) || isDmxEntry(entry)) continue;
       const row = (activeReceivers || {})[entry.id];
       if (!row || row.enabled === false) continue;
       const n = Math.max(0, parseInt(entry.cues, 10) || 0);
@@ -3976,8 +4022,8 @@ const ShowBuilder = (props) => {
       if (items.length > 0 && !allAssigned) {
         const ok = await asyncConfirm({
           message:
-            `Convert to a manual sequence? Cues that fire at the same time become one step ` +
-            `(${items.length} cue${items.length === 1 ? "" : "s"}). Timeline start times are kept ` +
+            `Convert to a manual sequence? Items that start at the same time become one step ` +
+            `(${items.length} item${items.length === 1 ? "" : "s"}). Timeline start times are kept ` +
             `if you switch back.`,
         });
         if (!ok) return;
@@ -4391,6 +4437,8 @@ const ShowBuilder = (props) => {
   const openAddModal = (time, opts = {}) => {
     // Generic cues need no inventory. Only the Target Grid checks for stock.
     setAddPresetTarget(null);
+    setAddType(hasLights && (lastAddWasLookRef.current || lookReceivers.length === showReceivers.length)
+      ? ITEM_TYPE_DMX : null);
     setAddItemStartTime(time);
     setAddItemInsertMode(!!opts.insert);
     setIsAddModalOpen(true);
@@ -4412,6 +4460,7 @@ const ShowBuilder = (props) => {
     if (!requireInventory()) return;
     setAddPresetTarget({ zone, target });
     setAddItemStartTime(0);
+    setAddType(null);
     setIsAddModalOpen(true);
   };
 
@@ -4694,6 +4743,20 @@ const ShowBuilder = (props) => {
       )
     );
     setSelectedItem(updated);
+  };
+
+  // From the look and control action dialogs. An edited look can also be put on more lights, which
+  // makes new items next to it.
+  const handleLookSave = (made, edited) => {
+    lastAddWasLookRef.current = isDmxItem(edited || made[0]);
+    if (!edited) {
+      addItemToTimeline(made);
+      return;
+    }
+    const added = made.map((it, i) => ({ ...it, id: currentIndex + i }));
+    setCurrentIndex((n) => n + added.length);
+    setItems((prev) => [...prev.map((it) => (it.id === edited.id ? edited : it)), ...added]);
+    setSelectedItem(edited);
   };
 
   const handleItemDelete = async (item) => {
@@ -5416,10 +5479,55 @@ const ShowBuilder = (props) => {
     closeReceiverModal();
   };
 
+  // ---- Lights on a DMX receiver ------------------------------------------
+  const setReceiverFixtures = (receiverId, fixtures) => {
+    setShowReceivers((prev) => prev.map((e) => (e?.id === receiverId ? { ...e, fixtures } : e)));
+  };
+
+  const handleFixtureSave = async (fixture, alsoReceiver) => {
+    const { receiverId } = fixtureEdit;
+    const current = showReceivers.find((e) => e?.id === receiverId)?.fixtures || [];
+    const next = showFixture(fixture);
+    setReceiverFixtures(receiverId, current.some((f) => f.id === next.id)
+      ? current.map((f) => (f.id === next.id ? next : f)) : [...current, next]);
+    setFixtureEdit(null);
+    if (!alsoReceiver) return;
+    const saved = activeReceivers?.[receiverId]?.fixtures || [];
+    const problem = addressProblem(next.address, fixtureChannels(next).length, resolveFixtures(saved, dmxTypes));
+    try {
+      if (problem) throw new Error(problem);
+      await updateReceiver(receiverId, { fixtures: [...saved, savedFixture(fixture)] });
+    } catch (err) {
+      await asyncAlert(`${next.name} was added to the show but not saved to ${receiverId}. ${
+        err?.response?.data?.error || err?.message || ""}`);
+    }
+  };
+
+  const handleFixtureRemove = async (fixture) => {
+    const { receiverId } = fixtureEdit;
+    const uses = (it) => isDmxItem(it) && it.zone === receiverId && it.dmx?.fixture === fixture.id;
+    const count = items.filter(uses).length;
+    const ok = await asyncConfirm({
+      message: count
+        ? `${fixture.name} is used by ${count} look${count === 1 ? "" : "s"}. Remove it and ${count === 1 ? "that look" : "those looks"} from the show?`
+        : `Remove ${fixture.name} from the show?`,
+      destructive: true,
+    });
+    if (!ok) return;
+    if (count) setItems((prev) => prev.filter((it) => !uses(it)));
+    const current = showReceivers.find((e) => e?.id === receiverId)?.fixtures || [];
+    setReceiverFixtures(receiverId, current.filter((f) => f.id !== fixture.id));
+    setFixtureEdit(null);
+  };
+
   // Remove a receiver/zone from the show. Blocked when items still target
   // it; the operator must delete those items first to avoid orphaning.
   const handleRemoveReceiver = async (receiverId) => {
     const count = itemsCountForReceiver(items, receiverId);
+    if (count > 0 && isDmxEntry(showReceivers.find((e) => e?.id === receiverId))) {
+      await asyncAlert(`${count} look${count === 1 ? " runs" : "s run"} on ${receiverId}. Delete or move ${count === 1 ? "it" : "them"} first.`);
+      return;
+    }
     if (count > 0) {
       const highest = highestUsedCueForReceiver(items, receiverId);
       await asyncAlert(
@@ -5472,8 +5580,22 @@ const ShowBuilder = (props) => {
     setIsCopyTargetModalOpen(false);
   };
 
+  // The copy of a look or control action runs on the same light or cue, and
+  // only needs a place on the timeline.
+  const copyInPlace = (item) => {
+    setCopySourceItem(item);
+    setCopyTargetZone(item.zone);
+    setCopyTargetCue(null);
+    setIsCopyTargetModalOpen(false);
+    setCopyMode("select-position");
+  };
+
   const handleCopySourceClick = (item) => {
     if (copyMode !== "select-source") return;
+    if (OWN_DIALOG_TYPES.includes(item?.type)) {
+      copyInPlace(item);
+      return;
+    }
     setCopySourceItem(item);
     setIsCopyTargetModalOpen(true);
   };
@@ -5482,6 +5604,10 @@ const ShowBuilder = (props) => {
   // menu: seed it as the source and jump to picking the destination, skipping
   // the "click a source" step.
   const startCopyFromItem = (item) => {
+    if (OWN_DIALOG_TYPES.includes(item?.type)) {
+      copyInPlace(item);
+      return;
+    }
     setCopyTargetZone(null);
     setCopyTargetCue(null);
     setCopySourceItem(item);
@@ -5506,7 +5632,7 @@ const ShowBuilder = (props) => {
     delete cloned.id; // addItemToTimeline assigns a fresh id
     cloned.startTime = time;
     cloned.zone = copyTargetZone;
-    cloned.target = copyTargetCue;
+    if (!OWN_DIALOG_TYPES.includes(cloned.type)) cloned.target = copyTargetCue;
 
     addItemToTimeline(cloned);
     cancelCopyItem();
@@ -5619,8 +5745,8 @@ const ShowBuilder = (props) => {
                     <span className="font-medium text-fg-primary">
                       {copySourceItem?.name}
                     </span>{" "}
-                    → {receiverLabels?.[copyTargetZone] || copyTargetZone}:
-                    {copyTargetCue}. Click a spot on the timeline.
+                    → {receiverLabels?.[copyTargetZone] || copyTargetZone}
+                    {copyTargetCue != null ? `:${copyTargetCue}` : ""}. Click a spot on the timeline.
                   </span>
                 </>
               )}
@@ -5641,6 +5767,7 @@ const ShowBuilder = (props) => {
                 <SequenceEditor
                   steps={sequenceSteps}
                   receiverLabels={receiverLabels}
+                  lights={lights}
                   onAddToStep={openAddModalForStep}
                   onEditItem={openEditModal}
                   onRemoveItem={handleItemDelete}
@@ -5675,6 +5802,7 @@ const ShowBuilder = (props) => {
                 timeCursor={audioCurrentTime}
                 setTimeCursor={handleShowCursorChange}
                 receiverLabels={receiverLabels}
+                lights={lights}
                 copyMode={copyMode}
                 onCopySourceClick={handleCopySourceClick}
                 onCopyPlaceClick={handleCopyPlaceClick}
@@ -5733,11 +5861,10 @@ const ShowBuilder = (props) => {
                       {selectedItem.name}
                     </span>
                     <span className="text-fg-muted">
-                      {receiverLabels?.[selectedItem.zone] || selectedItem.zone}:
-                      {selectedItem.target}
+                      {itemPlace(selectedItem, receiverLabels, lights)}
                     </span>
                     <span>
-                      Fires{" "}
+                      {OWN_DIALOG_TYPES.includes(selectedItem.type) ? "Starts" : "Fires"}{" "}
                       <span className="num font-mono text-fg-primary">
                         {formatShowClock(
                           (Number(selectedItem.startTime) || 0) -
@@ -5745,7 +5872,7 @@ const ShowBuilder = (props) => {
                         )}
                       </span>
                     </span>
-                    <span className="text-fg-muted">
+                    <span className={cn("text-fg-muted", OWN_DIALOG_TYPES.includes(selectedItem.type) && "hidden")}>
                       Effect{" "}
                       <span className="num font-mono">
                         {formatShowClock(Number(selectedItem.startTime) || 0)}
@@ -6023,6 +6150,10 @@ const ShowBuilder = (props) => {
                   onEditReceiver={openEditReceiverModal}
                   onRemoveReceiver={handleRemoveReceiver}
                   onAddToTarget={openAddModalAtTarget}
+                  onEditItem={openEditModal}
+                  onAddFixture={(receiverId, address) => setFixtureEdit({ receiverId, fixture: null, address })}
+                  onEditFixture={(receiverId, fixture) => setFixtureEdit({ receiverId, fixture, address: null })}
+                  onChangeFixtures={setReceiverFixtures}
                 />
               )}
               
@@ -6081,9 +6212,11 @@ const ShowBuilder = (props) => {
           </div>
           
           <AddItemModal
-            isOpen={isAddModalOpen}
+            isOpen={isAddModalOpen && !OWN_DIALOG_TYPES.includes(addType)}
+            initialType={addType}
+            onChooseOther={setAddType}
             onClose={closeModal}
-            onAdd={addItemToTimeline}
+            onAdd={(added) => { lastAddWasLookRef.current = false; addItemToTimeline(added); }}
             startTime={addItemStartTime}
             insertMode={addItemInsertMode}
             presetTarget={addPresetTarget}
@@ -6098,8 +6231,82 @@ const ShowBuilder = (props) => {
                 : null
             }
           />
+          <LookDialog
+            isOpen={isAddModalOpen && addType === ITEM_TYPE_DMX}
+            onClose={closeModal}
+            onSave={handleLookSave}
+            receivers={lookReceivers}
+            startTime={addItemStartTime}
+            insertMode={addItemInsertMode}
+            itemTypes={ADD_ITEM_TYPES}
+            onItemType={setAddType}
+            stepLabel={
+              isSequence
+                ? `step ${(sequenceSteps.find((s) => s.id === addStepTarget)?.number) ?? sequenceSteps.length + 1}`
+                : null
+            }
+          />
+          <LookDialog
+            isOpen={isEditModalOpen && isDmxItem(editingItem)}
+            onClose={closeEditModal}
+            onSave={handleLookSave}
+            receivers={lookReceivers}
+            startTime={editingItem?.startTime || 0}
+            editItem={editingItem}
+            stepLabel={
+              isSequence && editingItem
+                ? `step ${sequenceSteps.find((s) => s.id === String(editingItem.stepId))?.number ?? "?"}`
+                : null
+            }
+          />
+          <ControlDialog
+            isOpen={isAddModalOpen && addType === ITEM_TYPE_CONTROL}
+            onClose={closeModal}
+            onSave={handleLookSave}
+            showReceivers={showReceivers}
+            receiverLabels={receiverLabels}
+            items={items}
+            startTime={addItemStartTime}
+            preset={addPresetTarget}
+            insertMode={addItemInsertMode}
+            itemTypes={ADD_ITEM_TYPES}
+            onItemType={setAddType}
+            stepId={addStepTarget}
+            stepLabel={
+              isSequence
+                ? `step ${(sequenceSteps.find((s) => s.id === addStepTarget)?.number) ?? sequenceSteps.length + 1}`
+                : null
+            }
+          />
+          <ControlDialog
+            isOpen={isEditModalOpen && editingItem?.type === ITEM_TYPE_CONTROL}
+            onClose={closeEditModal}
+            onSave={handleLookSave}
+            showReceivers={showReceivers}
+            receiverLabels={receiverLabels}
+            items={items}
+            startTime={editingItem?.startTime || 0}
+            editItem={editingItem}
+            stepLabel={
+              isSequence && editingItem
+                ? `step ${sequenceSteps.find((s) => s.id === String(editingItem.stepId))?.number ?? "?"}`
+                : null
+            }
+          />
+          <FixtureDialog
+            isOpen={!!fixtureEdit}
+            receiverLabel={fixtureEdit ? receiverLabels[fixtureEdit.receiverId] || fixtureEdit.receiverId : ""}
+            fixtures={showReceivers.find((e) => e?.id === fixtureEdit?.receiverId)?.fixtures || []}
+            takenIds={(activeReceivers?.[fixtureEdit?.receiverId]?.fixtures || []).map((f) => f.id)}
+            fixture={fixtureEdit?.fixture || null}
+            address={fixtureEdit?.address ?? null}
+            offerReceiver={!fixtureEdit?.fixture && !!activeReceivers?.[fixtureEdit?.receiverId]}
+            onSave={handleFixtureSave}
+            onRemove={handleFixtureRemove}
+            onClose={() => setFixtureEdit(null)}
+          />
           <AddItemModal
-            isOpen={isEditModalOpen}
+            isOpen={isEditModalOpen && !OWN_DIALOG_TYPES.includes(editingItem?.type)}
             onClose={closeEditModal}
             onAdd={handleItemUpdate}
             startTime={editingItem?.startTime || 0}

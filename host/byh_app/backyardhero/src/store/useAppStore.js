@@ -25,6 +25,8 @@ const receiverRowToStoreEntry = (row) => ({
   radio: row.radio ?? null,
   cues_available: row.cues_available ?? null,
   config_data: row.config_data || {},
+  // Lights on a DMX receiver (util/dmx.js), or null on a cue receiver.
+  fixtures: row.fixtures ?? null,
 });
 
 // Derive the camelCase, parsed fields (audioTracks/audioFile/audioOffsetMs,
@@ -132,6 +134,11 @@ const cacheRowFromSave = (base, payload, id) => {
 // inventory or show edit silently goes stale because a snapshot of it was
 // frozen in localStorage.
 const detailRequests = new Map();
+
+// Saved cues with their inventory items filled in.
+const hydrateItems = (payload, inventoryById) => JSON.parse(payload || '[]')
+  .map((pi) => applySegmentToCue({ ...inventoryById[pi.itemId], ...pi }, inventoryById[pi.itemId]));
+
 const useAppStore = create(persist((set, get) => ({
   simulationDefault: false,
   setSimulationDefault: (simulationDefault) => set({ simulationDefault }),
@@ -281,18 +288,27 @@ const useAppStore = create(persist((set, get) => ({
     set({ stagedShow: show || {}, stagedShowId: id });
   },
 
-  // The console can save two settings independently, but PATCH replaces
+  // The console can save these settings independently, but PATCH replaces
   // the entire row. Use the latest saved row for all untouched fields.
+  // `changeItems` gets the saved items and returns the new ones.
   savingConsoleSettings: false,
-  saveConsoleSettings: async (id, { audienceAngle, audioOffsetMs }) => {
-    const { stagedShow, showById, updateShow, savingConsoleSettings } = get();
+  saveConsoleSettings: async (id, { audienceAngle, audioOffsetMs, showReceivers, changeItems }) => {
+    const { stagedShow, showById, inventoryById, updateShow, savingConsoleSettings } = get();
     if (!id || id !== stagedShow.id) throw new Error('The staged show changed.');
     if (savingConsoleSettings) throw new Error('A save is in progress. Please retry.');
     const cached = showById[id];
     const hasDetail = cached && !cached.summary;
     const show = hasDetail ? cached : stagedShow;
-    const { name, duration, version, runtime_version, display_payload, runtime_payload,
-      authorization_code, protocol, receiver_locations, receiver_labels, show_receivers } = show;
+    const { name, runtime_version, runtime_payload,
+      authorization_code, protocol, receiver_locations, receiver_labels } = show;
+    let { duration, version, display_payload } = show;
+    if (changeItems) {
+      const items = changeItems(JSON.parse(display_payload || '[]'));
+      display_payload = JSON.stringify(items);
+      duration = Math.round(Math.max(0, ...items.map((i) => (Number(i.startTime) || 0) + (Number(i.duration) || 0))));
+      version = (parseInt(version) || 1) + 1;
+    }
+    const show_receivers = showReceivers ? JSON.stringify(showReceivers) : show.show_receivers;
     let show_config = show.show_config ?? null;
     if (audienceAngle !== undefined) {
       const config = show_config ? JSON.parse(show_config) : show.showConfig;
@@ -319,6 +335,8 @@ const useAppStore = create(persist((set, get) => ({
         set({ stagedShow: {
           ...current, show_config, showConfig: saved.showConfig,
           audio_file: saved.audio_file, audioOffsetMs: saved.audioOffsetMs,
+          ...(showReceivers && { show_receivers, showReceivers }),
+          ...(changeItems && { display_payload, duration, version, items: hydrateItems(display_payload, inventoryById) }),
         } });
       }
     } finally {
@@ -351,7 +369,7 @@ const useAppStore = create(persist((set, get) => ({
     }
     let items = [];
     try {
-      items = JSON.parse(found.display_payload || '[]').map((pi) => applySegmentToCue({ ...inventoryById[pi.itemId], ...pi }, inventoryById[pi.itemId]));
+      items = hydrateItems(found.display_payload, inventoryById);
     } catch (e) {
       console.error('Failed to parse display_payload for staged show:', e);
     }
@@ -498,6 +516,35 @@ const useAppStore = create(persist((set, get) => ({
   // the legacy systemConfig.receivers shape.
   // ---------------------------------------------------------------------------
   receivers: {},
+
+  // DMX device types by ID. Null until first fetched.
+  dmxTypes: null,
+
+  fetchDmxTypes: async () => {
+    try {
+      const { data } = await axios.get('/api/dmx/types');
+      const dmxTypes = Object.fromEntries(data.map((t) => [t.id, t]));
+      set({ dmxTypes });
+      return dmxTypes;
+    } catch (error) {
+      console.error('Failed to fetch DMX device types:', error);
+      return {};
+    }
+  },
+
+  saveDmxType: async (type) => {
+    const { data } = await axios.put('/api/dmx/types', type);
+    set((state) => ({ dmxTypes: { ...state.dmxTypes, [data.id]: data } }));
+    return data;
+  },
+
+  deleteDmxType: async (id) => {
+    await axios.delete('/api/dmx/types', { params: { id } });
+    set((state) => {
+      const { [id]: _gone, ...dmxTypes } = state.dmxTypes || {};
+      return { dmxTypes };
+    });
+  },
 
   fetchReceivers: async () => {
     try {

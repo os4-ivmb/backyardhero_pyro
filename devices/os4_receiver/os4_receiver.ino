@@ -4,6 +4,7 @@
 #include <Preferences.h>
 #include <Update.h>
 #include "esp_ota_ops.h"   // H2.2: boot self-test / rollback confirmation
+#include "control_cues.h"
 
 // FW_VERSION: Firmware version tracking for os4_receiver
 // v1-v4: Historical versions (not documented, dates unknown)
@@ -254,6 +255,14 @@
 //   stored value.
 // v38: Identify the product and version in the app descriptor.
 // v39: Preserve nRF24 ACK payloads during retries.
+// v40: 2026-12-22 - Control cues (docs/CONTROL_CUES_FIRMWARE_SPEC.md): a cue
+//   output held on, or switched on and off, to drive a relay. CTRL_LOAD (30)
+//   loads a show's control events, CTRL_SET (31) switches one cue by hand and
+//   expires unless repeated. The logic is in control_cues.h. Any load, stop
+//   or reset turns them all off. LEDs: purple loaded, cyan with continuity,
+//   pink while running. State flag 0x40 while one runs. The config response
+//   now carries byh_omni's 8-byte extension (reserved[3] bit 7); byte 6 of it
+//   has bit 1 set for control cues. Shows without control cues are unchanged.
 #include "firmware_version.h"
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
@@ -407,6 +416,9 @@ uint32_t COLOR_CONT_ACHIEVED = strip.Color(0, 175, 0);
 uint32_t COLOR_CONT_AVAIL = strip.Color(0, 0, 175);
 uint32_t COLOR_FIRING = strip.Color(200, 200, 0);
 uint32_t COLOR_FIRED = strip.Color(0, 0, 255);
+uint32_t COLOR_CTRL_NEEDED = strip.Color(110, 0, 180);
+uint32_t COLOR_CTRL_ACHIEVED = strip.Color(0, 150, 150);
+uint32_t COLOR_CTRL_ACTIVE = strip.Color(255, 40, 110);
 
 enum MessageType {
   MANUAL_FIRE              = 1,
@@ -430,7 +442,10 @@ enum MessageType {
   RECEIVER_CONFIG_RESPONSE = 19,
   BCAST_CONTROL            = 20,  // T27: dongle -> every receiver, pipe 1, no ACK
   // 21 / 22 are taken by SX1280 OTA (OTA_DATA2 / OTA_QUERY) on byh_omni.
-  BEAT_FLASH               = 23   // beat sync flash schedule for the loaded show
+  BEAT_FLASH               = 23,  // beat sync flash schedule for the loaded show
+  // 24..29 are DMX on byh_omni.
+  CTRL_LOAD                = 30,  // v40: load a show's control events
+  CTRL_SET                 = 31   // v40: switch one control cue by hand
 };
 
 // Bit flags for ReceiverConfigSetMessage.flags. flags == 0 is the
@@ -614,11 +629,15 @@ struct ReceiverStatusMessage {
 
 #define STATE_FLAG_PLAYING 0x01
 #define STATE_FLAG_PAUSED  0x02
+#define STATE_FLAG_CTRL    0x40   // a control action is running, in its on or off part
 // ReceiverConfigResponseMessage.reserved[3] capability bits.
 #define RX_CAP_STATUS_FLAGS 0x01   // stateFlags in the status frame is valid
 #define RX_CAP_TIMED_PAUSE  0x02   // honours GenericTimedMessage for PLAY / PAUSE
 #define RX_CAP_RF_CONFIG    0x04   // reserved[4] = RF channel, reserved[5] = system ID
 #define RX_CAP_BEAT_FLASH   0x20   // handles BEAT_FLASH (0x08 / 0x10 are SX1280 bits)
+#define RX_CAP_CONFIG_EXT   0x80   // ReceiverConfigExt follows the config response
+// ReceiverConfigExt.reserved[0] capability bits.
+#define RX_CAP2_CONTROL     0x02   // control cues: CTRL_LOAD, CTRL_SET, STATE_FLAG_CTRL
 
 static_assert(sizeof(ReceiverStatusMessage) == 32, "receiver status must fit one nRF24 payload");
 
@@ -651,6 +670,23 @@ struct ReceiverConfigResponseMessage {
 } __attribute__((packed));
 
 static_assert(sizeof(ReceiverConfigResponseMessage) == 17, "config response wire layout changed");
+
+// v40: appended to the config response with RX_CAP_CONFIG_EXT. Same layout as
+// byh_omni/omni_proto_ext.h; older dongles ignore it. All but `reserved`
+// describe an SX1280 link, so they hold the "none" values here.
+#define CONFIG_EXT_NONE 0xFF
+struct ReceiverConfigExt {
+  uint8_t ver;                // 1
+  int8_t  powerCapDbm;        // 127 = none
+  uint8_t profile;
+  uint8_t backupChannel;
+  uint8_t rfConfigGen;
+  uint8_t rfPendingGen;
+  uint8_t reserved[2];        // reserved[0] = RX_CAP2_*
+} __attribute__((packed));
+static_assert(sizeof(ReceiverConfigExt) == 8, "config extension layout changed");
+#define RECEIVER_CONFIG_RESPONSE_LEN 17
+#define RECEIVER_CONFIG_RESPONSE_EXT_LEN (RECEIVER_CONFIG_RESPONSE_LEN + 8)
 
 // Non-blocking show-time LED animation state machine. Declared near the top
 // of the file so Arduino's auto-prototype generator sees the enum before it
@@ -763,6 +799,12 @@ uint64_t timePaused = 0;
 
 uint64_t syncFlashStartTime = 0;
 bool fireChanged = false;
+
+ControlCues controlCues;
+// Least time between output writes that only change control cues. Each write
+// takes up to ~1.5ms, and a fire pulse must not wait for a run of them.
+#define CTRL_WRITE_INTERVAL_US 4000UL
+uint32_t lastOutputWriteUs = 0;
 
 // Beat sync flash schedule (BEAT_FLASH). beatFlashCount == 0 = none.
 #define BEAT_FLASH_LEDS  8
@@ -887,6 +929,10 @@ bool updateNonBlockingAnim() {
 void handleManualFire(ManualFireMessage* msg) {
   DBG_PRINT("Manual Fire: position ");
   DBG_PRINTLN(msg->position);
+  if (controlCues.uses(msg->position)) {
+    DBG_PRINTLN("Manual Fire rejected: control cue.");
+    return;
+  }
   fireTarget(msg->position);
 }
 
@@ -966,6 +1012,10 @@ void loadOneCue(uint32_t time, uint8_t position) {
     return;
   }
   if (time == 0) return;
+  if (controlCues.uses(position)) {
+    DBG_PRINTLN("LOAD ERR: CONTROL CUE.");
+    return;
+  }
   targetTimes[position] = time;
   targetLoaded[position] = true;
 }
@@ -973,7 +1023,8 @@ void loadOneCue(uint32_t time, uint8_t position) {
 void recheckLoadComplete() {
   uint8_t cnt = 0;
   for (uint8_t i = 0; i < 128; i++) if (targetLoaded[i]) cnt++;
-  if (expectedTargets && cnt >= expectedTargets) {
+  // A show may have control events only.
+  if ((expectedTargets || controlCues.hasEvents()) && cnt >= expectedTargets && controlCues.ready()) {
     if (!loadComplete) DBG_PRINTLN("Show load complete.");
     loadComplete = true;
   }
@@ -998,6 +1049,58 @@ void handleShowLoadN(ShowLoadNMessage* msg, uint8_t msgSize) {
     loadOneCue(msg->cues[i].time, msg->cues[i].position);
   }
   recheckLoadComplete();
+}
+
+// Where the show is, playing or paused. False before it starts or without one.
+bool showPosition(uint64_t* showMs) {
+  if (showStartTime == 0 || !(isPlaying || isPaused)) return false;
+  uint64_t now = (isPaused ? timePaused : getSynchronizedTime()) - showPauseTimeAcc;
+  if (now < showStartTime) return false;
+  *showMs = now - showStartTime;
+  return true;
+}
+
+uint8_t positionCount() { return noBoardsDetected ? 0 : NUM_BOARDS * 8; }
+
+// Work out which control outputs should be on now. writeControlCues() or the
+// next refreshFiring() puts them on the pins.
+void updateControlCues() {
+  // A timed PLAY can arrive before its resume time, which leaves show time
+  // behind the pause point until then. Nothing that ran before the pause may
+  // run again.
+  static uint64_t resumeFromMs = 0;
+  uint64_t showMs = 0;
+  bool inShow = showPosition(&showMs);
+  if (!inShow) resumeFromMs = 0;
+  else if (isPaused) resumeFromMs = showMs;
+  else if (showMs >= resumeFromMs) resumeFromMs = 0;
+  controlCues.update(millis(), inShow && isPlaying && resumeFromMs == 0, showMs);
+}
+
+void writeControlCues() {
+  if (controlCues.changed() && micros() - lastOutputWriteUs >= CTRL_WRITE_INTERVAL_US) refreshFiring();
+}
+
+void handleCtrlLoad(const uint8_t* buf, uint8_t msgSize) {
+  if (msgSize < 2) return;
+  if (buf[1] == CTRL_LOAD_BEGIN) {
+    const CtrlLoadBegin* m = (const CtrlLoadBegin*)buf;
+    if (msgSize < sizeof(CtrlLoadBegin) || m->numEvents == 0) return;
+    resetSystem();
+    expectedTargets = m->numCues;
+    currentShowId = m->showId;
+    controlCues.begin(m->numEvents, m->crc32);
+  } else if (buf[1] == CTRL_LOAD_DATA) {
+    controlCues.addData(buf, msgSize, targetLoaded, positionCount());
+    recheckLoadComplete();
+  }
+}
+
+void handleCtrlSet(const CtrlSet* msg) {
+  uint64_t showMs = 0;
+  bool inShow = showPosition(&showMs);
+  controlCues.set(msg, millis(), inShow, showMs, targetLoaded, positionCount());
+  updateControlCues();   // so the status that answers this is current
 }
 
 // T27: apply a broadcast control frame with the same state changes as the
@@ -1134,6 +1237,7 @@ void resetSystem() {
   showStartTime = 0;
   beatFlashCount = 0;
   zeroTargets();
+  controlCues.reset();
   refreshFiring();   // targetFiring[] is now all false: de-energise every output
 }
 
@@ -1172,6 +1276,8 @@ void handleGeneric(GenericMessage* msg, uint8_t msgSize) {
       showStartTime = 0;
       showPauseTimeAcc = 0;
       beatFlashCount = 0;
+      controlCues.stop();
+      if (controlCues.changed()) refreshFiring();
       break;
     case GENERIC_RESET:
       resetSystem();
@@ -1630,7 +1736,7 @@ bool otaTimedOut(uint32_t now) {
 bool receiverIdleForOta() {
   if (isPlaying || isPaused || startReady || currentShowId || expectedTargets || loadComplete) return false;
   for (bool active : targetFiring) if (active) return false;
-  return true;
+  return !controlCues.anyActive();
 }
 
 // Hot-path tick called from loop() while otaState != IDLE. We service
@@ -1735,6 +1841,7 @@ uint8_t currentStateFlags() {
   uint8_t f = 0;
   if (isPlaying) f |= STATE_FLAG_PLAYING;
   if (isPaused)  f |= STATE_FLAG_PAUSED;
+  if (controlCues.anyActive()) f |= STATE_FLAG_CTRL;
   return f;
 }
 
@@ -1839,10 +1946,20 @@ void buildConfigResponse(ReceiverConfigResponseMessage* msg) {
   msg->reserved[0]      = (uint8_t)(NODE_ID >> 8);
   msg->reserved[1]      = BOARD_TYPE;
   msg->reserved[3]      = RX_CAP_STATUS_FLAGS | RX_CAP_TIMED_PAUSE | RX_CAP_RF_CONFIG |
-                          RX_CAP_BEAT_FLASH;
+                          RX_CAP_BEAT_FLASH | RX_CAP_CONFIG_EXT;
   // reserved[1] is the board type, so channel / system ID use [4] / [5].
   msg->reserved[4]      = rfChannel;
   msg->reserved[5]      = rfSystemId;
+}
+
+void buildConfigExt(ReceiverConfigExt* ext) {
+  memset(ext, 0, sizeof(*ext));
+  ext->ver           = 1;
+  ext->powerCapDbm   = 127;
+  ext->profile       = CONFIG_EXT_NONE;
+  ext->backupChannel = CONFIG_EXT_NONE;
+  ext->rfPendingGen  = CONFIG_EXT_NONE;
+  ext->reserved[0]   = RX_CAP2_CONTROL;
 }
 
 // FW v22: load the CONFIG_RESPONSE into the ACK TX FIFO so the dongle's
@@ -1851,9 +1968,10 @@ void buildConfigResponse(ReceiverConfigResponseMessage* msg) {
 // configResponsePending so refreshAckPayload() / the periodic 250ms
 // refresh won't clobber it before the dongle pulls it.
 void loadConfigResponseIntoAck() {
-  ReceiverConfigResponseMessage msg;
-  buildConfigResponse(&msg);
-  configResponsePending = radio.writeAckPayload(0, &msg, sizeof(msg));
+  uint8_t buf[RECEIVER_CONFIG_RESPONSE_EXT_LEN];
+  buildConfigResponse((ReceiverConfigResponseMessage*)buf);
+  buildConfigExt((ReceiverConfigExt*)(buf + RECEIVER_CONFIG_RESPONSE_LEN));
+  configResponsePending = radio.writeAckPayload(0, buf, sizeof(buf));
   lastAckPayloadValid = false;
   lastAckPayloadRefresh = millis();
 }
@@ -2229,10 +2347,11 @@ void runPlayLoop() {
         if (targetLoaded[i] && !targetFired[i]) { allFired = false; break; }
       }
 
-      if (allFired) {
+      if (allFired && controlCues.finished(elapsed)) {
         isPlaying = false;
         startReady = false;
         currentShowId = 0;
+        controlCues.unload();
         requestAnim(ANIM_PULSING_YELLOW);
         DBG_PRINTLN("Show complete.");
       }
@@ -2460,7 +2579,7 @@ void updateStatusLEDs() {
     }
   }
 
-  if (expectedTargets > 0 && !loadComplete) {
+  if ((expectedTargets > 0 || controlCues.hasEvents()) && !loadComplete) {
     statusStrip.setPixelColor(2, statusStrip.Color(255, 165, 0));
   } else if (loadComplete && !startReady) {
     statusStrip.setPixelColor(2, statusStrip.Color(0, 255, 255));
@@ -2574,6 +2693,7 @@ void readInputShiftRegister(uint8_t *buffer, uint8_t numBytes) {
       delayMicroseconds(SHIFT_IN_DELAY_US);
     }
   }
+  controlCues.holdContinuity(buffer, numBytes, millis());
 }
 
 uint8_t inputPinToBitPosition(uint8_t physicalPin) { return physicalPin - 1; }
@@ -2591,6 +2711,11 @@ void displayInputStates(uint8_t *shiftInput) {
       uint8_t ledIndex = (boardIndex * 8) + (physicalPin - 1);
       if (targetFiring[ledIndex]) {
         strip.setPixelColor(ledIndex, COLOR_FIRING);
+      } else if (controlCues.active(ledIndex)) {
+        strip.setPixelColor(ledIndex, COLOR_CTRL_ACTIVE);
+      } else if (controlCues.uses(ledIndex)) {
+        strip.setPixelColor(ledIndex, (shiftInput[boardIndex] & (1 << bitPosition))
+                                          ? COLOR_CTRL_ACHIEVED : COLOR_CTRL_NEEDED);
       } else if (targetFired[ledIndex]) {
         strip.setPixelColor(ledIndex, COLOR_FIRED);
       } else {
@@ -2608,11 +2733,10 @@ void displayInputStates(uint8_t *shiftInput) {
   }
 }
 
+// Write every output: the cues firing and the control cues that are on.
 void refreshFiring() {
   bool stripChanged = false;
-  int targetCount = 0;
-  for (int i = 0; i < 128; i++) if (targetFiring[i]) targetCount++;
-  uint8_t targets[targetCount > 0 ? targetCount : 1];
+  uint8_t targets[128];
   int index = 0;
   for (int i = 0; i < 128; i++) {
     if (targetFiring[i]) {
@@ -2621,10 +2745,12 @@ void refreshFiring() {
         stripChanged = true;
         lastAnimStep = UINT32_MAX;
       }
-      targets[index++] = i;
     }
+    if (targetFiring[i] || controlCues.wantsOn(i)) targets[index++] = i;
   }
-  writeOutputShiftRegister(targets, targetCount);
+  writeOutputShiftRegister(targets, index);
+  controlCues.noteWritten(millis());
+  lastOutputWriteUs = micros();
   if (stripChanged) strip.show();
 }
 
@@ -2806,7 +2932,9 @@ void loop() {
   }
 #endif
 
+  updateControlCues();
   runPlayLoop();
+  writeControlCues();
 
   uint8_t rxPipe = 0;
   // Yield to housekeeping between bursts even if the FIFO keeps refilling.
@@ -2856,6 +2984,12 @@ void loop() {
         break;
       case BEAT_FLASH:
         if (msgSize >= sizeof(BeatFlashMessage)) handleBeatFlash((BeatFlashMessage*)buf);
+        break;
+      case CTRL_LOAD:
+        handleCtrlLoad(buf, msgSize);
+        break;
+      case CTRL_SET:
+        if (msgSize >= sizeof(CtrlSet)) handleCtrlSet((const CtrlSet*)buf);
         break;
       case GENERIC_PLAY:
       case GENERIC_STOP:

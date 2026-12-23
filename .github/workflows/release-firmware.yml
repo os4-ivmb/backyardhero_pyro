@@ -55,6 +55,7 @@ jobs:
           python3 -m pip install -r host/pythings/requirements-dev.txt pyserial websockets psutil watchfiles
           python3 -m pytest host/pythings/tests/test_ota*.py host/pythings/tests/test_firmware_confirmation.py host/pythings/tests/test_receiver_usb.py
           python3 devices/tests/test_nrf24.py
+          python3 devices/tests/test_control_cues.py
           python3 devices/tests/test_omni_pins.py
           python3 devices/tests/test_omni_usb_tx.py
           python3 devices/tests/test_dongle_queue.py

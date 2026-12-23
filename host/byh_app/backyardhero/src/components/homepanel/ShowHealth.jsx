@@ -1,6 +1,8 @@
+import { cueNumber, isControlItem } from "@/util/control";
 import { useMemo } from "react";
 import useAppStore from "@/store/useAppStore";
 import useStateAppStore from "@/store/useStateAppStore";
+import { lightReceiverIds } from "@/util/dmx";
 import { FaCheck, FaTimes } from "react-icons/fa";
 
 export default function ShowHealth() {
@@ -19,16 +21,17 @@ export default function ShowHealth() {
     const showId = stagedShow.id;
 
     // Get all receivers used in the staged show
-    const showReceivers = new Set();
+    const showReceivers = new Set(lightReceiverIds(stagedShow));
     const showCues = new Set();
     
     stagedShow.items.forEach((item) => {
-      if (item.zone && item.target) {
+      if (item.zone && cueNumber(item)) {
         // Find which receiver handles this zone:target
         Object.entries(receivers).forEach(([receiverKey, receiver]) => {
-          if (receiver.cues && receiver.cues[item.zone] && receiver.cues[item.zone].includes(item.target)) {
+          if (receiver.cues && receiver.cues[item.zone] && receiver.cues[item.zone].includes(cueNumber(item))) {
             showReceivers.add(receiverKey);
-            showCues.add(`${item.zone}:${item.target}`);
+            // A relay may show no continuity, so control cues are not counted.
+            if (!isControlItem(item)) showCues.add(`${item.zone}:${item.target}`);
           }
         });
       }

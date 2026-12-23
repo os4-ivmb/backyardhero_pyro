@@ -1,4 +1,6 @@
-// Phone-app export. The optional offline checklist is independent of the schedule.
+// Phone-app export. It fires cues only, so looks, control actions and DMX
+// receivers are left out.
+// The optional offline checklist is independent of the schedule.
 //
 //   {
 //     format: "byh-app-show", version: 1,
@@ -15,7 +17,7 @@
 // don't belong to a step are left out, matching the console.
 
 import { buildLoadout } from "./loadout.js";
-import { isBilusocnEntry } from "./showReceivers.js";
+import { isBilusocnEntry, isDmxEntry } from "./showReceivers.js";
 import { groupItemsIntoSteps, isManualSequenceShow, showConfigOf } from "./showConfig.js";
 
 export function buildAppShow(show, context) {
@@ -24,7 +26,7 @@ export function buildAppShow(show, context) {
   const kinds = new Map();
   const showReceivers = [];
   for (const entry of Array.isArray(show?.showReceivers) ? show.showReceivers : []) {
-    if (entry?.id == null) continue;
+    if (entry?.id == null || isDmxEntry(entry)) continue;
     const id = String(entry.id);
     const kind = isBilusocnEntry(entry) ? "bilusocn" : "native";
     kinds.set(id, kind);

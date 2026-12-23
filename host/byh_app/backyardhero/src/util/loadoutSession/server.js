@@ -43,6 +43,8 @@ const creation = z.object({
     receivers: z.array(z.object({
       id: label, label: label.nullish(), slots: z.int().nullish(),
       cues: z.array(z.object({ target: count, items: z.array(item) })),
+      // Hosts from before DMX receivers do not send it.
+      lights: z.array(z.object({ name: label, detail, address: count.max(512) })).optional(),
     })),
   }),
 });

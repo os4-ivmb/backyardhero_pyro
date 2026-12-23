@@ -5,7 +5,9 @@ import {
   SHOW_RECEIVER_CUE_OPTIONS,
   highestUsedCueForReceiver,
   isBilusocnEntry,
+  isDmxEntry,
 } from "@/util/showReceivers";
+import { controlItems } from "@/util/control";
 import useAppStore from "@/store/useAppStore";
 import { NewReceiverCard, createNativeReceiver } from "./ShowReceiverModal";
 
@@ -68,7 +70,9 @@ export default function MigrateCuesModal({
   const inShowOptions = useMemo(
     () =>
       showReceivers
-        .filter((e) => e?.id && e.id !== sourceId)
+        .filter((e) => e?.id && e.id !== sourceId && !isDmxEntry(e))
+        // A control action cannot move to a receiver that can only fire.
+        .filter((e) => !(isBilusocnEntry(e) && controlItems(items).some((it) => it.zone === sourceId)))
         .filter((e) => !items.some((it) => it.zone === e.id))
         .map((e) => ({ entry: e, tooSmall: (Number(e.cues) || 0) < neededCues })),
     [showReceivers, items, sourceId, neededCues]
@@ -79,7 +83,7 @@ export default function MigrateCuesModal({
   const addableReceivers = useMemo(() => {
     const used = new Set(showReceivers.map((e) => e?.id));
     return Object.entries(dbReceivers || {})
-      .filter(([id, def]) => def && def.enabled !== false && !used.has(id))
+      .filter(([id, def]) => def && def.enabled !== false && !used.has(id) && !Array.isArray(def.fixtures))
       .sort(([a], [b]) => a.localeCompare(b));
   }, [dbReceivers, showReceivers]);
 

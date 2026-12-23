@@ -4,18 +4,7 @@
 #include <Adafruit_NeoPixel.h>
 
 #include "omni_pins.h"
-
-// 13-bit BOARD_CT. The high band includes both an open line and a promoter.
-// Reserve just the bottom ~0.8% for a directly grounded end cap. A short
-// or a failed ADC can look identical, so keep local outputs disabled.
-constexpr int END_CAP_ADC_MAX = 64;
-constexpr int DONGLE_SENSE_ADC_MIN = 7000;
-
-struct OmniBoardSense {
-  int average;
-  int minimum;
-  int maximum;
-};
+#include "omni_board_sense.h"
 
 struct OmniDongleConfig {
   uint8_t  boardVersion;

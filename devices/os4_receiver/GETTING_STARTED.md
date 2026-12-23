@@ -66,6 +66,12 @@ On power-up, all 3 LEDs will fade white, then display a battery level indication
 - **White**: Show is actively running
 - **Off**: Standing by (no show loaded)
 
+### Cue Lights for Control Cues
+A control cue switches a relay or similar load instead of firing (firmware v40 or later, on both the receiver and the dongle). A bare relay coil needs its own flyback diode, because the cue board has none.
+- **Purple**: Control cue loaded, nothing connected
+- **Cyan**: Control cue loaded, with continuity
+- **Pink**: Control cue running. It stays pink while the output switches on and off
+
 
 ## Building from a Bare Board
 

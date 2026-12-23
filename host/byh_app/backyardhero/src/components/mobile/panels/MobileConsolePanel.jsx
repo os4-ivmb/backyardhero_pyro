@@ -1,3 +1,4 @@
+import { cueNumber } from "@/util/control";
 import useStateFields from "@/store/useStateFields";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
@@ -11,6 +12,7 @@ import useAppStore from "@/store/useAppStore";
 import { isLmtOnline } from "@/store/useStateAppStore";
 import useAppMode from "@/design/useAppMode";
 import BaseSwitchStatus from "@/components/console/BaseSwitchStatus";
+import { lightReceiverIds, stepContents } from "@/util/dmx";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
 import { Card, Button, Badge, Section, cn } from "@/design";
 import { protoStatusBadge, protoStatusLabel } from "@/util/protoStatus";
@@ -20,6 +22,7 @@ import { computeShowStats, formatShowCreatedAt } from "@/util/showStats";
 import { asyncPrompt, asyncAlert } from "@/components/common/AsyncPrompt";
 
 import ShowHealthStrip from "../../console/ShowHealthStrip";
+import ControlCheck from "@/components/common/ControlCheck";
 import ManualSequenceConsole from "../../console/ManualSequenceConsole";
 import CurrentlyFiring, { useLiveCursor } from "../../console/CurrentlyFiring";
 import { isManualSequenceShow } from "@/util/showConfig";
@@ -356,7 +359,7 @@ function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFir
           </h2>
           <div className="mt-0.5 text-2xs text-fg-muted num">
             {formatDuration(stagedShow?.duration)}
-            {stagedShow?.items ? ` · ${stagedShow.items.length} cues` : ""}
+            {stagedShow?.items ? ` · ${stepContents(stagedShow.items)}` : ""}
           </div>
         </div>
         {!inCountdown ? (
@@ -611,12 +614,12 @@ export default function MobileConsolePanel() {
   const allReceiversOnline = useMemo(() => {
     if (!stagedShow || !stagedShow.items) return true;
     const receivers = stateData.fw_state?.receivers || systemConfig?.receivers || {};
-    const showReceivers = new Set();
+    const showReceivers = new Set(lightReceiverIds(stagedShow));
     stagedShow.items.forEach((item) => {
-      if (!item.zone || !item.target) return;
+      if (!item.zone || !cueNumber(item)) return;
       Object.entries(receivers).forEach(([k, r]) => {
         if (!isPollableReceiver(r)) return;
-        if (r.cues?.[item.zone]?.includes(item.target)) showReceivers.add(k);
+        if (r.cues?.[item.zone]?.includes(cueNumber(item))) showReceivers.add(k);
       });
     });
     let allOnline = true;
@@ -664,6 +667,8 @@ export default function MobileConsolePanel() {
         isReadyToFire={isReadyToFire}
         countdownSeconds={countdownSeconds}
       />
+
+      <ControlCheck show={stagedShow} />
 
       <ShowHealthStrip />
 

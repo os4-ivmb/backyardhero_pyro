@@ -22,12 +22,15 @@
 #include "omni_sx.h"
 #include "omni_radio_power.h"
 #include "omni_proto_ext.h"
+#include "omni_dmx_parse.h"
+#include "omni_rdm.h"
 
 #include <SPI.h>
 #include <RF24.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <esp_attr.h>
+#include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>   // esp_restart() for the host-requested soft reboot
 #include <esp_timer.h>
@@ -373,8 +376,13 @@ enum MessageType {
   BCAST_CONTROL            = 20,  // T27: dongle -> every receiver, no ACK
   OTA_DATA2                = 21,  // v37 SX1280: windowed OTA data at a byte offset, no reply
   OTA_QUERY                = 22,  // v37 SX1280: no-op request; its reply is the OTA status
-  BEAT_FLASH               = 23   // v38: beat sync flash schedule (see the receiver;
-                                  // 21 on main's nRF24 omni v37 / os4 v33, taken here)
+  BEAT_FLASH               = 23,  // v38: beat sync flash schedule
+  // DMX wire numbers live in omni_proto_ext.h, shared with the receiver.
+  CMD_DMX_BEGIN            = DMX_LOAD_BEGIN,
+  CMD_DMX_DATA             = DMX_LOAD_DATA,
+  CMD_DMX_COMMIT           = DMX_LOAD_COMMIT,
+  CMD_DMX_SET              = DMX_SET,
+  CMD_DMX_RDM              = DMX_RDM
 };
 
 // Bit flags for ReceiverConfigSetMessage.flags. flags == 0 is a pure
@@ -527,7 +535,7 @@ struct ReceiverConfigResponseMessage {
   uint8_t  nodeID;            // low byte; legacy offset preserved
   uint8_t  fwVersion;
   uint8_t  boardVersion;
-  uint8_t  numBoards;         // 0 if noBoardsDetected, else detected NUM_BOARDS
+  uint8_t  numBoards;         // physical count, 0..12. Use cuesAvailable for capacity.
   uint8_t  noBoardsDetected;  // 0 or 1
   uint8_t  cuesAvailable;     // 0 if noBoardsDetected, else NUM_BOARDS * 8
   uint16_t fireDurationMs;    // currently-effective fire pulse width (ms)
@@ -708,8 +716,22 @@ struct ReceiverInfo {
   bool     lastEmitLoad;
   bool     lastEmitReady;
   uint8_t  lastEmitFlags;
-  uint64_t lastEmitContinuity[CONTINUITY_INDEX_CT];
+  union {
+    uint64_t lastEmitContinuity[CONTINUITY_INDEX_CT];
+    // DMX updates have their own throttle. Keep one command ID per
+    // receiver and type: 255 fader changes between RDM operations must
+    // not make the next one look like a retry.
+    struct {
+      uint32_t lastMs;
+      uint16_t gen;
+      uint8_t state, fault, error, flags;
+      bool valid;
+      uint8_t nextSetId, nextRdmId;
+    } dmx;
+  };
 };
+static_assert(sizeof(ReceiverInfo) == 176, "keep the v56 receiver table size");
+static_assert(sizeof(ReceiverInfo::continuity) == sizeof(DmxStatus), "DMX status overlay");
 
 // M2: minimum spacing between rxupd lines for a given receiver when only
 // the latency/success fields changed. Operator-visible changes bypass this.
@@ -720,7 +742,10 @@ struct ReceiverInfo {
 // then back to 64 because 128 overflowed static DRAM (dram0_0_seg) on the S2.
 // numReceivers / nextPollReceiverIdx are uint8_t, so stay below 256.
 #define MAX_RECEIVERS 64
-ReceiverInfo receivers[MAX_RECEIVERS];
+// UART1 links enough additional IRAM to exceed the S2's shared static
+// segment. Only a host needs the 11 KiB receiver table. Allocate it once
+// before bringing up WiFi, with the same zero initialization as static BSS.
+static ReceiverInfo *receivers = nullptr;
 uint8_t numReceivers = 0;
 void traceResetCounters(ReceiverInfo* r);
 
@@ -791,9 +816,13 @@ struct QueuedCommand {
   uint16_t showstart_showId;
   uint8_t repeat_count;
 
-  // For SHOW_LOADN
+  // Only SHOW_LOADN uses the inline cues. DMX frames live in the host's
+  // heap slot pool, including across requeues.
   uint8_t loadn_count;
-  ShowLoadNCue loadn_cues[SHOW_LOADN_MAX_CUES];
+  union {
+    ShowLoadNCue loadn_cues[SHOW_LOADN_MAX_CUES];
+    struct { uint8_t slot, length; } dmx;
+  };
 
   // For RECEIVER_CONFIG_QUERY (FW v16+). cfg_flags is the bitset that
   // gates which trailing fields actually get applied on the receiver;
@@ -820,6 +849,7 @@ struct QueuedCommand {
   // when it is dispatched, dropped or scrubbed.
   uint16_t seq;
 };
+static_assert(sizeof(QueuedCommand) == 120, "keep the v56 queue entry size");
 #define QF_POLL      0x01
 #define QF_FOLLOWUP  0x02
 #define QF_RETRY     0x04   // v53: already sent at least once, requeued
@@ -835,6 +865,35 @@ QueuedCommand commandBuffer[MAX_COMMANDS_IN_QUEUE];
 int cmdQueueHead = 0;
 int cmdQueueTail = 0;
 int cmdQueueCount = 0;
+
+// Reserve four slots for live commands even with a full window of show
+// data. Queue operations run on the same task, so no lock is needed.
+constexpr uint8_t DMX_LOAD_SLOTS = 8, DMX_SLOT_COUNT = DMX_LOAD_SLOTS + 4;
+struct DmxSlot { uint8_t bytes[SX_MAX_PAYLOAD]; };
+static DmxSlot* dmxSlots = nullptr;
+static uint16_t dmxSlotsUsed = 0;
+static_assert(sizeof(DmxLoadDataMessage) + DMX_PIECE_SX == sizeof(DmxSlot) &&
+              sizeof(DmxSetMessage) + DMX_SET_MAX_SX == sizeof(DmxSlot), "DMX frame size");
+
+static bool reserveDmxSlot(QueuedCommand& cmd, const uint8_t* frame, uint8_t len) {
+  if (!dmxSlots || !len || len > sizeof(DmxSlot)) return false;
+  bool live = cmd.messageType == DMX_SET || cmd.messageType == DMX_RDM;
+  uint8_t end = live ? DMX_SLOT_COUNT : DMX_LOAD_SLOTS;
+  for (uint8_t i = live ? DMX_LOAD_SLOTS : 0; i < end; ++i) {
+    if (dmxSlotsUsed & (1u << i)) continue;
+    dmxSlotsUsed |= 1u << i;
+    cmd.dmx.slot = i;
+    cmd.dmx.length = len;
+    memcpy(dmxSlots[i].bytes, frame, len);
+    return true;
+  }
+  return false;
+}
+
+static void releaseDmxSlot(const QueuedCommand& cmd) {
+  if (cmd.messageType >= DMX_LOAD_BEGIN && cmd.messageType <= DMX_RDM)
+    dmxSlotsUsed &= ~(1u << cmd.dmx.slot);
+}
 
 // Aggregate latency stats (not per-receiver).
 uint16_t latencies[MAX_LATENCY_SAMPLES];
@@ -1164,6 +1223,7 @@ bool isQueueEmpty() { return cmdQueueCount == 0; }
 
 void enqueueCommand(const QueuedCommand& cmd) {
   if (isQueueFull()) {
+    releaseDmxSlot(cmd);
     // A sequenced command is reported (and retried) through its K line.
     if (cmd.seq != 0) emitCmdResult(cmd.seq, CMD_DROPPED);
     else Host.println(F("ERR: Command queue full. Command dropped."));
@@ -1174,10 +1234,10 @@ void enqueueCommand(const QueuedCommand& cmd) {
   cmdQueueCount++;
 }
 
-// STOP, PAUSE and MANUAL_FIRE jump the queue (enqueuePriorityCommand) and
+// STOP, PAUSE, MANUAL_FIRE and DMX_SET jump the queue (enqueuePriorityCommand) and
 // are never evicted to make room for another command.
 static inline bool isPriorityType(uint8_t t) {
-  return t == MANUAL_FIRE || t == GENERIC_STOP || t == GENERIC_PAUSE;
+  return t == MANUAL_FIRE || t == GENERIC_STOP || t == GENERIC_PAUSE || t == DMX_SET;
 }
 
 // Queue full: make room for a priority command by dropping the newest
@@ -1187,6 +1247,7 @@ bool evictNewestNonPriority() {
   int idx = (cmdQueueTail - 1 + MAX_COMMANDS_IN_QUEUE) % MAX_COMMANDS_IN_QUEUE;
   for (int k = 0; k < cmdQueueCount; k++) {
     if (!isPriorityType(commandBuffer[idx].messageType)) {
+      releaseDmxSlot(commandBuffer[idx]);
       if (commandBuffer[idx].seq != 0) {
         emitCmdResult(commandBuffer[idx].seq, CMD_DROPPED);
       } else {
@@ -1212,14 +1273,15 @@ bool evictNewestNonPriority() {
   return false;
 }
 
-// v53 queue order. Priority commands sit in front, in rank order and first
-// come first served within a rank: 0 STOP, 1 fire / pause, 2 anything
-// deferred (retries, and STOPs for receivers that have stopped answering).
-// So one dead receiver can't hold up a STOP for a live one. 3 = the rest.
+// Fresh commands precede deferred retries. A fader never outranks a cue.
+enum QueueRank : uint8_t {
+  RANK_STOP, RANK_FIRE_PAUSE, RANK_DMX_SET, RANK_DEFERRED, RANK_ORDINARY
+};
 static uint8_t queueRank(const QueuedCommand& c) {
-  if (!isPriorityType(c.messageType)) return 3;
-  if (c.qflags & (QF_RETRY | QF_DEFER)) return 2;
-  return c.messageType == GENERIC_STOP ? 0 : 1;
+  if (!isPriorityType(c.messageType)) return RANK_ORDINARY;
+  if (c.qflags & (QF_RETRY | QF_DEFER)) return RANK_DEFERRED;
+  if (c.messageType == GENERIC_STOP) return RANK_STOP;
+  return c.messageType == DMX_SET ? RANK_DMX_SET : RANK_FIRE_PAUSE;
 }
 
 // Insert at `pos` places from the head. The queue must have room.
@@ -1233,21 +1295,24 @@ static void insertCommandAt(int pos, const QueuedCommand& cmd) {
   cmdQueueCount++;
 }
 
-// Where a command of this rank goes. Never ahead of an earlier priority
-// command for the same receiver: a fire queued after a STOP stays after it.
+// Preserve order within a receiver, especially across STOP retries. A
+// fresh pause can still pass a pending fader change for that receiver.
 static int queueInsertPos(const QueuedCommand& cmd) {
   uint8_t rank = queueRank(cmd);
   int pos = 0;
   for (int k = 0; k < cmdQueueCount; k++) {
     const QueuedCommand& q = commandBuffer[(cmdQueueHead + k) % MAX_COMMANDS_IN_QUEUE];
     if (!isPriorityType(q.messageType)) break;
-    if (queueRank(q) <= rank || q.targetNodeID == cmd.targetNodeID) pos = k + 1;
+    bool preserve = q.targetNodeID == cmd.targetNodeID &&
+                    !(q.messageType == DMX_SET && rank == RANK_FIRE_PAUSE);
+    if (queueRank(q) <= rank || preserve) pos = k + 1;
   }
   return pos;
 }
 
 void enqueuePriorityCommand(const QueuedCommand& cmd) {
   if (isQueueFull() && !evictNewestNonPriority()) {
+    releaseDmxSlot(cmd);
     Host.println(F("ERR: Command queue full. Priority command dropped."));
     emitCmdResult(cmd.seq, CMD_DROPPED);
     return;
@@ -1297,7 +1362,7 @@ bool dequeueCommand(QueuedCommand& cmd) {
   // that confirm a STOP keep running while dead receivers are retried.
   static bool lastWasDeferred = false;
   int pos = 0;
-  bool deferred = queueRank(commandBuffer[cmdQueueHead]) == 2;
+  bool deferred = queueRank(commandBuffer[cmdQueueHead]) == RANK_DEFERRED;
   if (deferred && lastWasDeferred) {
     for (int k = 1; k < cmdQueueCount; k++) {
       const QueuedCommand& q = commandBuffer[(cmdQueueHead + k) % MAX_COMMANDS_IN_QUEUE];
@@ -1829,7 +1894,9 @@ ReceiverInfo* getReceiverByNodeID(uint16_t nodeID) {
 #define SCRUB_ON_STOP                                                     \
   (TYPE_BIT(MANUAL_FIRE) | TYPE_BIT(GENERIC_PLAY) | TYPE_BIT(GENERIC_PAUSE) | \
    TYPE_BIT(GENERIC_STOP) | TYPE_BIT(SHOW_START) | TYPE_BIT(START_LOAD) |  \
-   TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH))
+   TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH) |    \
+   TYPE_BIT(DMX_LOAD_BEGIN) | TYPE_BIT(DMX_LOAD_DATA) | TYPE_BIT(DMX_LOAD_COMMIT) | \
+   TYPE_BIT(DMX_SET) | TYPE_BIT(DMX_RDM))
 uint16_t scrubQueueForNodeTypes(uint16_t nodeID, uint32_t typeMask) {
   if (cmdQueueCount == 0 || nodeID == 0) return 0;
   uint16_t dropped = 0;
@@ -1844,6 +1911,7 @@ uint16_t scrubQueueForNodeTypes(uint16_t nodeID, uint32_t typeMask) {
     if ((nodeID == SCRUB_ALL_NODES || src.targetNodeID == nodeID) &&
         (typeMask & TYPE_BIT(src.messageType))) {
       dropped++;
+      releaseDmxSlot(src);
       emitCmdResult(src.seq, CMD_DROPPED);
     } else {
       if (writeIdx != readIdx) commandBuffer[writeIdx] = src;
@@ -1929,6 +1997,43 @@ static inline int16_t lqSmooth(int16_t avg4, bool valid, int8_t sample) {
   return valid ? (int16_t)(avg4 + (x4 - avg4) / 4) : x4;
 }
 
+// Copy from the two continuity words instead of aliasing packed data.
+static void emitDmxUpd(ReceiverInfo& r) {
+  DmxStatus s;
+  memcpy(&s, r.continuity, sizeof(s));
+  auto& last = r.dmx;
+  uint32_t ms = millis();
+  if (last.valid && last.state == s.state && last.fault == s.fault &&
+      last.error == s.loadError && last.gen == s.gen && last.flags == (s.flags & 3) &&
+      ms - last.lastMs < RXUPD_MIN_INTERVAL_MS) return;
+  last.valid = true;
+  last.lastMs = ms;
+  last.gen = s.gen;
+  last.state = s.state;
+  last.fault = s.fault;
+  last.error = s.loadError;
+  last.flags = s.flags & 3;
+
+  StaticJsonDocument<384> d;
+  d["type"] = "dmxupd";
+  d["i"] = r.ident;
+  d["n"] = r.nodeID;
+  d["s"] = r.showId;
+  d["st"] = s.state;
+  d["flt"] = s.fault;
+  d["err"] = s.loadError;
+  d["fps"] = s.fps;
+  d["gen"] = s.gen;
+  d["seq"] = s.nextSeq;
+  d["crc"] = s.crc32;
+  d["ev"] = s.eventCount;
+  d["lit"] = s.flags & 1;
+  d["rdm"] = (s.flags >> 1) & 1;
+  if (otaActive) { otaWriteJson(d); return; }
+  serializeJson(d, Host);
+  Host.write('\n');
+}
+
 // Stream a single-receiver update line to the host the instant we have
 // fresh data. This collapses the 0..1s latency that the per-second status
 // dump used to impose. Field names match the per-second `receivers[]`
@@ -1943,22 +2048,25 @@ static inline int16_t lqSmooth(int16_t avg4, bool valid, int8_t sample) {
 //   * `sp` (rolling success%) — included so the daemon-side rate of
 //     successful TX matches reality between aggregate ticks.
 //   * `q`/`ch`/`fw` (dongle housekeeping) — stay on the slow tick.
-void emitRxUpd(const ReceiverInfo* r, bool includeFreshLatency) {
+void emitRxUpd(ReceiverInfo* r, bool includeFreshLatency) {
   if (!r) return;
 
   // M2: rate-limit latency/success-only churn. Decide whether an
   // operator-visible field changed; if not, and we emitted recently, skip
   // this line. The per-second aggregate status tick still carries the
   // averaged latency/success, so the host loses nothing but write volume.
-  ReceiverInfo* rw = (ReceiverInfo*)r;  // same const-cast pattern used below
+  ReceiverInfo* rw = r;
+  const bool dmx = r->stateFlags & STATE_FLAG_DMX;
+  if (dmx) emitDmxUpd(*r);
   uint32_t nowMs = millis();
   bool material = !rw->rxUpdEverEmitted
                || rw->loadComplete != rw->lastEmitLoad
                || rw->startReady   != rw->lastEmitReady
                || rw->showId       != rw->lastEmitShowId
                || rw->batteryLevel != rw->lastEmitBattery
+               || ((rw->stateFlags ^ rw->lastEmitFlags) & STATE_FLAG_DMX)
                || ((rw->caps & RX_CAP_STATUS_FLAGS) && rw->stateFlags != rw->lastEmitFlags);
-  if (!material) {
+  if (!dmx && !material) {
     for (uint8_t j = 0; j < CONTINUITY_INDEX_CT; j++) {
       if (rw->continuity[j] != rw->lastEmitContinuity[j]) { material = true; break; }
     }
@@ -1973,9 +2081,7 @@ void emitRxUpd(const ReceiverInfo* r, bool includeFreshLatency) {
   rw->lastEmitShowId = rw->showId;
   rw->lastEmitBattery = rw->batteryLevel;
   rw->lastEmitFlags = rw->stateFlags;
-  for (uint8_t j = 0; j < CONTINUITY_INDEX_CT; j++) {
-    rw->lastEmitContinuity[j] = rw->continuity[j];
-  }
+  if (!dmx) memcpy(rw->lastEmitContinuity, rw->continuity, sizeof(rw->continuity));
 
   StaticJsonDocument<384> d;
   d["type"] = "rxupd";
@@ -1995,11 +2101,11 @@ void emitRxUpd(const ReceiverInfo* r, bool includeFreshLatency) {
   d["sp"] = calculateSuccessPercent(r);
   // Playing / paused flags only from receivers that advertise them; without
   // the capability the host can't tell "not playing" from "unknown" (T12).
-  if (r->caps & RX_CAP_STATUS_FLAGS) d["pf"] = r->stateFlags;
+  if (dmx || (r->caps & RX_CAP_STATUS_FLAGS)) d["pf"] = r->stateFlags;
   d["rt"] = receiverRetryAvgX10(r);
   addLinkQuality(d.as<JsonObject>(), r);
   JsonArray ca = d.createNestedArray("c");
-  for (uint8_t j = 0; j < CONTINUITY_INDEX_CT; j++) ca.add(r->continuity[j]);
+  for (uint8_t j = 0; j < CONTINUITY_INDEX_CT; j++) ca.add(dmx ? 0 : r->continuity[j]);
   if (otaActive) { otaWriteJson(d); return; }
   serializeJson(d, Host);
   Host.write('\n');
@@ -2078,6 +2184,24 @@ ReceiverInfo* ingestStatusFrame(const uint8_t* buf, uint8_t len, uint64_t now) {
   r->lastMessageTime = now;
   r->continuity[0] = status->cont64_0;
   r->continuity[1] = status->cont64_1;
+  if ((r->stateFlags ^ status->stateFlags) & STATE_FLAG_DMX) {
+    // A board swap invalidates the old config and changes what occupies
+    // the two continuity words. Drop incompatible work still in the queue.
+    r->configValid = false;
+    r->configQueryPending = true;
+    if (status->stateFlags & STATE_FLAG_DMX) {
+      r->dmx = {};
+      uint32_t seed = esp_random();
+      r->dmx.nextSetId = (uint8_t)seed;
+      r->dmx.nextRdmId = (uint8_t)(seed >> 8);
+      scrubQueueForNodeTypes(wireNodeID, TYPE_BIT(MANUAL_FIRE) | TYPE_BIT(START_LOAD) |
+          TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH));
+    } else {
+      memset(r->lastEmitContinuity, 0, sizeof(r->lastEmitContinuity));
+      scrubQueueForNodeTypes(wireNodeID, TYPE_BIT(DMX_LOAD_BEGIN) | TYPE_BIT(DMX_LOAD_DATA) |
+          TYPE_BIT(DMX_LOAD_COMMIT) | TYPE_BIT(DMX_SET) | TYPE_BIT(DMX_RDM));
+    }
+  }
   r->stateFlags = status->stateFlags;
   return r;
 }
@@ -2248,11 +2372,44 @@ void traceSummary(uint64_t now) {
   }
 }
 
+// RDM replies have no node field. Only an ACK from a known exchange
+// supplies that identity, never an unsolicited frame in the RX FIFO.
+static void emitDmxRdm(const uint8_t* buf, uint8_t len, uint16_t nodeID) {
+  if (len < sizeof(DmxRdmReply) || len > 32) return;
+  ReceiverInfo* r = getReceiverByNodeID(nodeID);
+  if (!r || !(r->stateFlags & STATE_FLAG_DMX)) return;
+  DmxRdmReply reply;
+  memcpy(&reply, buf, sizeof(reply));
+  const char* digits = "0123456789abcdef";
+  char hex[2 * (32 - sizeof(reply)) + 1];
+  uint8_t n = 0;
+  for (uint8_t i = sizeof(reply); i < len; ++i) {
+    hex[n++] = digits[buf[i] >> 4];
+    hex[n++] = digits[buf[i] & 15];
+  }
+  hex[n] = '\0';
+  StaticJsonDocument<256> d;
+  d["type"] = "dmxrdm";
+  d["i"] = r->ident;
+  d["id"] = reply.id;
+  d["op"] = reply.op;
+  d["res"] = reply.result;
+  d["n"] = reply.index;
+  d["of"] = reply.total;
+  d["d"] = hex;
+  serializeJson(d, Host);
+  Host.write('\n');
+  // This ACK replaced a status. Fetch the busy flag without waiting for
+  // the next full poll cycle.
+  uint32_t due = millis() + RXUPD_MIN_INTERVAL_MS;
+  r->followUpDueMs = due ? due : 1;
+}
+
 // FW v16: dispatch an ACK-payload frame by leading type byte. Lets the
 // receiver multiplex RECEIVER_STATUS and RECEIVER_CONFIG_RESPONSE
 // across the same single ACK FIFO without a separate transport. New
 // ACK payload types add new cases here.
-ReceiverInfo* ingestAckPayload(const uint8_t* buf, uint8_t len, uint64_t now) {
+ReceiverInfo* ingestAckPayload(const uint8_t* buf, uint8_t len, uint64_t now, uint16_t nodeID = 0) {
   if (len == 0) return NULL;
   trAckN++;
   trAckType = buf[0];
@@ -2262,6 +2419,9 @@ ReceiverInfo* ingestAckPayload(const uint8_t* buf, uint8_t len, uint64_t now) {
       return ingestStatusFrame(buf, len, now);
     case RECEIVER_CONFIG_RESPONSE:
       return ingestConfigResponse(buf, len, now);
+    case DMX_RDM_REPLY:
+      emitDmxRdm(buf, len, nodeID);
+      return nullptr;
     default:
       if (debugMode > 0) {
         Host.print(F("WARN: unknown ack type=")); Host.println(buf[0]);
@@ -2529,7 +2689,7 @@ static bool radioExchange(uint16_t nodeID, const void* msg, uint8_t msgLen, uint
     sxStampClock = false;
     *arcOut = tr.tries > 0 ? (uint8_t)(tr.tries - 1) : 0;
     lastSxResult = tr;
-    if (ok && tr.replyLen > 0) *updatedOut = ingestAckPayload(reply, tr.replyLen, now);
+    if (ok && tr.replyLen > 0) *updatedOut = ingestAckPayload(reply, tr.replyLen, now, nodeID);
     return ok;
   }
 
@@ -2573,7 +2733,7 @@ static bool radioExchange(uint16_t nodeID, const void* msg, uint8_t msgLen, uint
       break;
     }
     radio.read(ackBuf, ackLen);
-    ReceiverInfo* maybeR = ingestAckPayload(ackBuf, ackLen, now);
+    ReceiverInfo* maybeR = ingestAckPayload(ackBuf, ackLen, now, ok ? nodeID : 0);
     if (maybeR) *updatedOut = maybeR;
   }
   return ok;
@@ -2923,22 +3083,6 @@ static void rf433Cancel() {
     rf433Count--;
     emitCmdResult(seq, CMD_DROPPED);
   }
-}
-
-// Parse unsigned wire fields before narrowing. String::toInt accepts partial
-// tokens and converts non-numeric input to zero, which is a valid position.
-bool nextDecimal(const char*& cursor, uint32_t limit, uint32_t& value) {
-  while (*cursor == ' ') ++cursor;
-  if (*cursor < '0' || *cursor > '9') return false;
-  value = 0;
-  do {
-    uint32_t digit = *cursor++ - '0';
-    if (value > limit / 10 || (value == limit / 10 && digit > limit % 10)) return false;
-    value = value * 10 + digit;
-  } while (*cursor >= '0' && *cursor <= '9');
-  if (*cursor && *cursor != ' ') return false;
-  while (*cursor == ' ') ++cursor;
-  return true;
 }
 
 bool parseRepeat(const char* cursor, QueuedCommand& qc) {
@@ -4380,8 +4524,17 @@ bool sendBroadcastControl(uint8_t op, uint16_t showId, uint64_t at) {
   if (op < 1 || op > 4) return false;
   if (op == 1) {   // STOP
     rf433Cancel();
-    // showId 0 stops every receiver; otherwise the unicast STOPs scrub.
-    if (showId == 0) scrubQueueForNodeTypes(SCRUB_ALL_NODES, SCRUB_ON_STOP);
+    // A targeted STOP can be confirmed by status without a later unicast
+    // STOP. Do not leave a queued fader change to relight that show.
+    if (showId == 0) {
+      scrubQueueForNodeTypes(SCRUB_ALL_NODES, SCRUB_ON_STOP);
+    } else {
+      for (uint8_t i = 0; i < numReceivers; ++i) {
+        const ReceiverInfo& r = receivers[i];
+        if ((r.stateFlags & STATE_FLAG_DMX) && r.showId == showId)
+          scrubQueueForNodeTypes(r.nodeID, SCRUB_ON_STOP);
+      }
+    }
   }
   BroadcastControlMessage m;
   m.type = BCAST_CONTROL;
@@ -4467,6 +4620,132 @@ void serviceRfSwitchBroadcast() {
   sxBroadcast(&rfSwitchMsg, sizeof(rfSwitchMsg));
 }
 
+static uint8_t dmxCommandType(const String& command) {
+  if (command == "dmxbegin")  return DMX_LOAD_BEGIN;
+  if (command == "dmxdata")   return DMX_LOAD_DATA;
+  if (command == "dmxcommit") return DMX_LOAD_COMMIT;
+  if (command == "dmxset")    return DMX_SET;
+  if (command == "dmxrdm")    return DMX_RDM;
+  return 0;
+}
+
+static bool parseDmxRdm(const char* args, uint8_t id, DmxRdmMessage& msg) {
+  uint32_t op, index, value, offset;
+  if (!nextDecimal(args, RDM_RECHECK, op) || !op || !nextDecimal(args, 63, index)) return false;
+  const char* end = strchr(args, ' ');
+  if (!end || (end - args != 1 && end - args != 12)) return false;
+  char uid[13] = {};
+  memcpy(uid, args, end - args);
+  args = end;
+  if (!dmxParseUid(uid, msg.uid) || !nextDecimal(args, UINT16_MAX, value) ||
+      !nextDecimal(args, 32, offset) || *args) return false;
+  if (op == RDM_TEXT && !(value <= 1 || (value >= 257 && value <= 511))) return false;
+  if (op == RDM_SET_ADDRESS || op == RDM_SET_MODE || op == RDM_IDENTIFY) {
+    // An address, mode or identify command always targets one fixture.
+    const uint8_t zero[6] = {}, broadcast[4] = {0xff, 0xff, 0xff, 0xff};
+    if (!memcmp(msg.uid, zero, 6) || !memcmp(msg.uid + 2, broadcast, 4)) return false;
+    if (op == RDM_SET_ADDRESS && (!value || value > 512)) return false;
+    if (op == RDM_SET_MODE && (!value || value > 255)) return false;
+    if (op == RDM_IDENTIFY && value > 30) return false;
+  }
+  msg.type = DMX_RDM;
+  msg.id = id;
+  msg.op = op;
+  msg.index = index;
+  msg.value = value;
+  msg.offset = offset;
+  msg.reserved = 0;
+  return true;
+}
+
+// Build one complete frame before claiming a slot. No splitting or partial
+// acceptance, even when the host is sending a full window of pieces.
+static bool parseDmxFrame(uint8_t type, const char* args, uint8_t id, uint8_t* out, uint8_t& len) {
+  const uint8_t piece = isSx() ? DMX_PIECE_SX : DMX_PIECE_NRF;
+  uint32_t show, gen, size, crc, flags, seq;
+  switch (type) {
+    case DMX_LOAD_BEGIN: {
+      if (!nextDecimal(args, 16383, show) || !show ||
+          !nextDecimal(args, UINT16_MAX, gen) || !gen ||
+          !nextDecimal(args, DMX_SHOW_MAX_BYTES, size) || size < 10 ||
+          !nextDecimal(args, UINT32_MAX, crc) ||
+          !nextDecimal(args, 0, flags) || *args) return false;
+      DmxLoadBeginMessage m = {type, DMX_SHOW_FORMAT, (uint16_t)gen, (uint16_t)show,
+                               size, crc, piece, 0, 0};
+      len = sizeof(m);
+      memcpy(out, &m, len);
+      return true;
+    }
+    case DMX_LOAD_DATA: {
+      if (!nextDecimal(args, UINT16_MAX, gen) || !gen ||
+          !nextDecimal(args, (DMX_SHOW_MAX_BYTES - 1) / piece, seq)) return false;
+      DmxLoadDataMessage m = {type, (uint8_t)gen, (uint16_t)seq};
+      uint8_t n;
+      if (!dmxParseHex(args, out + sizeof(m), piece, n)) return false;
+      memcpy(out, &m, sizeof(m));
+      len = sizeof(m) + n;
+      return true;
+    }
+    case DMX_LOAD_COMMIT: {
+      if (!nextDecimal(args, UINT16_MAX, gen) || !gen ||
+          !nextDecimal(args, UINT32_MAX, crc) || *args) return false;
+      DmxLoadCommitMessage m = {type, 0, (uint16_t)gen, crc};
+      len = sizeof(m);
+      memcpy(out, &m, len);
+      return true;
+    }
+    case DMX_SET:
+      return dmxParseSet(args, isSx() ? DMX_SET_MAX_SX : DMX_SET_MAX_NRF, id, out, len);
+    case DMX_RDM: {
+      DmxRdmMessage m;
+      if (!parseDmxRdm(args, id, m)) return false;
+      len = sizeof(m);
+      memcpy(out, &m, len);
+      return true;
+    }
+    default: return false;
+  }
+}
+
+static bool nodeHasQueuedReset(uint16_t nodeID) {
+  for (int k = 0; k < cmdQueueCount; ++k) {
+    const QueuedCommand& q = commandBuffer[(cmdQueueHead + k) % MAX_COMMANDS_IN_QUEUE];
+    if (q.targetNodeID == nodeID &&
+        (q.messageType == GENERIC_RESET || q.messageType == RESET_DVC)) return true;
+  }
+  return false;
+}
+
+static void queueDmxCommand(uint8_t type, const String& command, const String& ident,
+                            const char* args) {
+  ReceiverInfo* r = getReceiverByIdent(ident, false);
+  if (!r || !r->nodeID || !(r->stateFlags & STATE_FLAG_DMX)) {
+    cmdResult = CMD_REJECTED;
+    Host.print(F("CV NODMX ")); Host.println(ident);
+    return;
+  }
+  uint8_t frame[SX_MAX_PAYLOAD], len;
+  uint8_t& nextId = type == DMX_SET ? r->dmx.nextSetId : r->dmx.nextRdmId;
+  if (!parseDmxFrame(type, args, nextId, frame, len)) {
+    cmdResult = CMD_REJECTED;
+    Host.print(F("CV ")); Host.println(command);
+    return;
+  }
+  QueuedCommand cmd = {};
+  cmd.targetNodeID = r->nodeID;
+  cmd.messageType = (MessageType)type;
+  cmd.repeat_count = 3;
+  if ((type == DMX_SET && nodeHasQueuedReset(r->nodeID)) || !reserveDmxSlot(cmd, frame, len)) {
+    cmdResult = CMD_DROPPED;
+    return;
+  }
+  if (type == DMX_SET || type == DMX_RDM) ++nextId;
+  cmd.seq = pendingSeq;
+  pendingSeq = 0;
+  if (isPriorityType(type)) enqueuePriorityCommand(cmd);
+  else enqueueCommand(cmd);
+}
+
 void processSerialCommandBody(String inStr) {
   inStr.trim();
   if (inStr.length() == 0) return;
@@ -4486,9 +4765,27 @@ void processSerialCommandBody(String inStr) {
   if (inStr == "wifi_reset")  { omni_hub::wifiReset(); reportWifiConfig(true, nullptr); return; }
 
   int firstSpace = inStr.indexOf(' ');
-  if (firstSpace < 0) { cmdResult = CMD_REJECTED; Host.println(F("C?NFS")); return; }
+  if (firstSpace < 0) {
+    cmdResult = CMD_REJECTED;
+    if (dmxCommandType(inStr)) { Host.print(F("CV ")); Host.println(inStr); }
+    else Host.println(F("C?NFS"));
+    return;
+  }
   String cmdStr = inStr.substring(0, firstSpace);
   String args = inStr.substring(firstSpace + 1);
+
+  uint8_t dmxType = dmxCommandType(cmdStr);
+  if (dmxType) {
+    args.trim();
+    int space = args.indexOf(' ');
+    if (space <= 0) {
+      cmdResult = CMD_REJECTED;
+      Host.print(F("CV ")); Host.println(cmdStr);
+      return;
+    }
+    queueDmxCommand(dmxType, cmdStr, args.substring(0, space), args.c_str() + space + 1);
+    return;
+  }
 
   if (cmdStr == "wifi_set") { handleWifiSet(args); return; }
 
@@ -4640,6 +4937,12 @@ void processSerialCommandBody(String inStr) {
 
   ReceiverInfo* rinfo = getReceiverByIdent(ident, true);
   if (!rinfo) { cmdResult = CMD_REJECTED; Host.println(F("CV RNE")); return; }
+  if ((rinfo->stateFlags & STATE_FLAG_DMX) && (cmdStr == "fire" || cmdStr == "startload" ||
+      cmdStr == "showload" || cmdStr == "showloadn" || cmdStr == "beatflash")) {
+    cmdResult = CMD_REJECTED;
+    Host.print(F("CV NOCUE ")); Host.println(ident);
+    return;
+  }
 
   // Drop the previous "if nodeID==0 then targetNodeID=1" footgun. If we don't
   // know the receiver's nodeID yet (haven't heard from it), we can't address
@@ -4972,6 +5275,7 @@ static inline bool armsFollowUp(uint8_t t) {
     case START_LOAD: case SHOW_LOAD: case SHOW_LOADN: case SHOW_START:
     case GENERIC_PLAY: case GENERIC_STOP: case GENERIC_RESET: case GENERIC_PAUSE:
     case RESET_DVC: case RECEIVER_CONFIG_QUERY:
+    case DMX_LOAD_BEGIN: case DMX_LOAD_DATA: case DMX_LOAD_COMMIT: case DMX_SET: case DMX_RDM:
       return true;
     default:
       return false;
@@ -4998,6 +5302,7 @@ void dispatchOneCommand(uint64_t now) {
 
   if (cmd.targetNodeID == 0 && cmd.messageType != CLOCK_SYNC) {
     Host.print(F("WARN: cmd for N0 dropped, type=")); Host.println(cmd.messageType);
+    releaseDmxSlot(cmd);
     emitCmdResult(cmd.seq, CMD_NOT_DELIVERED);
     return;
   }
@@ -5065,6 +5370,10 @@ void dispatchOneCommand(uint64_t now) {
       case BEAT_FLASH:
         ok = sendBeatFlash(cmd.targetNodeID, cmd.beat_showId, cmd.beat_firstMs,
                            cmd.beat_intervalMs, cmd.beat_count, now); break;
+      case CMD_DMX_BEGIN: case CMD_DMX_DATA: case CMD_DMX_COMMIT:
+      case CMD_DMX_SET: case CMD_DMX_RDM:
+        ok = sendCommandFrame(cmd.targetNodeID, dmxSlots[cmd.dmx.slot].bytes, cmd.dmx.length, now);
+        break;
       default:
         Host.print(F("ERR: unknown cmd type=")); Host.println(cmd.messageType);
         emitCmdResult(cmd.seq, CMD_NOT_DELIVERED);
@@ -5079,6 +5388,7 @@ void dispatchOneCommand(uint64_t now) {
     requeueForRetry(cmd);
     return;
   }
+  releaseDmxSlot(cmd);
   emitCmdResult(cmd.seq, gotAck ? CMD_HANDLED : CMD_NOT_DELIVERED);
   for (uint8_t k = 0; k < mergedN; k++) {
     emitCmdResult(mergedSeqs[k], gotAck ? CMD_HANDLED : CMD_NOT_DELIVERED);
@@ -5087,8 +5397,10 @@ void dispatchOneCommand(uint64_t now) {
   ReceiverInfo* ri = getReceiverByNodeID(cmd.targetNodeID);
   if (ri) {
     if (gotAck && armsFollowUp(cmd.messageType)) {
-      uint32_t due = millis() + (cmd.messageType == RECEIVER_CONFIG_QUERY
-                                 ? CONFIG_FOLLOWUP_MS : FOLLOWUP_MS);
+      // DMX_SET may land immediately after a 12 ms render tick. Leave
+      // room for the new lit flag to reach the receiver's ACK slot.
+      uint32_t due = millis() + (cmd.messageType == RECEIVER_CONFIG_QUERY ? CONFIG_FOLLOWUP_MS :
+                                 cmd.messageType == DMX_SET ? 15 : FOLLOWUP_MS);
       ri->followUpDueMs = due ? due : 1;
     }
     // T08: only background polls count toward the backoff; explicit host
@@ -5250,7 +5562,11 @@ void setup(const OmniDongleConfig& cfg) {
 
   // Bounds the wait for the CDC lock only; Host keeps prints from blocking.
   Serial.setTxTimeoutMs(20);
-  if (!Host.begin()) esp_restart();   // out of memory at boot
+  receivers = (ReceiverInfo*)heap_caps_calloc(MAX_RECEIVERS, sizeof(ReceiverInfo),
+                                               MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!receivers || !Host.begin()) esp_restart();   // out of memory at boot
+  dmxSlots = (DmxSlot*)heap_caps_malloc(DMX_SLOT_COUNT * sizeof(DmxSlot),
+                                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 
   if (dcfg.hubMode) {
     startHub();
@@ -5363,9 +5679,9 @@ void setup(const OmniDongleConfig& cfg) {
   if (reason == ESP_RST_SW && tag == OTA_USB_RESET_CONNECT) Host.print(F(" cause=ota_usb_connect_failed"));
   Host.println();
 
-  // Static memory check for the receiver table and command queue (T11).
+  // Memory check for the receiver table and command queue (T11).
   Host.print(F("INFO: rx_entry=")); Host.print((unsigned)sizeof(ReceiverInfo));
-  Host.print(F("B rx_table=")); Host.print((unsigned)sizeof(receivers));
+  Host.print(F("B rx_table=")); Host.print((unsigned)(MAX_RECEIVERS * sizeof(ReceiverInfo)));
   Host.print(F("B queue=")); Host.print((unsigned)sizeof(commandBuffer));
   Host.print(F("B free_heap=")); Host.println((unsigned)ESP.getFreeHeap());
 
@@ -5408,6 +5724,16 @@ static void serviceHostInput() {
 #define STATUS_SLICE 8
 static StaticJsonDocument<4096> statusDoc;
 static uint8_t statusSliceOffset = 0;
+static uint8_t dmxTickIndex = MAX_RECEIVERS;
+
+// Keep separate lines out of the large status document. Pace a fleet's
+// periodic refresh across passes so commands can still be dispatched.
+static void serviceDmxTick() {
+  while (dmxTickIndex < numReceivers) {
+    ReceiverInfo& r = receivers[dmxTickIndex++];
+    if (r.stateFlags & STATE_FLAG_DMX) { emitDmxUpd(r); return; }
+  }
+}
 
 void emitStatusTick(uint64_t now) {
   statusDoc.clear();
@@ -5439,6 +5765,7 @@ void emitStatusTick(uint64_t now) {
   // Capability bits: bit 0 = `#<seq>` command acks (T14).
   doc["caps"] = DONGLE_CAPS_CMD_ACKS | DONGLE_CAPS_TIMED_PAUSE | DONGLE_CAPS_BCAST |
                 DONGLE_CAPS_BEAT_FLASH | DONGLE_CAPS_RADIO_POWER |
+                (dmxSlots ? DONGLE_CAPS_DMX : 0) |
                 DONGLE_CAPS_POWER_CAP | (dcfg.switchlessBase ? 0 : DONGLE_CAPS_433_STOP) |
                 (isSx() ? (DONGLE_CAPS_SX_OTA | DONGLE_CAPS_RF_STAGE) : 0);
   // v44: radio power. pwr = TX dBm at the chip as applied, pcap = the most
@@ -5482,7 +5809,8 @@ void emitStatusTick(uint64_t now) {
     ro["x"] = receiverAvgLatency(&r);
     ro["sp"] = calculateSuccessPercent(&r);
     ro["rt"] = receiverRetryAvgX10(&r);
-    if (r.caps & RX_CAP_STATUS_FLAGS) ro["pf"] = r.stateFlags;
+    bool dmx = r.stateFlags & STATE_FLAG_DMX;
+    if (dmx || (r.caps & RX_CAP_STATUS_FLAGS)) ro["pf"] = r.stateFlags;
     addLinkQuality(ro, &r);
     if (r.onBackup) ro["bk"] = 1;   // v53: reached on the backup channel
 
@@ -5502,13 +5830,14 @@ void emitStatusTick(uint64_t now) {
     }
 
     JsonArray ca = ro.createNestedArray("c");
-    for (uint8_t j = 0; j < CONTINUITY_INDEX_CT; j++) ca.add(r.continuity[j]);
+    for (uint8_t j = 0; j < CONTINUITY_INDEX_CT; j++) ca.add(dmx ? 0 : r.continuity[j]);
   }
   if (numReceivers > 0) {
     statusSliceOffset = (uint8_t)((statusSliceOffset + count) % numReceivers);
   }
   serializeJson(doc, Host);
   Host.write('\n');
+  if (dmxTickIndex >= numReceivers) dmxTickIndex = 0;
   traceSummary(now);
 }
 
@@ -5586,8 +5915,8 @@ void loop() {
     serviceBroadcastRepeat();
     serviceRfSwitchBroadcast();
     if (rf433MidCue()) {
-      // Keep a 433 cue's repeats close together: only STOP, PAUSE and
-      // MANUAL_FIRE go in between. Everything else goes between cues.
+      // Keep a 433 cue's repeats close together. Only priority commands
+      // can run between repeats.
       if (queueHeadIsPriority()) dispatchOneCommand(now);
     } else {
       maybePollNextReceiver(now);
@@ -5621,6 +5950,8 @@ void loop() {
       emitStatusTick(now);
     }
   }
+
+  if (!otaActive) serviceDmxTick();
 
   // Service any bytes that arrived while we were doing RF/status work.
   serviceHostInput();

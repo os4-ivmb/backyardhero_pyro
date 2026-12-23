@@ -269,18 +269,27 @@ function CueRow({ task, cue, done, toggle, inventory }) {
   </div>;
 }
 
+function assignedText({ cues, lights = [], slots }) {
+  if (lights.length) return lights.length + (lights.length === 1 ? " light" : " lights");
+  return cues.length + " assigned" + (slots ? " of " + slots : "");
+}
+
 function Receivers({ plan, tasks, checks, toggle, inventory }) {
   const [open, setOpen] = useState(null);
   const [query, setQuery] = useState("");
   const term = query.trim().toLowerCase();
   const matches = plan.receivers.map(receiver => {
     const all = (receiver.id + " " + receiver.label).toLowerCase().includes(term);
-    return receiver.cues.map(cue => all || String(cue.target) === term ||
-      cue.items.some(item => (item.name + " " + item.detail).toLowerCase().includes(term)));
+    return [
+      ...receiver.cues.map(cue => all || String(cue.target) === term ||
+        cue.items.some(item => (item.name + " " + item.detail).toLowerCase().includes(term))),
+      ...(receiver.lights || []).map(light => all || String(light.address) === term ||
+        (light.name + " " + light.detail).toLowerCase().includes(term)),
+    ];
   });
-  if (!plan.receivers.length) return <Empty>No cues assigned to receivers.</Empty>;
+  if (!plan.receivers.length) return <Empty>No cues or lights assigned to receivers.</Empty>;
   return <div className="space-y-3">
-    <input type="search" placeholder="Find a receiver, item or cue" aria-label="Find a receiver, item or cue"
+    <input type="search" placeholder="Find a receiver, item, cue or light" aria-label="Find a receiver, item, cue or light"
       className="bg-surface-1 border border-border rounded w-full max-w-md py-2.5 px-3"
       value={query} onChange={event => setQuery(event.target.value)} />
     {plan.receivers.map((receiver, i) => {
@@ -292,19 +301,26 @@ function Receivers({ plan, tasks, checks, toggle, inventory }) {
           className="w-full text-left flex items-center gap-3 bg-surface-2 p-3 sm:px-4 hover:bg-surface-3">
           <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
             <strong>{receiver.label || receiver.id}</strong>
-            <span className={cn(secondary, "block")}>{receiver.label && receiver.id + " · "}{keys.length} assigned{receiver.slots ? " of " + receiver.slots : ""}</span>
+            <span className={cn(secondary, "block")}>{receiver.label && receiver.label !== receiver.id && receiver.id + " · "}{assignedText(receiver)}</span>
           </span>
           <Count keys={keys} checks={checks} />
           <MdExpandMore className={cn("text-xl", expanded && "rotate-180")} />
         </button>
         {expanded && <>
-          <p className={cn(secondary, "p-3")}>Double-tap a cue or tap its checkbox to check or undo.</p>
+          <p className={cn(secondary, "p-3")}>{receiver.lights?.length
+            ? "Set each light to this address and mode in its own menu, then check it off."
+            : "Double-tap a cue or tap its checkbox to check or undo."}</p>
           <div className={columns}>{receiver.cues.map((cue, j) => matches[i][j] && <CueRow key={keys[j]} task={keys[j]} cue={cue}
-            done={checks.has(keys[j])} toggle={() => toggle(keys[j])} inventory={inventory} />)}</div>
+            done={checks.has(keys[j])} toggle={() => toggle(keys[j])} inventory={inventory} />)}
+          {(receiver.lights || []).map((light, n) => {
+            const j = receiver.cues.length + n;
+            return matches[i][j] && <CheckRow key={keys[j]} task={keys[j]} code={light.address} color="rgb(var(--accent))"
+              name={light.name} detail={light.detail} done={checks.has(keys[j])} toggle={() => toggle(keys[j])} />;
+          })}</div>
         </>}
       </section>;
     })}
-    {!matches.some(rows => rows.some(Boolean)) && <Empty>No matching receivers or cues.</Empty>}
+    {!matches.some(rows => rows.some(Boolean)) && <Empty>No matching receivers, cues or lights.</Empty>}
   </div>;
 }
 

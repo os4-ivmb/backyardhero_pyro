@@ -25,6 +25,8 @@ import SegmentsEditor from "@/components/inventory/SegmentsEditor";
 import { InventoryVideoLink, RenderTag, SegmentsBadge } from "@/components/inventory/InventoryList";
 import { isSegmentableType, parseMetadata } from "@/util/segments";
 import { saveSectionCuts } from "@/util/simulation/effects";
+import DeviceTypeList, { linkedLight } from "@/components/dmx/DeviceTypeList";
+import { DMX_TAB } from "@/components/inventory/InventoryList";
 
 // Card-based inventory listing for mobile. The desktop version uses a
 // dense table that doesn't fit a phone width (8 columns, sortable
@@ -315,13 +317,15 @@ function ItemCard({ item, onTap }) {
 
 export default function MobileInventoryManager() {
   const {
-    inventory, createInventoryItem, updateInventoryItem, deleteInventoryItem,
+    inventory, createInventoryItem, updateInventoryItem, deleteInventoryItem, dmxTypes, fetchDmxTypes,
   } = useAppStore();
+  React.useEffect(() => { fetchDmxTypes(); }, [fetchDmxTypes]);
   const [activeItem, setActiveItem] = useState(false);
   const [newItem, setNewItem] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [filter, setFilter] = useState("");
-  const [activeTab, setActiveTab] = useState("multishot");
+  const [activeTab, setActiveTab] = useState(() => (linkedLight() ? DMX_TAB : "multishot"));
+  const isDmx = activeTab === DMX_TAB;
 
   const dismissEditor = useCallback(() => {
     setActiveItem(false);
@@ -339,7 +343,7 @@ export default function MobileInventoryManager() {
   }, [inventory]);
 
   const filtered = useMemo(() => {
-    const allowed = new Set(TAB_CONFIG[activeTab].types);
+    const allowed = new Set(TAB_CONFIG[activeTab]?.types);
     const q = filter.trim().toLowerCase();
     return (inventory || [])
       .filter((it) => allowed.has(it.type))
@@ -384,17 +388,17 @@ export default function MobileInventoryManager() {
 
   return (
     <div className="w-full px-3 py-4 space-y-4">
-      <Section title="Inventory" actions={<Button size="sm" onClick={() => setLibraryOpen(true)}>Pyro Library</Button>}>
+      <Section title="Inventory" actions={isDmx ? null : <Button size="sm" onClick={() => setLibraryOpen(true)}>Pyro Library</Button>}>
         <ImportCatalogModal isOpen={libraryOpen} onClose={() => setLibraryOpen(false)} />
-        <input
+        {isDmx ? null : <input
           type="search"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           placeholder="Search inventory…"
           className={inputClass}
-        />
-        <div role="tablist" className="mt-2 grid grid-cols-4 border-b border-border-subtle -mx-2">
-          {TAB_KEYS.map((key) => {
+        />}
+        <div role="tablist" className="mt-2 grid grid-cols-5 border-b border-border-subtle -mx-2">
+          {[...TAB_KEYS, DMX_TAB].map((key) => {
             const active = activeTab === key;
             return (
               <button
@@ -409,18 +413,19 @@ export default function MobileInventoryManager() {
                     : "text-fg-muted border-transparent"
                 )}
               >
-                {TAB_CONFIG[key].label}
+                {key === DMX_TAB ? "DMX" : TAB_CONFIG[key].label}
                 <span className={cn(
                   "rounded-sm px-1.5 text-2xs num",
                   active ? "bg-accent-muted text-accent-fg" : "bg-surface-3 text-fg-muted"
                 )}>
-                  {tabCounts[key] || 0}
+                  {(key === DMX_TAB ? Object.keys(dmxTypes || {}).length : tabCounts[key]) || 0}
                 </span>
               </button>
             );
           })}
         </div>
 
+        {isDmx ? <div className="mt-3 flex flex-col gap-2"><DeviceTypeList mobile /></div> : <>
         <div className="mt-3 flex flex-col gap-2">
           {filtered.length === 0 ? (
             <Card padding="lg" tone="neutral" className="text-center">
@@ -451,12 +456,13 @@ export default function MobileInventoryManager() {
             Add item
           </Button>
         </div>
+        </>}
       </Section>
 
       <MobileInventoryEditor
         activeItem={activeItem}
         showNewItem={newItem}
-        initialType={TAB_CONFIG[activeTab].types[0]}
+        initialType={TAB_CONFIG[activeTab]?.types[0]}
         onSubmit={handleSubmit}
         onDismiss={dismissEditor}
         onDelete={handleDelete}

@@ -110,7 +110,7 @@ On power-up, all 3 LEDs will fade white, then display a battery level indication
 
 
 ## Dongle and Hub Modes
-With the base expansion board plugged into the output header, the omni boots as a base instead of a receiver. The module's 200kΩ resistor on the board-count sense line is what selects this; the serial log prints `Board-count ADC:` and `Role:` at boot so the threshold can be checked. A reading of 7000 or more means the base expansion board is plugged in (`DONGLE_SENSE_ADC_MIN` in `byh_omni.ino`); lower readings boot as a receiver, with the cue-board count taken from the same reading. An omni with nothing plugged into the header also boots as a dongle.
+The base expansion board's 200 kΩ resistor, a bare header and a cue chain without an end cap can all give the same high reading. In v57, eight readings of 7000 or more select the dongle or hub path. Check `Board-count ADC:` and `Role:` in the boot log. A directly attached cap selects a switchless base. See [BOARD_CT detection](BOARD_CT.md) for the 470 Ω DMX ID and the distinction between detected modules (up to 12) and addressable modules (up to 8).
 
 The startup sequence is the same, except the third fade is **yellow** instead of purple.
 

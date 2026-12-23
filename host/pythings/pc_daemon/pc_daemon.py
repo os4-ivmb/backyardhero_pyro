@@ -24,6 +24,9 @@ from protocol_handler.CommandWindow import CommandWindow
 from protocol_handler.DongleFlashDriver import DongleFlashDriver
 from protocol_handler import rf_key
 from protocol_handler.rf_stage import RfStage, RfStageError
+from control_compile import ControlError, show_controls
+from dmx_show import show_dmx
+from virtual_switches import VirtualSwitches, VirtualSwitchError
 
 # Configuration
 #
@@ -40,7 +43,7 @@ LED_FILE_PATH_WEB = os.path.join(_DATA_DIR, "webactstate")
 COMMAND_DIR = os.path.join(_RUN_DIR, "d_cmd")
 COMMAND_POLL_INTERVAL_S = 0.05
 COMMAND_MAX_AGE_S = 5.0
-AGE_EXEMPT_COMMANDS = {"stop_show", "stop_schedule", "abort_show_load", "ota_flash_abort", "dongle_flash_abort", "receiver_usb_abort"}
+AGE_EXEMPT_COMMANDS = {"control_all_off", "stop_show", "stop_schedule", "abort_show_load", "ota_flash_abort", "dongle_flash_abort", "receiver_usb_abort"}
 # Command types that can run for seconds (cue sends, DB reloads, flash
 # staging). They run one at a time on the slow lane so stop, abort and
 # manual fire are never queued behind them (T16).
@@ -311,6 +314,9 @@ class GPIOHandler:
             'switch': None,
             'manfire': None
         }
+        # Stands in for the physical readings while a switchless base is
+        # connected. Overrides still take precedence, input by input.
+        self.virtual = VirtualSwitches()
         # Host-header inputs 1–8. True = closed / pressed. Indexes 4–7 are
         # momentary buttons (inputs 5–8). A press edge is one increment of
         # `_step_seq` after STEP_INPUT_LOCKOUT_S, so a bounce or a
@@ -334,6 +340,9 @@ class GPIOHandler:
         ov = self.overrides.get(key)
         if ov is not None:
             return ov
+        virtual = self.virtual.value(key)
+        if virtual is not None:
+            return LOW if virtual else HIGH
         return self.sgpio.get(key)
 
     def read_raw(self, key):
@@ -956,7 +965,7 @@ class FireworkDaemon:
         (C3) rather than operating on a half-open socket.
         """
         with self._setup_serial_lock:
-            self.dongle_sense_report = None
+            self._end_virtual_session()
             sock = None
             try:
                 if getattr(self, 'tcp_socket', None):
@@ -1023,7 +1032,7 @@ class FireworkDaemon:
             except Exception:
                 pass
         self.tcp_socket = None
-        self.dongle_sense_report = None
+        self._end_virtual_session()
         self._reset_command_window()
         # A partial line from the dead connection must not be prepended to
         # data from the new one.
@@ -1192,7 +1201,7 @@ class FireworkDaemon:
                                     try:
                                         tcpsrvmsg = json.loads(line)
                                         if('tcpstatus' in tcpsrvmsg):
-                                            self.dongle_sense_report = None
+                                            self._end_virtual_session()
                                             bypass = True
                                             print("Special TCPserv Message")
                                             cfg = tcpsrvmsg.get('serial_config') or {}
@@ -1235,6 +1244,7 @@ class FireworkDaemon:
                                             # appear loaded but never fire. Re-sync
                                             # + re-register so firing self-heals.
                                             bypass = True
+                                            self._end_virtual_session()
                                             self._handle_serial_reopened(tcpsrvmsg)
                                         elif(tcpsrvmsg.get('type') == 'bridge_event'):
                                             # The bridge dropped outbound lines
@@ -1397,6 +1407,13 @@ class FireworkDaemon:
                             self.led_handler.update("show_run_state", RUN_STATE.ARMED.value)
                     self.is_armed=True
                     self.led_handler.update("arm_state", ARM_STATE.ARMED.value)
+
+                # Cues held on by hand need all three switches, like firing.
+                # Every sample, not only the edges: turning off is harmless.
+                if not (arming_state == switch_state == man_fire_state == LOW):
+                    control = getattr(self.protocol_handler, 'control', None)
+                    if control is not None:
+                        control.release_manual()
 
                 # Start/stop switch logic
                 if arming_state == LOW:  # Only allow actions if the system is armed
@@ -1787,14 +1804,51 @@ class FireworkDaemon:
         # on shows). Native (or omitted) keeps the existing behaviour.
         # For Start and Manual Fire require both the last monitor sample and
         # the current level. A release may arrive between polls.
-        if gpio_handler.read_key(ARMING_GPIO_KEY) != LOW:
-            self.write_error(f"Cannot manually fire zone:{zone} target:{target} if arming switch is not on.")
-        elif self.last_switch_state != LOW or gpio_handler.read_key(SWITCH_GPIO_KEY) != LOW:
-            self.write_error(f"Cannot manually fire zone:{zone} target:{target} if start switch is not on.")
-        elif self.last_man_fire_state != LOW or gpio_handler.read_key(MAN_FIRE_GPIO_KEY) != LOW:
-            self.write_error(f"Cannot manually fire zone:{zone} target:{target} if system is not in manual fire mode.")
+        problem = self._manual_block()
+        if problem:
+            self.write_error(f"Cannot manually fire zone:{zone} target:{target} if {problem}.")
         else:
             self.protocol_handler.handle_manual_fire(zone, target, kind=kind)
+
+    def _manual_block(self):
+        """Which switch keeps cues from being fired or controlled by hand."""
+        if gpio_handler.read_key(ARMING_GPIO_KEY) != LOW:
+            return "arming switch is not on"
+        if self.last_switch_state != LOW or gpio_handler.read_key(SWITCH_GPIO_KEY) != LOW:
+            return "start switch is not on"
+        if self.last_man_fire_state != LOW or gpio_handler.read_key(MAN_FIRE_GPIO_KEY) != LOW:
+            return "system is not in manual fire mode"
+        return None
+
+    def handle_control(self, command):
+        """Cues used to switch a load. Turning one on needs the same switches
+        as firing it by hand, because it fires whatever igniter is connected.
+        Turning one off never does."""
+        control = getattr(self.protocol_handler, 'control', None)
+        if control is None:
+            raise ValueError("The base is not connected.")
+        kind = command['type']
+        try:
+            if kind == 'control_all_off':
+                control.all_off()
+            elif kind == 'control_set' and not command.get('on'):
+                control.turn_off(command.get('zone'), command.get('target'))
+            else:
+                problem = self._manual_block()
+                if kind == 'control_keep':
+                    if not problem:
+                        control.keep(command.get('cues') or [])
+                elif problem:
+                    raise ControlError(problem)
+                else:
+                    control.turn_on(command.get('zone'), command.get('target'),
+                                    {k: command.get(k) for k in ('mode', 'hz', 'duty')}, command.get('for_ms'))
+        except ControlError as e:
+            verb = "on" if command.get('on') else "off"
+            raise ValueError(
+                f"Cannot turn {verb} cue {command.get('zone')}:{command.get('target')}: {e}.") from None
+        finally:
+            self.mark_state_dirty()
 
     def start_receiver_usb(self, command):
         driver = self.receiver_usb
@@ -1835,6 +1889,21 @@ class FireworkDaemon:
                     cmddata['target'],
                     kind=cmddata.get('kind'),
                 )
+            elif command['type'] in ('control_set', 'control_keep', 'control_all_off'):
+                self.handle_control(command)
+            elif command['type'] in ('dmx_look', 'dmx_release', 'dmx_channels'):
+                # Lights need no keys: these reach DMX receivers only. The
+                # command carries everything, so nothing waits on the database.
+                dmx = getattr(self.protocol_handler, 'dmx', None)
+                if dmx is None:
+                    raise ValueError("The base is not connected.")
+                if command['type'] == 'dmx_look':
+                    dmx.run_looks(command.get('looks'))
+                elif command['type'] == 'dmx_release':
+                    dmx.release(command.get('targets'))
+                else:
+                    dmx.set_channels(command.get('receiver'), command.get('channel'),
+                                     command.get('values') or [], command.get('hold_ms', 0))
             elif command['type'] == 'sequence_run':
                 # Heartbeat from the web sequence console; monitor_switch
                 # turns it into the run LED within 100ms.
@@ -1966,6 +2035,9 @@ class FireworkDaemon:
                     self.mark_state_dirty()
                 else:
                     self.write_error(f"Invalid GPIO override key: {key!r}")
+            elif command['type'] in ('set_virtual_switch', 'lock_virtual_switches',
+                                     'unlock_virtual_switches'):
+                self._handle_virtual_switch_command(command)
             elif command['type'] == 'reload_receivers':
                 # UI dropped this after editing the Receivers DB table.
                 # Re-read from DB and reconcile the dongle's poll list.
@@ -2501,7 +2573,18 @@ class FireworkDaemon:
                         # which case we just skip the Bilusocn-zone
                         # synthesis. Surface for diagnosis.
                         print(f"Warning: failed to parse show_receivers for show {show_id}: {e}")
-                firing_array = self.process_display_payload(display_payload)
+                dmx, dmx_warnings = show_dmx(display_payload, show_receivers, cursor)
+                for warning in dmx_warnings:
+                    self.write_error(f"Lights: {warning}.")
+                firing_array = self.process_display_payload(
+                    [i for i in display_payload
+                     if not (isinstance(i, dict) and i.get('type') in ('DMX', 'CONTROL'))])
+                try:
+                    controls = show_controls(display_payload)
+                except ControlError as e:
+                    self.write_error(f"Cannot load the show. {e}.")
+                    self.led_handler.update("show_load_state", LOAD_STATE.LOAD_ERROR.value)
+                    return
 
                 # Save the processed firing array back to the database
                 cursor.execute(
@@ -2519,7 +2602,8 @@ class FireworkDaemon:
             # track's BPM). Handlers without the feature skip it.
             if hasattr(self.protocol_handler, 'set_beat_flash'):
                 self.protocol_handler.set_beat_flash(row[4], row[5])
-            if(self.protocol_handler.load_show(firing_array, show_id, show_receivers=show_receivers)):
+            extra = {**({"dmx": dmx} if dmx else {}), **({"controls": controls} if controls else {})}
+            if(self.protocol_handler.load_show(firing_array, show_id, show_receivers=show_receivers, **extra)):
                 print(f"Show ID {show_id} loaded and processed.")
                 self.loaded_show_name = row[0]
                 self.signal_show_loaded(show_id)
@@ -2709,6 +2793,53 @@ class FireworkDaemon:
         ]
         print("All schedules stopped.")
 
+    def note_dongle_role(self, switchless, hint):
+        """An Omni reported its boot role. Only an explicit role starts or
+        ends the virtual switches; a missing or malformed one does neither."""
+        self.dongle_sense_report = (time.monotonic(), {
+            "switchless_base": switchless, "hint": hint,
+        })
+        if switchless and self.dongle_link == "usb":
+            changed = gpio_handler.virtual.begin()
+        else:
+            changed = gpio_handler.virtual.end()
+        if changed:
+            self.mark_state_dirty()
+
+    def _end_virtual_session(self):
+        """The link was closed or reopened, so whatever answers next may be a
+        different base or a new boot. Drop the role with the virtual switches
+        and their lock. Settings overrides stay."""
+        self.dongle_sense_report = None
+        if gpio_handler.virtual.end():
+            print("Base link changed. Virtual switches cleared.")
+            self.mark_state_dirty()
+
+    def _handle_virtual_switch_command(self, command):
+        """Edit, lock or unlock the virtual switches. The outcome goes back to
+        the sending view through `virtual_switches.results`; a refusal such as
+        a wrong password is not a daemon error."""
+        panel = gpio_handler.virtual
+        kind, session = command['type'], command.get('session')
+        error = None
+        try:
+            sense = self._current_dongle_sense()
+            if not sense or sense["switchless_base"] is not True:
+                raise VirtualSwitchError("The base connection is not confirmed.")
+            if kind == 'set_virtual_switch':
+                key = command.get('key')
+                if gpio_handler.overrides.get(key) is not None:
+                    raise VirtualSwitchError("A Settings override controls this switch.")
+                panel.set(session, key, command.get('on'))
+            elif kind == 'lock_virtual_switches':
+                panel.lock(session, command.get('lock_id'), command.get('digest'))
+            else:
+                panel.unlock(session, command.get('lock_id'), command.get('digest'))
+        except VirtualSwitchError as exc:
+            error = str(exc)
+        panel.note_result(command.get('cmd_id'), error)
+        self.mark_state_dirty()
+
     def _current_dongle_sense(self):
         """Expire the 1 Hz base report even while other serial traffic continues."""
         report = self.dongle_sense_report
@@ -2726,6 +2857,7 @@ class FireworkDaemon:
         force_file=True (clean shutdown) or trigger a show-state transition
         to write it immediately.
         """
+        sense = self._current_dongle_sense()
         state = {
             "threads": {name: time.monotonic() - beat for name, beat in list(self._beats.items())},
             "device_running": self.last_serial_received_mono is not None and time.monotonic() - self.last_serial_received_mono <= 10,
@@ -2761,7 +2893,9 @@ class FireworkDaemon:
             "start_sw_active": self.start_sw_active,
             # Switch-input visibility for the override UI. `effective` is
             # what the daemon actually acts on (post-override); `hardware`
-            # is the raw dongle reading; `overrides` says which inputs are
+            # is the raw dongle reading; on a switchless base the virtual
+            # switches stand in for it (see `virtual_switches`).
+            # `overrides` says which inputs are
             # currently being forced by software and to what value. All
             # three switches are active-low, so "on"/engaged == LOW.
             "gpio": {
@@ -2804,6 +2938,9 @@ class FireworkDaemon:
                 else None
             ),
             "receivers": self.protocol_handler is not None and self.protocol_handler.receivers,
+            "dmx": self.protocol_handler.dmx.snapshot() if hasattr(self.protocol_handler, "dmx") else None,
+            "control": (self.protocol_handler.control.snapshot()
+                        if hasattr(self.protocol_handler, "control") else None),
             "waiting_for_client_start": self.waiting_for_client_start,
             # OTA flash mode state (None when no job has ever run).
             # Mirrors the OtaState snapshot from OtaFlashDriver so the
@@ -2833,7 +2970,13 @@ class FireworkDaemon:
             "dongle_board_type": self.dongle_board_type,
             "dongle_board_type_reported": self.dongle_board_type_reported,
             "dongle_board_version": self.dongle_board_version,
-            "dongle_board_sense": self._current_dongle_sense(),
+            "dongle_board_sense": sense,
+            # Withdrawn with the role: null unless a fresh report confirms a
+            # switchless base.
+            "virtual_switches": (
+                gpio_handler.virtual.snapshot()
+                if sense and sense["switchless_base"] is True else None
+            ),
             "dongle_radio": self.dongle_radio,
             "dongle_ota_max": self.dongle_ota_max,
             "settings": {

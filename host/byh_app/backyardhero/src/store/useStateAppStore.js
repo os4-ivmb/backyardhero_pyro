@@ -65,6 +65,7 @@ const joinReceivers = (stateData, receiverConfig) => {
     const out = {};
     if (l && 'status' in l) out.status = l.status;
     if (l && 'drift' in l) out.drift = l.drift;
+    if (l && 'dmx' in l) out.dmx = l.dmx;
     return out;
   };
   const joined = {};

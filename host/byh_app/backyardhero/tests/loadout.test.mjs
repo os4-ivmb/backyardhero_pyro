@@ -94,3 +94,22 @@ test("a reversed run across empty positions gets one inline label and one check"
   assert.equal(rowConnections(rack, 1)[0].origin, false);
   assert.equal(rowConnections(rack, 0, 0, 3)[0].origin, false);
 });
+
+test("lights are packed by type and set up by address, on screen, on paper and for helpers", () => {
+  const type = { id: "acme/par", manufacturer: "Acme", model: "Par", kind: "par",
+    mode: { name: "7-channel", channels: Array(7).fill({ name: "Red", does: "r", rest: 0 }), groups: [] } };
+  const dmx = { ...show, showReceivers: [...show.showReceivers, { id: "RX12", kind: "dmx", label: "Lights", fixtures: [
+    { id: "f2", name: "Right", address: 30, type }, { id: "f1", name: "Left", address: 1, type }] }] };
+  const plan = buildLoadout(dmx, [rack], inventory);
+  assert.deepEqual(plan.warnings, []);
+  const row = plan.inventory.find(r => r.name === "Acme Par");
+  assert.deepEqual([row.qty, row.detail], [2, "Light · Par"]);
+  assert.deepEqual(plan.receivers[1].lights, [
+    { name: "Left", address: 1, detail: "Acme Par · Mode 7-channel · Channels 1 to 7" },
+    { name: "Right", address: 30, detail: "Acme Par · Mode 7-channel · Channels 30 to 36" }]);
+  assert.deepEqual(checklist(plan).receivers, [["c0/0", "c0/1"], ["d1/0", "d1/1"]]);
+  const paper = loadoutPdf(dmx.name, plan).internal.pages.slice(1).map(page => page.join("\n")).join("\n");
+  assert.ok(paper.includes("Address 30") && paper.includes("Left"));
+  // The phone file keeps firing cues only.
+  assert.deepEqual(buildAppShow(dmx).cues, buildAppShow(show).cues);
+});

@@ -20,6 +20,8 @@ from .CommandWindow import (
 from .firmware_confirmation import report
 from .DongleFlashDriver import DongleFlashDriver
 from .beat_flash import beat_flash_plan
+from .cue_control import ControlError, CueControl
+from .dmx_control import DmxControl, DmxError
 
 # Base dirs are env-overridable (defaults reproduce the original container
 # paths so Docker/Pi are unchanged; the desktop supervisor sets them to
@@ -363,6 +365,10 @@ class BYHProtocolHandler:
         self.ota_driver = getattr(previous, "ota_driver", None) or OtaFlashDriver(parent)
         self.dongle_flash_driver = (getattr(previous, "dongle_flash_driver", None)
                                     or DongleFlashDriver(parent))
+        if getattr(previous, "dmx", None):
+            previous.dmx.close()
+        if getattr(previous, "control", None):
+            previous.control.release_manual()
 
         self.load_initial_receiver_cfg()
         print(f"Initialized Protocol {self.protocol}")
@@ -372,6 +378,24 @@ class BYHProtocolHandler:
         # Pre-register every receiver from config so the dongle's TDMA poller
         # starts pinging them immediately, even before the first show traffic.
         self._register_all_receivers_with_dongle()
+
+    # DMX receivers: show loading, manual looks and their status.
+    _dmx = None
+
+    @property
+    def dmx(self):
+        if self._dmx is None:
+            self._dmx = DmxControl(self)
+        return self._dmx
+
+    # Cues that switch a load instead of firing, from a show or by hand.
+    _control = None
+
+    @property
+    def control(self):
+        if self._control is None:
+            self._control = CueControl(self)
+        return self._control
 
     def _register_receiver_with_dongle(self, rcv_ident, rcv_cfg):
         """Send a no-op sync to a single nRF24 receiver so the dongle adds it
@@ -578,10 +602,7 @@ class BYHProtocolHandler:
             try:
                 conn.row_factory = sqlite3.Row
                 cur = conn.cursor()
-                cur.execute(
-                    "SELECT id, label, type, cues_data, enabled, metadata, "
-                    "configuration_version FROM Receivers"
-                )
+                cur.execute("SELECT * FROM Receivers")
                 for row in cur.fetchall():
                     if int(row['enabled']) != 1:
                         continue
@@ -601,6 +622,13 @@ class BYHProtocolHandler:
                         'metadata': meta,
                         'configuration_version': int(row['configuration_version']),
                     }
+                    # Set on DMX receivers only. The web app adds the column.
+                    fixtures = row['fixtures'] if 'fixtures' in row.keys() else None
+                    if fixtures:
+                        try:
+                            out[row['id']]['fixtures'] = json.loads(fixtures)
+                        except json.JSONDecodeError:
+                            print(f"WARN: unreadable fixtures on {row['id']}")
             finally:
                 conn.close()
         except sqlite3.Error as e:
@@ -647,6 +675,8 @@ class BYHProtocolHandler:
                     def_['status'] = prev['status']
                 if 'drift' in prev:
                     def_['drift'] = prev['drift']
+                if 'dmx' in prev:
+                    def_['dmx'] = prev['dmx']
 
         # Forget anyone that was previously registered but is no longer in
         # the new map (deleted or disabled).
@@ -1103,7 +1133,8 @@ class BYHProtocolHandler:
 
     def _load_timeout_s(self):
         # Scales with fleet size until loads are fast (T14 windowed sends).
-        return max(LOAD_TIMEOUT_SECONDS, 2.0 * len(self.async_load_targets))
+        return (max(LOAD_TIMEOUT_SECONDS, 2.0 * len(self.async_load_targets))
+                + self.dmx.load_allowance_s())
 
     def _load_resend_after_s(self):
         csi_ms = self.parent.dongle_clock_sync_interval_ms or 2000
@@ -1138,6 +1169,8 @@ class BYHProtocolHandler:
                 return
             resend_after = self._load_resend_after_s()
             for ident in incomplete:
+                if ident in self.dmx.show:
+                    continue   # DmxControl loads these, and fails the load itself
                 st = self._load_state.setdefault(ident, {"last_send": now, "attempts": 1})
                 if now - st["last_send"] <= resend_after:
                     continue
@@ -1168,6 +1201,10 @@ class BYHProtocolHandler:
         false_device_ids = []
         debug = self.parent.debug_mode
         for device_id, alt in list(self.async_load_targets.items()):
+            if key == 'loadComplete' and device_id in self.dmx.show:
+                if not self.dmx.loaded(device_id):
+                    false_device_ids.append(device_id)
+                continue
             # A receiver can exist in self.receivers (registered with the
             # dongle) but not yet have a `status` substructure if it hasn't
             # answered a poll. Treat "no status" as "not in desired state"
@@ -1249,6 +1286,8 @@ class BYHProtocolHandler:
         # Receiver capability bits from its config response (bit 0 status
         # flags, bit 1 timestamped pause / resume).
         'rc':  'rxCaps',
+        # Second byte of capability bits (bit 1 control cues).
+        'rc2': 'rxCaps2',
         # Receiver's stored RF channel / system ID (rxcfg, T26).
         'sid': 'rfSystemId',
         # v37: receiver radio, 0 = nRF24, 1 = SX1280 (byh_omni v37+ dongles).
@@ -1326,6 +1365,7 @@ class BYHProtocolHandler:
                 flags = int(abbr_dict['pf'])
                 full_receiver['playing'] = bool(flags & 0x01)
                 full_receiver['paused'] = bool(flags & 0x02)
+                full_receiver['controlOn'] = bool(flags & 0x40)
             except (TypeError, ValueError):
                 pass
         self.receivers[ident]['drift'] = lmtoffset
@@ -1967,10 +2007,7 @@ class BYHProtocolHandler:
                     # source. Never infer it from idle GPIOs or an ADC reading.
                     switchless = msg_obj.get('switchless_base')
                     if self.parent.dongle_board_type == 1 and isinstance(switchless, bool):
-                        self.parent.dongle_sense_report = (time.monotonic(), {
-                            "switchless_base": switchless,
-                            "hint": msg_obj.get('board_sense_hint'),
-                        })
+                        self.parent.note_dongle_role(switchless, msg_obj.get('board_sense_hint'))
                     else:
                         self.parent.dongle_sense_report = None
                     # v37: radio and OTA chunk size. No `rd` = nRF24.
@@ -2072,6 +2109,10 @@ class BYHProtocolHandler:
                     self.parent.mark_state_dirty()
                 elif(msg_type == 'rxupd'):
                     self.process_rxupd_msg(msg_obj)
+                    self.parent.mark_state_dirty()
+                elif(msg_type == 'dmxupd'):
+                    self.dmx.feed(msg_obj)
+                    self.updateRelevantStates()
                     self.parent.mark_state_dirty()
                 elif(msg_type == 'rxcfg'):
                     # FW v16+ receiver-config response. Lands every time
@@ -2189,6 +2230,10 @@ class BYHProtocolHandler:
                 else:
                     self.parent.write_error("Can not manually fire Bilusocn as the zone/target couldnt be parsed... did you put a letter in a zone?")
             else:
+                if self.show_loaded and self.control.in_show(dev_id, target):
+                    self.parent.write_error(
+                        f"Cannot fire {zone}:{target}: the loaded show uses it for a control action.")
+                    return False
                 if(self.receiver_is_connected(dev_id)):
                     self._send_manual_fire(dev_id, zone, target)
                 else:
@@ -2298,6 +2343,11 @@ class BYHProtocolHandler:
         fire_targets = self._dedupe_fire_targets(ident, fire_targets)
         startload = f"startload {ident} {len(fire_targets)} {show_id}" if send_startload else None
         chunks = []
+        if ident in self.control.show:
+            # Replaces startload, so firmware without control actions never
+            # reports this show loaded. The actions go first.
+            begin, chunks = self.control.load_lines(ident, show_id, len(fire_targets))
+            startload = begin if send_startload else None
         # Pack cues SHOW_LOADN_MAX_CUES at a time into single RF frames.
         for i in range(0, len(fire_targets), self.SHOW_LOADN_MAX_CUES):
             chunk = fire_targets[i:i + self.SHOW_LOADN_MAX_CUES]
@@ -2411,6 +2461,9 @@ class BYHProtocolHandler:
             else:
                 self.errors.append("Load: Could not resolve fire target to a valid entry")
 
+        for ident in self.control.show:
+            async_device_load_dict.setdefault(ident, [])
+
         if(len(self.errors) == 0 and async_device_load_dict):
             self.load_async_fire_targets(async_device_load_dict, showId)
             print("Waiting")
@@ -2418,7 +2471,7 @@ class BYHProtocolHandler:
         self.firing_array = final_fire_array
         return True
 
-    def load_show(self, firing_array, show_id, show_receivers=None):
+    def load_show(self, firing_array, show_id, show_receivers=None, dmx=None, controls=None):
         """Load a parsed firing array.
 
         `show_receivers` is the per-show receiver list as parsed JSON
@@ -2430,6 +2483,10 @@ class BYHProtocolHandler:
         cleared on unload_show. None / empty list is the no-op path
         for shows that only use native receivers (i.e. everything that
         was authorable before the rework).
+
+        `dmx` holds the show's DMX receivers (see DmxControl.prepare), and
+        `controls` its control actions (see CueControl.prepare). A show may
+        have only those.
         """
         # A previous load's supervisor (if any) ends; this load gets a
         # fresh abort event shared by the send loop and its supervisor.
@@ -2438,16 +2495,39 @@ class BYHProtocolHandler:
         self._load_state = {}
         self.show_id=show_id
         self.errors = []
-        if(len(firing_array) == 0):
+        self.dmx.clear_show()
+        self.control.clear_show()
+        # Also on receivers this show doesn't use, which get no load.
+        self.control.release_manual()
+        if dmx:
+            try:
+                self.dmx.prepare(dmx)
+            except DmxError as e:
+                self.errors = [f"Load: {e}"]
+                self.parent.write_error(f"Cannot load the show's lights: {e}.")
+                return False
+            for warning in self.dmx.warnings:
+                self.parent.write_error(f"Lights: {warning}.")
+        if(len(firing_array) == 0 and not self.dmx.show and not controls):
             self.parent.write_error("Loaded a show with an empty firing array? No")
             return False
         self._materialize_show_bilusocn_receivers(show_receivers)
+        if controls:
+            try:
+                self.control.prepare(controls, firing_array)
+            except ControlError as e:
+                self.errors = [f"Load: {e}"]
+                self.parent.write_error(f"Cannot load the show's control actions. {e}.")
+                self.dmx.clear_show()
+                return False
         self.load_start_ts = time.time()
         self.load_targets_to_devices(firing_array, show_id)
 
         if(self.errors):
             print("There were errors..")
             self.show_loaded = False
+            self.dmx.clear_show()
+            self.control.clear_show()
             return False
 
         print(f"Loaded firing array for Show {show_id}")
@@ -2457,9 +2537,21 @@ class BYHProtocolHandler:
         if self._load_abort.is_set():
             # Aborted by the operator while the cues were being sent.
             return False
+        if self.dmx.show:
+            # The cues went out first. DMX receivers join the same targets, so
+            # start, pause, stop and the load wait treat them alike.
+            self.cancel_pending_stop_repeats()
+            cues = {e['device_id'] for e in self.firing_array if e['async_fire']} | set(self.control.show)
+            self.async_load_targets = {
+                **{i: t for i, t in self.async_load_targets.items() if i in cues},
+                **{i: [] for i in self.dmx.show},
+            }
+            self.status = START_SEQUENCE_STEPS.LOADING
         if(self.async_load_targets):
             self.load_waiting = True
             self._start_load_supervisor()
+            if self.dmx.show:
+                self.dmx.start_load(show_id, self._load_abort, self._fail_load)
             # Status may already have reported everything loaded while the
             # cues were still going out.
             self.updateRelevantStates()
@@ -2490,7 +2582,11 @@ class BYHProtocolHandler:
         self.async_load_targets = {}
         self._load_state = {}
         self.show_loaded = False
+        self.dmx.clear_show()
+        self.control.clear_show()
         if send_reset and targets:
+            self.dmx.zeroed(targets)
+            self.control.stopped(targets)
             self.send_to_active_nodes("reset", " 0", rcv_dict_override=targets, wait=False)
 
     def abort_show_load(self):
@@ -2547,7 +2643,8 @@ class BYHProtocolHandler:
                 continue
             if rcv.get('__ephemeral'):
                 continue
-            if scope is not None and ident not in scope and not self._receiver_playing(ident):
+            if (scope is not None and ident not in scope and not self._receiver_playing(ident)
+                    and not (rcv.get('dmx') or {}).get('lit') and not self.control.reports_on(ident)):
                 continue
             order.append(ident)
             seen.add(ident)
@@ -2584,6 +2681,9 @@ class BYHProtocolHandler:
         if not idents:
             return
         print(f"stop_all ({reason}): {len(idents)} receiver(s)")
+        # First, so that no timed light command can follow the stop.
+        self.dmx.zeroed(idents)
+        self.control.stopped(idents)
         # One broadcast reaches every receiver within a few ms (T27, see
         # _broadcast_enabled); the unicast passes below still go to each one.
         self._broadcast(BCAST_STOP)
@@ -2640,7 +2740,9 @@ class BYHProtocolHandler:
                 return
             # Repeat only where the stop isn't confirmed: receivers still
             # reporting playing, plus every receiver that can't report.
-            targets = [i for i in idents if self._receiver_playing(i) is not False]
+            targets = [i for i in idents
+                       if self._receiver_playing(i) is not False or self.dmx.lit_since_stop(i)
+                       or self.control.reports_on(i)]
             if not targets:
                 break
             try:
@@ -2658,6 +2760,18 @@ class BYHProtocolHandler:
             self.parent.write_error(
                 f"Stop not confirmed: still reporting playing "
                 f"{STOP_CONFIRM_TIMEOUT_S:.0f}s after stop: {', '.join(still_playing)}"
+            )
+        still_lit = [i for i in idents if self.dmx.lit_since_stop(i)]
+        if still_lit:
+            self.parent.write_error(
+                f"Stop not confirmed: lights still on "
+                f"{STOP_CONFIRM_TIMEOUT_S:.0f}s after stop: {', '.join(still_lit)}"
+            )
+        still_on = [i for i in idents if self.control.reports_on(i) and i not in still_playing]
+        if still_on:
+            self.parent.write_error(
+                f"Stop not confirmed: control cues still on "
+                f"{STOP_CONFIRM_TIMEOUT_S:.0f}s after stop: {', '.join(still_on)}"
             )
 
     def _stop_from_show_thread(self, reason):
@@ -2711,6 +2825,10 @@ class BYHProtocolHandler:
         self.beat_flash = None
         self.load_waiting = False
         self.show_loaded = False
+        self.dmx.clear_show()
+        self.dmx.zeroed(self.receivers)
+        self.control.clear_show()
+        self.control.release_manual()
 
         self.send_to_active_nodes("reset", " 0")
         # Drop any ephemeral Bilusocn rows the previously-loaded show
@@ -2792,7 +2910,7 @@ class BYHProtocolHandler:
 
     def get_fc_failures(self):
         self.errors = []
-        if(len(self.firing_array) == 0):
+        if(len(self.firing_array) == 0 and not self.dmx.show and not self.control.show):
             self.errors = ["System error - No firing strategy loaded in. Check other errors."]
         return self.errors
 
@@ -2818,6 +2936,31 @@ class BYHProtocolHandler:
         # 1) Load thresholds
         min_batt_pct = self.config.get('min_battery_to_fire_pct', 0)
         require_cont = self.config.get('require_continuity', False)
+
+        # A DMX receiver that has played its show, or restarted since, has to
+        # be loaded again. Lights never check the battery: a low one is only
+        # worth a warning, because it must not hold up the cues.
+        for dev_id in self.dmx.not_loaded():
+            errors.append(f"Precheck: The lights on '{dev_id}' are not loaded. Load the show again.")
+        for dev_id in list(self.dmx.show):
+            batt_pct = battery_percent((self.receivers.get(dev_id, {}).get('status') or {}).get('battery'))
+            if batt_pct is not None and batt_pct < min_batt_pct:
+                self.parent.write_error(f"DMX receiver '{dev_id}' battery is at {batt_pct}%.")
+
+        # Control actions check the battery like a cue, but never continuity:
+        # a relay input may not show any.
+        fires = {entry['device_id'] for entry in self.firing_array}
+        for dev_id in self.control.show:
+            if dev_id in fires:
+                continue
+            batt_pct = battery_percent((self.receivers.get(dev_id, {}).get('status') or {}).get('battery'))
+            if batt_pct is None:
+                errors.append(f"Precheck: No battery info for receiver '{dev_id}'.")
+            elif batt_pct < min_batt_pct:
+                errors.append(
+                    f"Precheck: Receiver '{dev_id}' battery at {batt_pct}% "
+                    f"(below minimum {min_batt_pct}%)."
+                )
 
         # 2) Walk every scheduled cue
         for entry in self.firing_array:
@@ -2989,6 +3132,10 @@ class BYHProtocolHandler:
         plan = self.beat_flash
         if not plan or not targets or not self.beat_flash_supported():
             return
+        # The beat flash is a cue board's LEDs. The base refuses it for DMX.
+        targets = {i: t for i, t in targets.items() if i not in self.dmx.show}
+        if not targets:
+            return
         try:
             self.send_to_active_nodes(
                 "beatflash",
@@ -3085,6 +3232,8 @@ class BYHProtocolHandler:
         # trusting stale status (e.g. a showstart dropped over a flaky post-
         # replug link).
         self.invalidate_cached_start_ready()
+        self.dmx.show_started()
+        self.control.show_started()
         self._broadcast(BCAST_SHOW_START, self.show_id, self.show_start_time)
         self.send_to_active_nodes("showstart",f" {self.show_start_time} 0 {self.show_id}", 6, self.async_load_targets)
         # After SHOW_START so it can't delay it; the receivers time the
@@ -3219,6 +3368,7 @@ class BYHProtocolHandler:
             (it['startTime'] + it.get('duration', 0) for it in self.firing_array),
             default=0,
         )
+        content_end = max(content_end, self.dmx.end_seconds(), self.control.end_seconds())
         grace_seconds = 0.0
         try:
             grace_seconds = max(0.0, float(self.config.get('show_end_grace_seconds', 0) or 0))

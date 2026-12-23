@@ -21,6 +21,7 @@
  */
 
 const { execFile } = require('child_process');
+const { cleanPythonEnv } = require('./pyenv');
 
 const ESPRESSIF_VID = 0x303a;
 const KNOWN_USB_SERIAL_VIDS = new Set([0x303a, 0x10c4, 0x1a86, 0x0403]);
@@ -36,7 +37,7 @@ const LIST_PORTS_SNIPPET = [
 
 function listPorts(pythonBin) {
   return new Promise((resolve) => {
-    const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTHONUTF8: '1' };
+    const env = cleanPythonEnv();
     execFile(pythonBin, ['-c', LIST_PORTS_SNIPPET], { timeout: 8000, env, windowsHide: true }, (err, stdout) => {
       if (err) {
         resolve([]);

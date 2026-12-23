@@ -5,6 +5,8 @@ import { ensureHardware } from '@/util/apiGuards';
 import { COMMAND_DIR } from '@/util/paths';
 import { writeCommandFile } from '@/util/commandFile';
 import { isHubHost } from '@/util/dongleLink';
+import { isLockPassword } from '@/util/virtualSwitches';
+import { virtualLockCommand } from '@/util/virtualSwitchLock';
 
 // W1: This route used to write req.body verbatim into /tmp/d_cmd, making
 // it an unauthenticated arbitrary-daemon-command proxy. We now enforce a
@@ -39,6 +41,43 @@ const VALIDATORS = {
       return 'manual_fire data requires "zone" and "target"';
     }
     if (kind !== undefined && !isStr(kind)) return 'manual_fire "kind" must be a string';
+    return null;
+  },
+
+  // Control cues. The daemon checks the switches, the receiver and the rates.
+  control_set: (b) => {
+    if (!isStr(b.zone) || !isInt(b.target)) return 'control_set requires "zone" and an integer "target"';
+    if (!isBool(b.on)) return 'control_set requires boolean "on"';
+    if (!b.on) return null;
+    if (b.mode === 'intermittent') {
+      if (!isFiniteNumber(b.hz) || !isFiniteNumber(b.duty)) return 'control_set requires numeric "hz" and "duty"';
+    } else if (b.mode !== 'sustained') {
+      return 'control_set "mode" must be sustained or intermittent';
+    }
+    if (b.for_ms !== undefined && !(isInt(b.for_ms) && b.for_ms > 0)) return 'control_set "for_ms" must be a positive integer';
+    return null;
+  },
+  control_keep: (b) => (Array.isArray(b.cues) && b.cues.every((c) => isObj(c) && isStr(c.zone) && isInt(c.cue))
+    ? null : 'control_keep requires "cues": [{ zone, cue }]'),
+  control_all_off: ok,
+
+  // Lights. Each command carries the fixtures it needs with their device
+  // types, so the daemon can send at once. It checks the contents itself.
+  dmx_look: (b) => (Array.isArray(b.looks) && b.looks.length && b.looks.every((l) =>
+    isObj(l) && isStr(l.receiver) && isObj(l.fixture) && Array.isArray(l.groups))
+    ? null : 'dmx_look requires "looks": [{ receiver, fixture, groups }]'),
+  dmx_release: (b) => (Array.isArray(b.targets) && b.targets.every((t) =>
+    isObj(t) && isStr(t.receiver) && Array.isArray(t.fixtures))
+    ? null : 'dmx_release requires "targets": [{ receiver, fixtures }]'),
+  dmx_channels: (b) => {
+    if (!isStr(b.receiver)) return 'dmx_channels requires string "receiver"';
+    if (!isInt(b.channel) || b.channel < 1 || b.channel > 512) return 'dmx_channels "channel" must be 1 to 512';
+    if (!Array.isArray(b.values) || !b.values.length || !b.values.every((v) => isInt(v) && v >= 0 && v <= 255)) {
+      return 'dmx_channels "values" must be a list of 0 to 255';
+    }
+    if (b.hold_ms !== undefined && !(isInt(b.hold_ms) && b.hold_ms >= 0 && b.hold_ms <= 655350)) {
+      return 'dmx_channels "hold_ms" must be 0 to 655350';
+    }
     return null;
   },
 
@@ -92,6 +131,25 @@ const VALIDATORS = {
     if (b.active !== undefined && !isBool(b.active)) return 'set_gpio_override "active" must be boolean';
     if (b.on !== undefined && !isBool(b.on)) return 'set_gpio_override "on" must be boolean';
     return null;
+  },
+
+  // Switchless base: the footer's virtual switches. `session` is the base
+  // session the operator was looking at; the daemon refuses any other.
+  set_virtual_switch: (b) => {
+    if (!isStr(b.session)) return 'set_virtual_switch requires string "session"';
+    if (!['arm', 'switch', 'manfire'].includes(b.key)) {
+      return 'set_virtual_switch "key" must be one of arm|switch|manfire';
+    }
+    return isBool(b.on) ? null : 'set_virtual_switch requires boolean "on"';
+  },
+  lock_virtual_switches: (b) => {
+    if (!isStr(b.session)) return 'lock_virtual_switches requires string "session"';
+    return isLockPassword(b.password) ? null : 'Enter a password.';
+  },
+  unlock_virtual_switches: (b) => {
+    if (!isStr(b.session)) return 'unlock_virtual_switches requires string "session"';
+    if (!isStr(b.lock_id)) return 'unlock_virtual_switches requires string "lock_id"';
+    return isLockPassword(b.password) ? null : 'Enter a password.';
   },
 
   retry_receiver: (b) => (isStr(b.ident) ? null : 'retry_receiver requires string "ident"'),
@@ -210,11 +268,17 @@ const VALIDATORS = {
   },
 };
 
+// Requests that must not reach disk as sent: builds the command to write.
+const PREPARE = {
+  lock_virtual_switches: virtualLockCommand,
+  unlock_virtual_switches: virtualLockCommand,
+};
+
 // Explicitly rejected command types (documented so the rejection is
 // intentional, not an oversight). db_query was an arbitrary-SQL hole.
 const REJECTED = new Set(['db_query']);
 
-export default function handler(req, res) {
+export default async function handler(req, res) {
   if (!ensureHardware(res)) return;
   if (req.method !== 'POST') {
     res.setHeader('Allow', ['POST']);
@@ -265,7 +329,8 @@ export default function handler(req, res) {
     // cmd_id if present so the client can pre-generate one for its
     // pending-tracking before the request resolves.
     const cmdId = isStr(body.cmd_id) ? body.cmd_id : crypto.randomUUID();
-    const payload = { ...body, cmd_id: cmdId };
+    const command = PREPARE[type] ? await PREPARE[type](body) : body;
+    const payload = { ...command, cmd_id: cmdId };
 
     // Write under a temp name and rename into place: the daemon wakes on
     // directory changes now (T16), so it must never see a half-written

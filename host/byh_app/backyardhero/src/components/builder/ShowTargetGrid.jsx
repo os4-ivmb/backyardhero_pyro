@@ -9,7 +9,10 @@ import {
 import { MdEdit, MdSwapHoriz, MdAdd, MdDeleteOutline } from "react-icons/md";
 import { FaTriangleExclamation, FaCircleQuestion } from "react-icons/fa6";
 import { itemColorOf } from "@/constants";
-import { SHOW_RECEIVER_STATUS, isBilusocnEntry } from "@/util/showReceivers";
+import { controlItems, cueNumber } from "@/util/control";
+import { SHOW_RECEIVER_STATUS, isBilusocnEntry, isDmxEntry } from "@/util/showReceivers";
+import FixtureRows from "@/components/dmx/FixtureRows";
+import FixtureCheck from "@/components/dmx/FixtureCheck";
 import { asyncAlert } from "@/components/common/AsyncPrompt";
 import MigrateCuesModal from "./MigrateCuesModal";
 
@@ -41,6 +44,10 @@ export default function ShowTargetGrid({
   onEditReceiver,
   onRemoveReceiver,
   onAddToTarget,
+  onEditItem, // (item) -> opens it
+  onAddFixture, // (receiverId, address | null)
+  onEditFixture, // (receiverId, fixture)
+  onChangeFixtures, // (receiverId, fixtures) -> parent applies
 }) {
   const [activeItem, setActiveItem] = useState(null);
   const [migrateSourceZone, setMigrateSourceZone] = useState(null);
@@ -86,7 +93,7 @@ export default function ShowTargetGrid({
     const [newZone, newTarget] = over.id.split("-");
 
     const isOccupato = items.some(
-      (item) => item.zone === newZone && item.target === newTarget
+      (item) => item.id !== activeItem?.id && item.zone === newZone && cueNumber(item) === parseInt(newTarget, 10)
     );
 
     if (isOccupato) {
@@ -135,6 +142,12 @@ export default function ShowTargetGrid({
         </button>
       </div>
 
+      <FixtureCheck
+        className="mb-3"
+        results={verification?.results}
+        onChangeShow={onChangeFixtures}
+      />
+
       <DndContext
         onDragStart={handleDragStart}
         onDragEnd={handleDragEnd}
@@ -159,6 +172,8 @@ export default function ShowTargetGrid({
             const isDisabled = status?.status === SHOW_RECEIVER_STATUS.DISABLED;
             const hasError = isMissing || isDisabled;
             const isBilusocn = isBilusocnEntry(entry);
+            const isDmx = isDmxEntry(entry);
+            const lights = entry.fixtures || [];
             const displayLabel = isBilusocn
               ? entry.label || `Bilusocn zone ${zoneName}`
               : receiverLabels[zoneName] || entry.label || zoneName;
@@ -188,7 +203,9 @@ export default function ShowTargetGrid({
                       </span>
                     ) : null}
                     <span className="text-xs text-gray-500 font-normal">
-                      · {isBilusocn ? `${targets.length} cues · zone ${zoneName}` : `${entry.cues} cues`}
+                      · {isDmx
+                        ? `DMX · ${lights.length} fixture${lights.length === 1 ? "" : "s"}`
+                        : isBilusocn ? `${targets.length} cues · zone ${zoneName}` : `${entry.cues} cues`}
                     </span>
                   </h3>
                   <button
@@ -198,7 +215,16 @@ export default function ShowTargetGrid({
                   >
                     <MdEdit size={18} />
                   </button>
-                  {items.some((item) => item.zone === zoneName) && (
+                  {isDmx ? (
+                    <button
+                      type="button"
+                      onClick={() => onAddFixture?.(zoneName, null)}
+                      className="rounded border border-gray-600 px-2.5 py-1 text-xs text-gray-200 hover:border-gray-400"
+                    >
+                      + Add fixture
+                    </button>
+                  ) : null}
+                  {!isDmx && items.some((item) => item.zone === zoneName) && (
                     <button
                       onClick={() => handleMigrateClick(zoneName)}
                       className="text-blue-400 hover:text-blue-300 transition-colors"
@@ -244,7 +270,13 @@ export default function ShowTargetGrid({
                   </div>
                 ) : null}
 
-                <div
+                {isDmx ? (
+                  <FixtureRows
+                    fixtures={lights}
+                    onEdit={(fixture) => onEditFixture?.(zoneName, fixture)}
+                    onAddAt={(address) => onAddFixture?.(zoneName, address)}
+                  />
+                ) : <div
                   className="grid grid-cols-12 gap-4"
                   style={{ gridTemplateColumns: "repeat(6, minmax(0, 1fr))" }}
                 >
@@ -252,6 +284,8 @@ export default function ShowTargetGrid({
                     const item = items.find(
                       (it) => it.zone === zoneName && it.target === target
                     );
+                    const controls = item ? [] : controlItems(items)
+                      .filter((it) => it.zone === zoneName && cueNumber(it) === target);
                     return (
                       <DroppableCell
                         key={`droppable-${zoneName}-${target}`}
@@ -273,6 +307,18 @@ export default function ShowTargetGrid({
                             )}
                             <div className="relative z-10">{item.name}</div>
                           </DraggableItem>
+                        ) : controls.length ? (
+                          <button
+                            type="button"
+                            onClick={() => onEditItem?.(controls[0])}
+                            title={`Cue ${target} is a control cue: ${controls.map((it) => it.name).join(", ")}`}
+                            className="flex h-full w-full flex-col items-start justify-center overflow-hidden rounded border border-purple-500 bg-purple-950/60 px-2 text-left text-xs font-semibold text-white hover:bg-purple-900/70"
+                          >
+                            <span className="w-full truncate">{controls[0].name}</span>
+                            <span className="w-full truncate text-[10px] font-normal text-purple-200">
+                              Control action{controls.length > 1 ? ` ×${controls.length}` : ""}
+                            </span>
+                          </button>
                         ) : (
                           // Empty cue -- "+" to add an inventory item routed to
                           // this exact receiver:cue.
@@ -291,7 +337,7 @@ export default function ShowTargetGrid({
                       </DroppableCell>
                     );
                   })}
-                </div>
+                </div>}
               </div>
             );
           })}

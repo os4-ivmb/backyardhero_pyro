@@ -6,6 +6,9 @@
 // FUSED_AERIAL_LINE bundles, RACK_SHELLS rack picks, GENERIC placeholders)
 // so we walk it with a tiny visitor.
 
+import { isControlItem } from "./control.js";
+import { isDmxItem } from "./dmx.js";
+
 const SHELL_BUNDLE_TYPES = new Set([
   "FUSED_AERIAL_LINE",
   // Legacy alias still floating around in older payloads.
@@ -33,6 +36,8 @@ function multipleOf(cue) {
  *
  * Returns an object with:
  *   - cues:          total number of cue events in the timeline
+ *   - looks:         DMX looks, which are not cues
+ *   - controls:      control actions, which switch a cue instead of firing it
  *   - shells:        total aerial shells launched across all cues
  *   - nonShellItems: total non-shell physical items consumed (cakes,
  *                    fountains, compounds, fuses, ...). Excludes GENERIC
@@ -46,7 +51,7 @@ function multipleOf(cue) {
  * default since fused-line steps are usually cakes.
  */
 export function computeShowStats(show, inventoryById = {}) {
-  const empty = { cues: 0, shells: 0, nonShellItems: 0, racks: 0, createdAt: null };
+  const empty = { cues: 0, shells: 0, nonShellItems: 0, racks: 0, looks: 0, controls: 0, createdAt: null };
   if (!show) return empty;
 
   let payload = [];
@@ -58,11 +63,23 @@ export function computeShowStats(show, inventoryById = {}) {
 
   let shells = 0;
   let nonShellItems = 0;
+  let looks = 0;
+  let controls = 0;
   const rackIds = new Set();
 
   for (const cue of payload) {
     if (!cue || !cue.type) continue;
     const type = cue.type;
+
+    if (isControlItem(cue)) {
+      controls += 1;
+      continue;
+    }
+
+    if (isDmxItem(cue)) {
+      looks += 1;
+      continue;
+    }
 
     if (type === "AERIAL_SHELL") {
       shells += multipleOf(cue);
@@ -111,7 +128,9 @@ export function computeShowStats(show, inventoryById = {}) {
   }
 
   return {
-    cues: payload.length,
+    cues: payload.length - looks - controls,
+    looks,
+    controls,
     shells,
     nonShellItems,
     racks: rackIds.size,

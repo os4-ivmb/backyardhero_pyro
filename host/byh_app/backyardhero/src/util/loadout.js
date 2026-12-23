@@ -1,5 +1,7 @@
 // The screen, paper checklist and phone export share this projection of the
 // staged show. It contains only display data. No progress is written to cues.
+import { cueItems, dmxEntries, fixtureSpanText, kindLabel, sortedFixtures, typeName } from "./dmx.js";
+import { controlItems, cueNumber, isControlItem } from "./control.js";
 import { getTypeLabel } from "../constants.js";
 import { cueSegmentNotation, isSectionCue, parseMetadata, slicedPieceCounts, sliceNote, toInventoryById } from "./segments.js";
 import { groupItemsIntoSteps, isManualSequenceShow, showConfigOf } from "./showConfig.js";
@@ -32,8 +34,8 @@ export function loadoutItems(show) {
 }
 
 function binding(item) {
-  if (item.zone == null || !String(item.zone).trim() || item.zone === "null" || !(+item.target > 0)) return {};
-  return { zone: String(item.zone), target: +item.target };
+  if (item.zone == null || !String(item.zone).trim() || item.zone === "null" || cueNumber(item) === null) return {};
+  return { zone: String(item.zone), target: cueNumber(item) };
 }
 
 // Retain the existing rack report's length convention (lead-in, grid spacing
@@ -160,6 +162,13 @@ function receiverPlans(show, items, hardware, details, inv, warnings) {
       receiver.cues.push(row);
     }
     const name = item.name || inv[item.itemId]?.name || getTypeLabel(item.type) || "Unnamed item";
+    if (isControlItem(item)) {
+      // Wired once, however often the show switches it.
+      if (!row.items.some(i => i.name === name)) {
+        row.items.push({ name, qty: 1, detail: "Control action. Connect the relay or load, not an igniter." });
+      }
+      continue;
+    }
     row.items.push({
       name, qty: qty(item), itemId: item.itemId, segment: cueSegmentNotation(item, inv[item.itemId])?.text,
       detail: join([getTypeLabel(item.type), details.get(item), Number(item.duration) > 0 ? Number(Number(item.duration).toFixed(2)) + " s" : ""]),
@@ -171,9 +180,24 @@ function receiverPlans(show, items, hardware, details, inv, warnings) {
   return [...receivers.values()];
 }
 
+// Lights are set up rather than wired to a cue: each needs its address and
+// mode set in its own menu. The show carries its own copy of every light.
+function lightPlans(show, addProduct) {
+  return dmxEntries(show.showReceivers).map(entry => ({
+    id: String(entry.id), label: entry.label || "", cues: [],
+    lights: sortedFixtures(entry.fixtures).map(fixture => {
+      const { type } = fixture;
+      const name = typeName(type);
+      addProduct("light:" + (type?.id ?? name), name, join(["Light", kindLabel(type?.kind)]), 1);
+      return { name: fixture.name || name, address: fixture.address,
+        detail: join([name, type?.mode?.name && "Mode " + type.mode.name, "Channels " + fixtureSpanText(fixture)]) };
+    }),
+  })).filter(receiver => receiver.lights.length);
+}
+
 export function buildLoadout(show, racks = [], inventory = [], hardware = {}) {
   const inv = toInventoryById(inventory);
-  const items = loadoutItems(show);
+  const items = cueItems(loadoutItems(show));
   const warnings = new Set(), products = new Map(), packs = new Map(), details = new Map();
   function addProduct(id, name, detail, count, itemId) {
     if (!products.has(id)) products.set(id, { name, detail, qty: 0, itemId });
@@ -240,7 +264,7 @@ export function buildLoadout(show, racks = [], inventory = [], hardware = {}) {
     addProduct("kit:" + id, name, "Shells", totalUnits(shells), id);
     return { id, name, shells, color: validColor(inv[id]?.color) || palette[i % palette.length] };
   });
-  const receivers = receiverPlans(show, items, hardware, details, inv, warnings);
+  const receivers = [...receiverPlans(show, [...items, ...controlItems(loadoutItems(show))], hardware, details, inv, warnings), ...lightPlans(show, addProduct)];
   return { inventory: sorted(products.values()), kits, racks: rackList, receivers, warnings: [...warnings], details };
 }
 
@@ -253,7 +277,10 @@ export function checklist(plan) {
     ...rack.cells.map(c => "r" + i + "/" + c.pos),
     ...rack.links.map((_, j) => "r" + i + "/l" + j),
   ]);
-  const receivers = plan.receivers.map((receiver, i) => receiver.cues.map((_, j) => "c" + i + "/" + j));
+  const receivers = plan.receivers.map((receiver, i) => [
+    ...receiver.cues.map((_, j) => "c" + i + "/" + j),
+    ...list(receiver.lights).map((_, j) => "d" + i + "/" + j),
+  ]);
   return { inventory, kits, racks, receivers, stages: [inventory, [...kits.flat(), ...racks.flat()], receivers.flat()] };
 }
 

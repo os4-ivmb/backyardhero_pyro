@@ -241,12 +241,15 @@ function promptInstall(version) {
   const win = getWindow();
   const opts = {
     type: 'info',
-    buttons: ['Restart now', 'Later'],
+    buttons: ['Install now', 'Later'],
     defaultId: 1,
     cancelId: 1,
     title: 'Update ready',
     message: `Backyard Hero ${version ? `v${version} ` : ''}is ready to install.`,
-    detail: 'Restart to apply it now, or it will install automatically the next time you quit.',
+    detail:
+      'Backyard Hero will close, install the update and open again. This can take a few minutes with nothing on screen. ' +
+      'Do not restart or shut down the computer until it has opened.\n\n' +
+      'If you choose Later, it installs the next time you quit. Leave the computer on for a few minutes after that.',
   };
   (win && !win.isDestroyed() ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
     .then(({ response }) => {
@@ -312,6 +315,11 @@ async function quitAndInstall() {
       if (typeof installFailedHook === 'function') await installFailedHook();
     } catch { /* ignore */ }
   }
+}
+
+/** The computer is shutting down: installing now would be cut off halfway. */
+function cancelInstallOnQuit() {
+  if (autoUpdater) autoUpdater.autoInstallOnAppQuit = false;
 }
 
 function checkForUpdates({ periodic = false } = {}) {
@@ -425,4 +433,4 @@ function initAutoUpdates(dirs, opts = {}) {
   periodicTimer = setInterval(() => checkForUpdates({ periodic: true }), PERIODIC_CHECK_MS);
 }
 
-module.exports = { initAutoUpdates, checkForUpdates, quitAndInstall, confirmStartup };
+module.exports = { initAutoUpdates, checkForUpdates, quitAndInstall, confirmStartup, cancelInstallOnQuit };

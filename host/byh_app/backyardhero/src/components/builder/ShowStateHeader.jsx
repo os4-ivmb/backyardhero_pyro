@@ -11,6 +11,8 @@ import {
   beatSyncPlan,
   fireKeyFromEvent,
 } from "@/util/showConfig";
+import { cueItems } from "@/util/dmx";
+import { cueNumber } from "@/util/control";
 
 // Beat sync flashes (timeline shows): at the start of the show every loaded
 // receiver flashes its first 8 cue LEDs white on this many beats of the first
@@ -383,8 +385,8 @@ export default function ShowStateHeader({
     // RX2:3 into one and reports roughly "highest cue number" instead.
     const usedTargets = new Set(
       items
-        .filter((item) => item.zone != null && item.target != null)
-        .map((item) => `${item.zone}:${item.target}`)
+        .filter((item) => item.zone != null && cueNumber(item) !== null)
+        .map((item) => `${item.zone}:${cueNumber(item)}`)
     ).size;
     // Calculate total duration of the show
     const latestEndTime = Math.max(
@@ -395,8 +397,9 @@ export default function ShowStateHeader({
       .toISOString()
       .substr(14, 5);
 
-    // Calculate closest fire (minimum time between any two startTimes)
-    const sortedStartTimes = items.map((item) => num(item.startTime)).sort((a, b) => a - b);
+    // Calculate closest fire (minimum time between any two startTimes).
+    // Looks and control actions fire nothing, so they do not count.
+    const sortedStartTimes = cueItems(items).map((item) => num(item.startTime)).sort((a, b) => a - b);
     let closestFire = Infinity;
     for (let i = 1; i < sortedStartTimes.length; i++) {
       const diff = sortedStartTimes[i] - sortedStartTimes[i - 1];

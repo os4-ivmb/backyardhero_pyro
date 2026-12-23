@@ -18,6 +18,7 @@ export function createSqliteRepo(/* ctx */) {
     firingProfileQueries,
     rackQueries,
     receiverQueries,
+    dmxTypeQueries,
   } = getQueries();
 
   return {
@@ -195,6 +196,23 @@ export function createSqliteRepo(/* ctx */) {
       },
       async remove(id) {
         const r = receiverQueries.delete(id);
+        return { changes: r.changes };
+      },
+    },
+
+    dmxTypes: {
+      async list() {
+        return dmxTypeQueries.getAll.all().map((row) => JSON.parse(row.data));
+      },
+      async put(type) {
+        const { id, manufacturer, model, kind } = type;
+        const r = dmxTypeQueries.put.run({
+          id, manufacturer, model, kind: kind || 'other', data: JSON.stringify(type),
+        });
+        return { changes: r.changes };
+      },
+      async remove(id) {
+        const r = dmxTypeQueries.delete.run(id);
         return { changes: r.changes };
       },
     },

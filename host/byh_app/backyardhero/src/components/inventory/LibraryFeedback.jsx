@@ -4,10 +4,12 @@ import { cn } from "@/design";
 import { libraryId } from "@/util/pyroLibrary";
 import { parseMetadata } from "@/util/segments";
 import { sendFeedback } from "@/util/showImport/catalog";
+import { dmxLibraryId } from "@/util/dmxLibrary";
+import { dmxFeedback } from "@/util/dmxLibraryClient";
 
 // Fetch just the visible page, never all 13k products. Offline browsing still
 // works from the cached index when the optional live request is unavailable.
-export function useLibraryStats(rows, refresh) {
+export function useLibraryStats(rows, refresh, send = sendFeedback) {
   const key = rows.map(row => row.id).join(",");
   const [stats, setStats] = useState({});
   useEffect(() => {
@@ -19,13 +21,13 @@ export function useLibraryStats(rows, refresh) {
       try {
         const data = {};
         for (let i = 0; i < ids.length; i += 50) {
-          Object.assign(data, await sendFeedback({ action: "stats", ids: ids.slice(i, i + 50) }, controller.signal));
+          Object.assign(data, await send({ action: "stats", ids: ids.slice(i, i + 50) }, controller.signal));
         }
         if (!controller.signal.aborted) setStats(data);
       } catch { /* Keep the results usable offline or while signed out. */ }
     }, 250);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [key, refresh]);
+  }, [key, refresh, send]);
   return stats;
 }
 
@@ -44,10 +46,17 @@ export function LibraryCounts({ stats }) {
 export function LibraryRating({ item }) {
   const { pyroLibraryId: id, pyroPullReceipt: receipt } = parseMetadata(item?.metadata);
   return typeof id === "string" && libraryId.test(id)
-    ? <Rating key={id} id={id} receipt={receipt} /> : null;
+    ? <Rating key={id} id={id} receipt={receipt} send={sendFeedback} title="Original library effect" library="Pyro Library" /> : null;
 }
 
-function Rating({ id, receipt }) {
+/** For a DMX device type that came from the shared library. */
+export function LightRating({ type }) {
+  const { id, receipt } = type?.library || {};
+  return typeof id === "string" && dmxLibraryId.test(id)
+    ? <Rating key={id} id={id} receipt={receipt} send={dmxFeedback} title="Original library entry" library="DMX Library" /> : null;
+}
+
+function Rating({ id, receipt, send, title, library }) {
   const [stats, setStats] = useState(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -55,18 +64,18 @@ function Rating({ id, receipt }) {
   useEffect(() => {
     let active = true;
     setError("");
-    const request = receipt ? sendFeedback({ action: "pull", id, receipt })
-      : sendFeedback({ action: "stats", ids: [id] }).then(data => data[id]);
+    const request = receipt ? send({ action: "pull", id, receipt })
+      : send({ action: "stats", ids: [id] }).then(data => data[id]);
     request.then(data => { if (active) setStats(data); })
       .catch(e => { if (active) setError(e.message); });
     return () => { active = false; };
-  }, [id, receipt, retry]);
+  }, [id, receipt, retry, send]);
 
   async function rate(value) {
     setSaving(true);
     setError("");
     try {
-      setStats(await sendFeedback({ action: "vote", id, vote: stats.vote === value ? 0 : value }));
+      setStats(await send({ action: "vote", id, vote: stats.vote === value ? 0 : value }));
     } catch (e) { setError(e.message); }
     finally { setSaving(false); }
   }
@@ -75,10 +84,10 @@ function Rating({ id, receipt }) {
     <section className="rounded-md border border-border-subtle bg-surface-2 px-3 py-2 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <div className="font-semibold">Original library effect</div>
-          <div className="text-xs text-fg-secondary">{stats ? pullLabel(stats.pulls) : "Pyro Library"}</div>
+          <div className="font-semibold">{title}</div>
+          <div className="text-xs text-fg-secondary">{stats ? pullLabel(stats.pulls) : library}</div>
         </div>
-        {stats && <div className="flex gap-2" role="group" aria-label="Rate the original library effect">
+        {stats && <div className="flex gap-2" role="group" aria-label={"Rate the " + title.toLowerCase()}>
           {[1, -1].map(value => {
             const up = value === 1;
             const label = up ? "Thumbs up" : "Thumbs down";

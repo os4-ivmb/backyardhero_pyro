@@ -521,12 +521,14 @@ def _stable_signature(fw_state_live, aux):
 
 
 _RECEIVER_CONFIG_CACHE = (None, None, None)
+# What the receivers report themselves. The UI store joins the same fields.
+_LIVE_FIELDS = ("status", "drift", "dmx")
 
 
 def _split_receivers(fw_state):
     """Split fw_state.receivers into static config (label, type, cue lists,
     metadata: changes only when the operator edits receivers) and live
-    status (`status`, `drift`). T20: the config is sent once per change as
+    status (`status`, `drift`, `dmx`). T20: the config is sent once per change as
     a separate `_rcfg` message; the regular payload carries only the live
     part plus `receivers_rev`, and the UI store joins them back so every
     component still reads receivers[ident].cues / .label / .status."""
@@ -538,8 +540,8 @@ def _split_receivers(fw_state):
     for ident, rcv in receivers.items():
         if not isinstance(rcv, dict):
             continue
-        config[ident] = {k: v for k, v in rcv.items() if k not in ("status", "drift")}
-        live[ident] = {k: rcv[k] for k in ("status", "drift") if k in rcv}
+        config[ident] = {k: v for k, v in rcv.items() if k not in _LIVE_FIELDS}
+        live[ident] = {k: rcv[k] for k in _LIVE_FIELDS if k in rcv}
     # Keep an independent copy so an in-place edit also invalidates the cache.
     if config != _RECEIVER_CONFIG_CACHE[2]:
         config_json = json.dumps(config, sort_keys=True, default=str)

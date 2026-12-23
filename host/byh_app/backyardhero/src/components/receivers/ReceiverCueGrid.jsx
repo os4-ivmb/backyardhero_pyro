@@ -2,6 +2,8 @@ import { useState } from "react";
 import { MdClose } from "react-icons/md";
 import { cn } from "@/design/cn";
 import { IconButton } from "@/design/IconButton";
+import { controlLed, controlStateText } from "@/util/control";
+import { useControlCueStates } from "@/util/controlCues";
 import { CUES_PER_PAGE, cueHasContinuity, cueModules } from "@/util/receiverCues";
 
 function cueColors(active, assigned, mobile) {
@@ -22,7 +24,8 @@ function cueColors(active, assigned, mobile) {
   );
 }
 
-export default function ReceiverCueGrid({ cues, continuity, itemsByTarget, mobile = false }) {
+export default function ReceiverCueGrid({ cues, continuity, itemsByTarget, zone, mobile = false }) {
+  const controls = useControlCueStates(zone);
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState(null);
   if (!cues?.length) return null;
@@ -36,7 +39,8 @@ export default function ReceiverCueGrid({ cues, continuity, itemsByTarget, mobil
   function renderCue({ target, index }) {
     const item = itemsByTarget?.[target];
     const active = cueHasContinuity(continuity, index);
-    const label = item ? `Cue ${target} · ${item.name || "assigned"}` : `Cue ${target}`;
+    const control = controls[target];
+    const label = control ? `Cue ${target} · ${controlStateText(control, active)}` : item ? `Cue ${target} · ${item.name || "assigned"}` : `Cue ${target}`;
     const number = compact && String(target).length > 2
       ? <span className="scale-x-[0.7]">{target}</span>
       : target;
@@ -46,17 +50,19 @@ export default function ReceiverCueGrid({ cues, continuity, itemsByTarget, mobil
       "focus-visible:z-10 aria-expanded:outline aria-expanded:outline-1 aria-expanded:outline-white",
       "motion-safe:transition-transform motion-safe:hover:scale-110",
       compact ? "h-6 text-[10px]" : "h-8 text-xs",
-      cueColors(active, !!item, mobile),
+      control ? "border-transparent text-white" : cueColors(active, !!item, mobile),
     );
+    const style = control ? { backgroundColor: controlLed(control, active) } : undefined;
 
     if (!item) {
-      return <span key={index} title={label} className={className}>{number}</span>;
+      return <span key={index} title={label} aria-label={control ? label : undefined} className={className} style={style}>{number}</span>;
     }
     return (
       <button
         key={index}
         type="button"
         className={className}
+        style={style}
         title={label}
         aria-label={label}
         aria-expanded={selected === target}

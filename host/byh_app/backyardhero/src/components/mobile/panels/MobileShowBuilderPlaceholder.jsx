@@ -1,16 +1,20 @@
 import React from "react";
 import { FaLaptop, FaTabletScreenButton } from "react-icons/fa6";
 import { Card, Section } from "@/design";
+import ShowLooks from "@/components/dmx/ShowLooks";
+import { HARDWARE } from "@/util/clientEnv";
 
 // The show builder is the single mobile-incompatible feature: it relies
 // on a satellite map, drag-and-drop racks, fine-grained timeline cells,
 // and a live audio waveform. Squeezing all of that into a phone-width
 // viewport would be misleading -- we'd ship a UI that looks usable but
 // can't actually compose a real show. The placeholder explicitly tells
-// the operator to come back on a tablet or laptop.
+// the operator to come back on a tablet or laptop. Looks need none of it, so
+// those of the staged show can be changed here.
 export default function MobileShowBuilderPlaceholder() {
   return (
-    <div className="w-full px-4 py-6">
+    <div className="w-full space-y-6 px-4 py-6">
+      {HARDWARE ? <ShowLooks /> : null}
       <Section
         title="Show Editor"
         description="The visual editor isn't available on mobile."

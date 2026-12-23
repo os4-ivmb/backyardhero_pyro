@@ -1,3 +1,4 @@
+import { cueNumber } from "@/util/control";
 import React, {
   useCallback,
   useEffect,
@@ -195,7 +196,7 @@ const SpatialLayoutMap = ({
       return items.some((item) =>
         Object.entries(receiver.cues).some(
           ([zone, targets]) =>
-            item.zone === zone && targets.includes(item.target)
+            item.zone === zone && targets.includes(cueNumber(item))
         )
       );
     });
@@ -209,7 +210,7 @@ const SpatialLayoutMap = ({
       out[k] = items.filter((item) =>
         Object.entries(receiver.cues || {}).some(
           ([zone, targets]) =>
-            item.zone === zone && targets.includes(item.target)
+            item.zone === zone && targets.includes(cueNumber(item))
         )
       ).length;
     }

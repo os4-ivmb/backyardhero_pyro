@@ -23,6 +23,7 @@ const T_INVENTORY = 'builder_inventory';
 const T_PROFILES = 'builder_inventory_firing_profile';
 const T_RACKS = 'builder_racks';
 const T_RECEIVERS = 'builder_receivers';
+const T_DMX_TYPES = 'builder_dmx_types';
 
 // jsonb columns per table — read as text (stringify), written from text (parse).
 const SHOW_JSON = ['display_payload', 'runtime_payload', 'audio_file', 'receiver_locations', 'receiver_labels', 'show_receivers', 'show_config'];
@@ -109,6 +110,7 @@ function receiverRowOut(row) {
     radio: null,
     cues_available: null,
     config_data: {},
+    fixtures: row.fixtures ?? null,
     updated_at: row.updated_at,
   };
 }
@@ -374,7 +376,7 @@ export function createSupabaseRepo(ctx, req, res) {
         if (error) raise(error, 'Failed to read receiver.');
         return data ? receiverRowOut(data) : null;
       },
-      async insert({ id, label, type, cues_data = {}, enabled = true, metadata = {} } = {}) {
+      async insert({ id, label, type, cues_data = {}, enabled = true, metadata = {}, fixtures = null } = {}) {
         const { error } = await sb.from(T_RECEIVERS).insert({
           ident: id,
           label: label || id,
@@ -382,6 +384,7 @@ export function createSupabaseRepo(ctx, req, res) {
           cues_data: cues_data ?? {},
           enabled: enabled !== false,
           metadata: metadata ?? {},
+          ...(fixtures ? { fixtures } : {}),
         });
         if (error) raise(error, 'Failed to insert receiver.');
         return { changes: 1 };
@@ -390,7 +393,7 @@ export function createSupabaseRepo(ctx, req, res) {
         // Only the logical columns are writable here; telemetry fields
         // (fw_version, etc.) are device-only and silently ignored.
         const upd = {};
-        for (const k of ['label', 'type', 'cues_data', 'enabled', 'metadata']) {
+        for (const k of ['label', 'type', 'cues_data', 'enabled', 'metadata', 'fixtures']) {
           if (patch[k] !== undefined) upd[k] = patch[k];
         }
         if (Object.keys(upd).length === 0) return { changes: 0 };
@@ -411,6 +414,31 @@ export function createSupabaseRepo(ctx, req, res) {
           .eq('user_id', uid)
           .select('id');
         if (error) raise(error, 'Failed to delete receiver.');
+        return { changes: data?.length || 0 };
+      },
+    },
+
+    // DMX device types, keyed by their textual ident ("maker/model").
+    dmxTypes: {
+      async list() {
+        const { data, error } = await sb.from(T_DMX_TYPES).select('data').eq('user_id', uid)
+          .order('manufacturer').order('model');
+        if (error) raise(error, 'Failed to list device types.');
+        return (data || []).map((row) => row.data);
+      },
+      async put(type) {
+        const { id, manufacturer, model, kind } = type;
+        const { error } = await sb.from(T_DMX_TYPES).upsert(
+          { user_id: uid, ident: id, manufacturer, model, kind: kind || 'other', data: type },
+          { onConflict: 'user_id,ident' },
+        );
+        if (error) raise(error, 'Failed to save the device type.');
+        return { changes: 1 };
+      },
+      async remove(id) {
+        const { data, error } = await sb.from(T_DMX_TYPES).delete()
+          .eq('ident', id).eq('user_id', uid).select('id');
+        if (error) raise(error, 'Failed to delete the device type.');
         return { changes: data?.length || 0 };
       },
     },

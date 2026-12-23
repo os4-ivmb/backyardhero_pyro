@@ -6,7 +6,7 @@ import { FaKey, FaTriangleExclamation } from "react-icons/fa6";
 import { serverElapsedMs, normalizeReceiverTimeoutMs } from "@/store/useStateAppStore";
 import useAppStore from "@/store/useAppStore";
 import useAppMode from "@/design/useAppMode";
-import { Card, Button, Section, Badge, Dot, cn } from "@/design";
+import { Card, Button, Section, Badge, Dot, Toggle, cn } from "@/design";
 import usePersistentState from "@/utils/usePersistentState";
 import { isPollableReceiver } from "@/util/receivers";
 import {
@@ -14,6 +14,14 @@ import {
   RECEIVER_KIND_BILUSOCN,
   RECEIVER_KIND_NATIVE,
 } from "@/util/showReceivers";
+import { RECEIVER_KIND_DMX } from "@/util/dmx";
+import {
+  HOLD_SECONDS, controlLed, controlStateText, receiverControls, settingsProblem,
+} from "@/util/control";
+import { allOff, manualOff, turnOff, turnOn, useControlCueStates } from "@/util/controlCues";
+import ControlSettings, { DEFAULT_CONTROL } from "@/components/common/ControlSettings";
+import { asyncConfirm } from "@/components/common/AsyncPrompt";
+import ManualDmxPanel from "@/components/dmx/ManualDmxPanel";
 
 // ---------------------------------------------------------------------------
 // ManualFirePanel: redesigned around the mode-gate pattern.
@@ -25,7 +33,7 @@ import {
 // Otherwise we show a clear, large "gate" describing the missing
 // condition.
 //
-// Two tabs split the firing surface by RF transport:
+// Three tabs. The first two split the firing surface by RF transport:
 //   - Native: every enabled receiver is listed (filterable when there are
 //     many). Clicking one shows its fire grid with continuity / online /
 //     battery readouts. The selection persists locally.
@@ -34,6 +42,13 @@ import {
 //     nothing to poll. Operator types a dipswitch zone (1-128) and we
 //     render the fixed 12-cue grid -- the daemon translates straight to
 //     a TX packet without going through the resolver.
+//
+// Control mode replaces the tabs with one grid whose cues are switched on and
+// off for a relay or similar load. It needs the same three switches, because
+// turning on a cue with an igniter fires it.
+//
+// The third, DMX, runs looks on lights. It cannot reach cue receivers, so
+// none of the gates below apply to it.
 //
 // Affordances:
 //   - "Turn key" / "ARM switch" gates are the focal pieces when manual fire
@@ -179,7 +194,7 @@ function listNativeZones(receiverMap) {
   for (const [id, receiver] of Object.entries(receiverMap || {})) {
     if (!isPollableReceiver(receiver)) continue;
     const cues = receiver?.cues;
-    if (!cues || typeof cues !== "object") continue;
+    if (!cues || typeof cues !== "object" || Array.isArray(receiver.fixtures)) continue;
     for (const [zone, targets] of Object.entries(cues)) {
       if (!Array.isArray(targets) || targets.length === 0) continue;
       list.push({
@@ -256,6 +271,33 @@ function FireCueButton({
   );
 }
 
+// Switches a cue on or off, in the colors of the receiver's own cue LEDs.
+function ControlCueButton({ target, state, continuity, disabled, reason, label, fires, onClick }) {
+  const on = state === "on";
+  const color = fires ? "#64748b" : controlLed(state, continuity);
+  const name = `Cue ${target}, ${fires ? "loaded to fire" : controlStateText(state, continuity)}${label ? `, ${label}` : ""}`;
+  return (
+    <button
+      type="button"
+      disabled={disabled || !!reason}
+      onClick={onClick}
+      aria-pressed={on}
+      aria-label={name}
+      title={reason || name}
+      className={cn(
+        "flex h-14 min-w-0 flex-col items-center justify-center rounded-md border px-0.5 font-semibold text-white",
+        "hover:brightness-125 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:brightness-100",
+      )}
+      style={{ borderColor: color, backgroundColor: `${color}${on ? "" : "40"}` }}
+    >
+      <span className="text-base leading-none">{target}</span>
+      <span className="mt-1 max-w-full truncate px-0.5 text-[10px] font-medium leading-tight">
+        {on ? "On" : label || "Off"}
+      </span>
+    </button>
+  );
+}
+
 function continuitySummary(receiver, targets) {
   let ok = 0;
   let open = 0;
@@ -319,7 +361,10 @@ function ReceiverFireGrid({
   cueAssignmentMap,
   showCueAssignments,
   onFire,
+  showLoaded,
+  onSwitch,
 }) {
+  const controls = useControlCueStates(zone);
   const battery = batteryPercent(receiver);
   return (
     <Card tone="armed" padding="md" className={cn("flex flex-col gap-3", !online && "opacity-70")}>
@@ -350,6 +395,26 @@ function ReceiverFireGrid({
           const assignedItem = showCueAssignments
             ? cueAssignmentMap[`${zone}:${target}`]
             : null;
+          const state = controls[target];
+          const byShow = showLoaded && showCueAssignments && state === "assigned";
+          if (onSwitch || state === "on" || byShow) {
+            const fires = onSwitch && showLoaded && assignedItem;
+            return (
+              <ControlCueButton
+                key={`${target}-${index}`}
+                target={target}
+                state={state}
+                continuity={continuity}
+                label={formatCueAssignment(assignedItem) || (byShow ? "In show" : null)}
+                disabled={!online && state !== "on"}
+                fires={!!fires}
+                reason={!onSwitch ? "This is a control cue. Use Control mode to switch it."
+                  : fires ? "This cue is loaded to fire."
+                  : byShow ? "The loaded show controls this cue." : null}
+                onClick={() => onSwitch(zone, target, state !== "on", assignedItem)}
+              />
+            );
+          }
           return (
             <FireCueButton
               key={`${target}-${index}`}
@@ -385,6 +450,8 @@ function NativeManualFire({
   cueAssignmentMap,
   showCueAssignments,
   onFire,
+  showLoaded,
+  onSwitch, // (zone, cue, on, assignedItem): switch cues instead of firing them
 }) {
   const zones = useMemo(() => listNativeZones(receiverMap), [receiverMap]);
   const [selectedKey, setSelectedKey] = usePersistentState(SELECTED_RECEIVER_KEY, null);
@@ -426,9 +493,11 @@ function NativeManualFire({
   return (
     <div className="space-y-3">
       <p className="text-xs text-fg-muted max-w-2xl">
-        Pick a receiver to show its cues, then tap a cue to fire it.
+        {onSwitch
+          ? "Pick a receiver, then tap a cue to turn it on or off. Purple is off, cyan is off with continuity, and pink is on."
+          : "Pick a receiver to show its cues, then tap a cue to fire it."}
         {showCueAssignments ? " Staged show assignments are shown on matching cues." : ""}
-        {" "}A green dot is continuity. Red means the cue is open.
+        {onSwitch ? "" : " A green dot is continuity. Red means the cue is open."}
       </p>
 
       <div className="grid gap-4 md:grid-cols-[18rem_minmax(0,1fr)]">
@@ -471,7 +540,11 @@ function NativeManualFire({
         {/* On phone the grid sits above the list so the selected
             receiver's cues stay reachable without scrolling a long list. */}
         <div className="order-1 md:order-2 min-w-0">
-          {selected ? (
+          {selected && onSwitch && receiverControls(selected.receiver) === false ? (
+            <Card padding="lg" className="text-center text-sm text-fg-secondary">
+              The firmware on {selected.label} does not support control actions. Update the receiver first.
+            </Card>
+          ) : selected ? (
             <ReceiverFireGrid
               zone={selected.entry.zone}
               label={selected.label}
@@ -482,10 +555,12 @@ function NativeManualFire({
               cueAssignmentMap={cueAssignmentMap}
               showCueAssignments={showCueAssignments}
               onFire={onFire}
+              showLoaded={showLoaded}
+              onSwitch={onSwitch}
             />
           ) : (
             <Card padding="lg" className="hidden text-center md:block">
-              <p className="text-sm text-fg-muted">Select a receiver to show its fire grid.</p>
+              <p className="text-sm text-fg-muted">Select a receiver to show its cues.</p>
             </Card>
           )}
         </div>
@@ -504,7 +579,9 @@ export default function ManualFirePanel() {
   // written", not "daemon accepted" — but a failed POST should still be
   // visible rather than silent, W5).
   const [fireError, setFireError] = useState(null);
-  const stateData = useStateFields(["fw_state.loaded_show_id", "fw_state.dstc", "fw_state.receivers", "fw_state.settings"]);
+  const [controlMode, setControlMode] = useState(false);
+  const [controlSettings, setControlSettings] = useState(DEFAULT_CONTROL);
+  const stateData = useStateFields(["fw_state.loaded_show_id", "fw_state.dstc", "fw_state.receivers", "fw_state.settings", "fw_state.control.supported"]);
   const { systemConfig, stagedShow } = useAppStore();
   const {
     wsAlive, daemonActive, activeProtocol, isManualFire, isArmed, startSwActive, isShowLoaded,
@@ -584,6 +661,32 @@ export default function ManualFirePanel() {
     }
   };
 
+  const controlProblem = settingsProblem(controlSettings);
+  const switchCue = async (zone, cue, on, assignedItem) => {
+    setFireError(null);
+    if (!on) {
+      setFireError(await turnOff(zone, cue));
+      return;
+    }
+    if (blocker) return;
+    if (controlProblem) {
+      setFireError(controlProblem);
+      return;
+    }
+    if (assignedItem && !(await asyncConfirm({
+      title: `Turn on cue ${cue}?`,
+      message: `The staged show has ${formatCueAssignment(assignedItem)} on this cue. If it is wired up, turning the cue on fires it.`,
+      okLabel: "Turn on",
+      destructive: true,
+    }))) return;
+    setFireError(await turnOn(zone, cue, controlSettings));
+  };
+  const changeMode = (on) => {
+    setFireError(null);
+    setControlMode(on);
+    if (!on) manualOff();
+  };
+
   const fireBilusocn = async (target) => {
     if (blocker) return;
     const z = parseInt(bilusocnZoneInput, 10);
@@ -632,142 +735,186 @@ export default function ManualFirePanel() {
   return (
     <Section
       title="Manual fire"
-      description={isShowLoaded && !blocker
+      description={controlMode
+        ? "Switch a relay or similar load from a receiver's cue."
+        : activeKind === RECEIVER_KIND_DMX
+        ? "Run looks on your lights. This needs no keys and cannot fire a cue."
+        : isShowLoaded && !blocker
         ? "Manual cues fire immediately. The loaded show keeps its schedule, including any cues you fire here."
         : "Direct cue ignition. Pick a receiver, then fire its cues."}
       actions={
         !blocker
-          ? <Badge tone="armed" pulse>Manual fire active</Badge>
+          ? <Badge tone="armed" pulse>{controlMode ? "Control mode active" : "Manual fire active"}</Badge>
           : isManualFire && !isArmed
           ? <Badge tone="danger">ARM switch off</Badge>
           : <Badge tone="neutral">Idle</Badge>
       }
     >
-      {blocker ? (
-        <GateCard icon={blocker.icon} title={blocker.title} body={blocker.body} tone={blocker.tone} />
-      ) : (
-        <div className="space-y-4">
-          {fireError ? (
-            <Card tone="danger" padding="md" className="flex items-start gap-2">
-              <FaTriangleExclamation className="mt-0.5 shrink-0 text-danger" />
-              <div className="text-sm text-danger-fg">{fireError}</div>
-            </Card>
-          ) : null}
-          {/* Tab strip: Native vs Bilusocn / 433 MHz. Mirrors the same
-              two-kind split used by the show builder's Add Receiver
-              modal so the operator's mental model stays consistent
-              across the app. */}
-          <div className="flex border-b border-border-subtle">
-            <ManualFireKindTab
-              active={activeKind === RECEIVER_KIND_NATIVE}
-              onClick={() => setActiveKind(RECEIVER_KIND_NATIVE)}
-              label="Native"
+      <div className="space-y-4">
+        {fireError ? (
+          <Card tone="danger" padding="md" className="flex items-start gap-2">
+            <FaTriangleExclamation className="mt-0.5 shrink-0 text-danger" />
+            <div className="text-sm text-danger-fg">{fireError}</div>
+          </Card>
+        ) : null}
+        <Card padding="md" className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <Toggle
+              id="control-mode"
+              checked={controlMode}
+              onChange={changeMode}
+              label="Control mode"
+              description="Turn cues on and off instead of firing them."
+              className="min-w-0 flex-1"
             />
-            <ManualFireKindTab
-              active={activeKind === RECEIVER_KIND_BILUSOCN}
-              onClick={() => setActiveKind(RECEIVER_KIND_BILUSOCN)}
-              label="Bilusocn / 433 MHz"
-            />
+            <Button onClick={async () => setFireError(await allOff())} disabled={!wsAlive || !daemonActive}>
+              All control cues off
+            </Button>
           </div>
-
-          {activeKind === RECEIVER_KIND_NATIVE ? (
-            <NativeManualFire
-              receiverMap={receiverMap}
-              stateData={stateData}
-              receiverTimeoutMs={receiverTimeoutMs}
-              cueAssignmentMap={cueAssignmentMap}
-              showCueAssignments={showCueAssignments}
-              onFire={fireNative}
-            />
-          ) : (
+          {controlMode ? (
             <>
-              {/* Zone input (Bilusocn) */}
-              <Card padding="md" tone="raised">
-                <div className="flex flex-wrap items-end gap-3">
-                  <div className="flex-1 min-w-[160px] max-w-[200px]">
-                    <label className="eyebrow block mb-1">Zone</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={BILUSOCN_MANUAL_FIRE_ZONE_MAX}
-                      value={bilusocnZoneInput}
-                      onChange={(e) => setBilusocnZoneInput(e.target.value)}
-                      placeholder={`1-${BILUSOCN_MANUAL_FIRE_ZONE_MAX}`}
-                      className="h-10 w-full rounded-sm bg-surface-1 border border-border px-2.5 text-sm text-fg-primary focus:border-accent"
-                    />
-                  </div>
-                  <p className="text-xs text-fg-muted max-w-md">
-                    Bilusocn 433MHz is one-way TX -- there's no receiver to
-                    poll, so no online / continuity readouts. Type the zone
-                    number set on your TX modules' dipswitches, then tap a
-                    cue to broadcast it.
-                    {showCueAssignments ? " Staged show assignments are shown on matching cues." : ""}
-                  </p>
-                </div>
-                {!bilusocnZoneValid ? (
-                  <div className="mt-3 pt-3 border-t border-border-subtle text-xs text-warn-fg">
-                    Zone must be a number between 1 and {BILUSOCN_MANUAL_FIRE_ZONE_MAX}.
-                  </div>
-                ) : null}
-              </Card>
-
-              {/* Fire grid (Bilusocn) */}
-              <Card padding="md" tone="armed">
-                <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-3">
-                  {bilusocnTargets.map((t) => {
-                    // Stage show assignments are keyed by item.zone (the
-                    // showReceivers entry id). Bilusocn show entries use
-                    // the zone number stringified, so a lookup against
-                    // String(zone):cue lines up with what the show
-                    // builder writes.
-                    const assignedItem =
-                      showCueAssignments && bilusocnZoneNum != null
-                        ? cueAssignmentMap[`${bilusocnZoneNum}:${t}`]
-                        : null;
-                    const assignmentLabel = formatCueAssignment(assignedItem);
-                    const assignmentType = formatCueType(assignedItem);
-                    const assignmentImage = cueAssignmentImage(assignedItem);
-                    return (
-                      <Button
-                        key={t}
-                        size="xl"
-                        variant="armed"
-                        disabled={!bilusocnZoneValid}
-                        onClick={() => fireBilusocn(t)}
-                        className={cn(
-                          "relative h-24 px-2 flex-col gap-1",
-                          assignmentLabel ? "ring-2 ring-accent/60" : ""
-                        )}
-                        title={
-                          bilusocnZoneValid
-                            ? `Fire zone ${bilusocnZoneNum} · cue ${t}${assignmentLabel ? ` · ${assignmentLabel}` : ""}`
-                            : "Enter a valid zone first"
-                        }
-                      >
-                        <CueAssignmentBackground
-                          image={assignmentImage}
-                          label={assignmentLabel}
-                        />
-                        {assignmentType ? (
-                          <span className="absolute left-1.5 top-1.5 z-10 max-w-[55%] truncate rounded bg-surface-base/70 px-1.5 py-0.5 text-[9px] leading-none font-semibold uppercase tracking-wider text-fg-secondary">
-                            {assignmentType}
-                          </span>
-                        ) : null}
-                        <span className="relative z-10 block text-2xl leading-none">{t}</span>
-                        {assignmentLabel ? (
-                          <span className="relative z-10 mx-auto mt-0.5 block max-w-full truncate rounded bg-surface-base/65 px-1 text-[10px] leading-tight text-fg-primary normal-case tracking-normal">
-                            {assignmentLabel}
-                          </span>
-                        ) : null}
-                      </Button>
-                    );
-                  })}
-                </div>
-              </Card>
+              <ControlSettings value={controlSettings} onChange={setControlSettings} className="border-t border-border-subtle pt-4" />
+              <p className="text-sm text-warn-fg">
+                Turning on a cue with an igniter fires it. Disconnect igniters from any cue you switch here.
+              </p>
+              <p className="text-xs text-fg-secondary">
+                Settings apply to the next cue you turn on. A cue turns off by itself within {HOLD_SECONDS} seconds
+                if this app closes, sleeps or loses its connection.
+              </p>
             </>
-          )}
-        </div>
-      )}
+          ) : null}
+        </Card>
+        {/* Tab strip: Native vs Bilusocn / 433 MHz. Mirrors the same
+            two-kind split used by the show builder's Add Receiver
+            modal so the operator's mental model stays consistent
+            across the app. */}
+        {controlMode ? null : <div className="flex border-b border-border-subtle">
+          <ManualFireKindTab
+            active={activeKind === RECEIVER_KIND_NATIVE}
+            onClick={() => setActiveKind(RECEIVER_KIND_NATIVE)}
+            label="Native"
+          />
+          <ManualFireKindTab
+            active={activeKind === RECEIVER_KIND_BILUSOCN}
+            onClick={() => setActiveKind(RECEIVER_KIND_BILUSOCN)}
+            label="Bilusocn / 433 MHz"
+          />
+          <ManualFireKindTab
+            active={activeKind === RECEIVER_KIND_DMX}
+            onClick={() => setActiveKind(RECEIVER_KIND_DMX)}
+            label="DMX"
+          />
+        </div>}
+
+        {activeKind === RECEIVER_KIND_DMX && !controlMode ? (
+          <ManualDmxPanel live={fw.receivers} linkDown={!wsAlive || !daemonActive} />
+        ) : blocker ? (
+          <GateCard icon={blocker.icon} title={blocker.title} body={blocker.body} tone={blocker.tone} />
+        ) : controlMode && fw.control?.supported !== true ? (
+          <GateCard
+            icon={<FaTriangleExclamation />}
+            title="The base cannot run control actions yet"
+            body="Its firmware does not support them. Update the base, then come back."
+          />
+        ) : controlMode || activeKind === RECEIVER_KIND_NATIVE ? (
+          <NativeManualFire
+            receiverMap={receiverMap}
+            stateData={stateData}
+            receiverTimeoutMs={receiverTimeoutMs}
+            cueAssignmentMap={cueAssignmentMap}
+            showCueAssignments={showCueAssignments}
+            onFire={fireNative}
+            showLoaded={isShowLoaded}
+            onSwitch={controlMode ? switchCue : undefined}
+          />
+        ) : (
+          <>
+            {/* Zone input (Bilusocn) */}
+            <Card padding="md" tone="raised">
+              <div className="flex flex-wrap items-end gap-3">
+                <div className="flex-1 min-w-[160px] max-w-[200px]">
+                  <label className="eyebrow block mb-1">Zone</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={BILUSOCN_MANUAL_FIRE_ZONE_MAX}
+                    value={bilusocnZoneInput}
+                    onChange={(e) => setBilusocnZoneInput(e.target.value)}
+                    placeholder={`1-${BILUSOCN_MANUAL_FIRE_ZONE_MAX}`}
+                    className="h-10 w-full rounded-sm bg-surface-1 border border-border px-2.5 text-sm text-fg-primary focus:border-accent"
+                  />
+                </div>
+                <p className="text-xs text-fg-muted max-w-md">
+                  Bilusocn 433MHz is one-way TX -- there's no receiver to
+                  poll, so no online / continuity readouts. Type the zone
+                  number set on your TX modules' dipswitches, then tap a
+                  cue to broadcast it.
+                  {showCueAssignments ? " Staged show assignments are shown on matching cues." : ""}
+                </p>
+              </div>
+              {!bilusocnZoneValid ? (
+                <div className="mt-3 pt-3 border-t border-border-subtle text-xs text-warn-fg">
+                  Zone must be a number between 1 and {BILUSOCN_MANUAL_FIRE_ZONE_MAX}.
+                </div>
+              ) : null}
+            </Card>
+
+            {/* Fire grid (Bilusocn) */}
+            <Card padding="md" tone="armed">
+              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-3">
+                {bilusocnTargets.map((t) => {
+                  // Stage show assignments are keyed by item.zone (the
+                  // showReceivers entry id). Bilusocn show entries use
+                  // the zone number stringified, so a lookup against
+                  // String(zone):cue lines up with what the show
+                  // builder writes.
+                  const assignedItem =
+                    showCueAssignments && bilusocnZoneNum != null
+                      ? cueAssignmentMap[`${bilusocnZoneNum}:${t}`]
+                      : null;
+                  const assignmentLabel = formatCueAssignment(assignedItem);
+                  const assignmentType = formatCueType(assignedItem);
+                  const assignmentImage = cueAssignmentImage(assignedItem);
+                  return (
+                    <Button
+                      key={t}
+                      size="xl"
+                      variant="armed"
+                      disabled={!bilusocnZoneValid}
+                      onClick={() => fireBilusocn(t)}
+                      className={cn(
+                        "relative h-24 px-2 flex-col gap-1",
+                        assignmentLabel ? "ring-2 ring-accent/60" : ""
+                      )}
+                      title={
+                        bilusocnZoneValid
+                          ? `Fire zone ${bilusocnZoneNum} · cue ${t}${assignmentLabel ? ` · ${assignmentLabel}` : ""}`
+                          : "Enter a valid zone first"
+                      }
+                    >
+                      <CueAssignmentBackground
+                        image={assignmentImage}
+                        label={assignmentLabel}
+                      />
+                      {assignmentType ? (
+                        <span className="absolute left-1.5 top-1.5 z-10 max-w-[55%] truncate rounded bg-surface-base/70 px-1.5 py-0.5 text-[9px] leading-none font-semibold uppercase tracking-wider text-fg-secondary">
+                          {assignmentType}
+                        </span>
+                      ) : null}
+                      <span className="relative z-10 block text-2xl leading-none">{t}</span>
+                      {assignmentLabel ? (
+                        <span className="relative z-10 mx-auto mt-0.5 block max-w-full truncate rounded bg-surface-base/65 px-1 text-[10px] leading-tight text-fg-primary normal-case tracking-normal">
+                          {assignmentLabel}
+                        </span>
+                      ) : null}
+                    </Button>
+                  );
+                })}
+              </div>
+            </Card>
+          </>
+        )}
+      </div>
     </Section>
   );
 }

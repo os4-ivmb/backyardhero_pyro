@@ -214,16 +214,19 @@ export function loadoutPdf(name, plan, format = "letter") {
   }
   for (const receiver of plan.receivers) {
     const label = [receiver.id, receiver.label].filter(Boolean).join("   /   ");
-    table("03   Receivers   /   " + label, receiver.cues.map(cue => {
+    const lights = (receiver.lights || []).map(light => ({
+      prefix: "Address " + light.address, title: "Address " + light.address + "    |    " + light.name, detail: light.detail,
+    }));
+    table("03   Receivers   /   " + label, [...receiver.cues.map(cue => {
       const prefix = cue.zone === receiver.id ? "Cue " + cue.target : address(cue);
       return {
         prefix,
         title: prefix + "    |    " + cue.items.map(item => item.name + (item.qty > 1 ? " ×" + item.qty : "")).join("   +   "),
         detail: cue.items.map(item => item.detail).filter(Boolean).join("   /   "),
       };
-    }));
+    }), ...lights]);
   }
-  if (!plan.receivers.length) table("03   Receivers", [{ title: "No assigned cues", check: false }]);
+  if (!plan.receivers.length) table("03   Receivers", [{ title: "No assigned cues or lights", check: false }]);
   const pages = doc.getNumberOfPages();
   const date = new Date().toLocaleDateString("en-CA");
   for (let i = 1; i <= pages; i++) {

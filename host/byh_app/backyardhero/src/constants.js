@@ -56,6 +56,8 @@ export const TYPE_LABELS = {
     FUSED_SHELL_LINE: 'Fused Shell Line',
     FUSED_LINE: 'Fused Line',
     RACK_SHELLS: 'Rack Shells',
+    DMX: 'DMX light',
+    CONTROL: 'Control action',
 }
 
 export const getTypeLabel = (type) => {
@@ -85,7 +87,9 @@ export const INV_COLOR_CODE = {
     FUSED_AERIAL_LINE: '#23cf53',
     FUSED_SHELL_LINE: '#23cf53',
     FUSED_LINE: '#f59e0b',
-    RACK_SHELLS: '#FF8C00'
+    RACK_SHELLS: '#FF8C00',
+    DMX: '#6b8fd6',
+    CONTROL: '#a855f7',
 }
 
 // Ultimate fallback colour for a cue with no explicit colour and no per-type

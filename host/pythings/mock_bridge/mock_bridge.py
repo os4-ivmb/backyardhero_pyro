@@ -56,6 +56,14 @@ Simulated receivers and ranging (SX_RANGING_MAP_PLAN.md RM6, sections 5 / 6.6):
                          "loaded": false, "ready": false, "playing": false,
                          "paused": false}, ...}; positions in metres, a
                          "base" entry places the dongle (default 0, 0).
+                         `"dmx": true` makes a receiver a DMX one (mock_dmx.py)
+                         and has the dongle advertise DMX and command acks.
+                         Cue receivers accept startload / showloadn /
+                         showstart / stop / reset and report the result.
+                         `"control": true` gives a cue receiver control cues
+                         (mock_control.py), and `"continuity": 5` sets its
+                         continuity bits.
+  MOCK_DMX_LOSS          share of dmxdata pieces that do not arrive (default 0)
   MOCK_RANGING           dongle reports an SX1280 radio (`rd` 1) and ranging
                          (`caps2` bit 0). Default: on when MOCK_RECEIVERS
                          simulates receivers, else off. Off = `CV range not
@@ -79,6 +87,9 @@ import socket
 import threading
 import time
 
+from mock_control import ControlReceiverSim
+from mock_dmx import LOADED, PAUSED, PLAYING, DmxReceiverSim
+
 BIND_HOST = os.environ.get("BYH_BRIDGE_BIND", "127.0.0.1")
 BIND_PORT = int(os.environ.get("BYH_BRIDGE_PORT", "9000"))
 
@@ -93,6 +104,12 @@ CAPS = int(os.environ.get("MOCK_CAPS", "0") or 0)
 # "engaged" booleans from the env and translate to the level the daemon's gpio
 # branch stores verbatim.
 LOW, HIGH = 0, 1
+
+CAP_CMD_ACKS, CAP_DMX, CAP_CONTROL = 0x01, 0x200, 0x400
+DMX_CMDS = ("dmxbegin", "dmxdata", "dmxcommit", "dmxset")
+CTRL_CMDS = ("ctrlbegin", "ctrldata", "ctrlset")
+CUE_CMDS = ("fire", "startload", "showload", "showloadn", "beatflash")
+SHOW_CMDS = ("showstart", "stop", "reset", "pause", "play")
 
 
 def _engaged(env_name):
@@ -116,6 +133,7 @@ DONGLE_CAPS2_RANGING = 0x01
 # Receiver ReceiverConfigExt.reserved[0] (4.5), forwarded in rxcfg / status
 # as `rc2`.
 RX_CAP2_RANGING = 0x01
+RX_CAP2_CONTROL = 0x02
 # Receiver `rc` bits the mock's omnis report (omni_dongle.cpp RX_CAP_*).
 RX_CAP_STATUS_FLAGS = 0x01
 RX_CAP_TIMED_PAUSE = 0x02
@@ -180,6 +198,11 @@ def parse_receivers(spec):
             "ready": bool(entry.get("ready", False)),
             "playing": bool(entry.get("playing", False)),
             "paused": bool(entry.get("paused", False)),
+            "show_id": 0, "expected": 0, "cues": set(),
+            "dmx": DmxReceiverSim(ident, int(entry.get("node", node))) if entry.get("dmx") else None,
+            # Control cues (docs/CONTROL_CUES_FIRMWARE_SPEC.md).
+            "control": ControlReceiverSim(ident) if entry.get("control") else None,
+            "continuity": int(entry.get("continuity", 0)),
         }
     return receivers, base
 
@@ -298,6 +321,13 @@ class MockBridge:
         self._range_lock = threading.Lock()
         self._range_cancel = None  # threading.Event while a pair runs
         self._range_sid = 0
+        self.caps = CAPS
+        if any(r["dmx"] for r in receivers.values()):
+            self.caps |= CAP_DMX | CAP_CMD_ACKS
+        if any(r["control"] for r in receivers.values()):
+            self.caps |= CAP_CONTROL | CAP_CMD_ACKS
+        self.dmx_loss = float(os.environ.get("MOCK_DMX_LOSS", "0"))
+        self._dmx_sent = {}  # ident -> (monotonic, last dmxupd)
 
     def _send(self, obj):
         line = (json.dumps(obj) + "\n").encode("utf-8")
@@ -308,36 +338,112 @@ class MockBridge:
         with self._send_lock:
             self.conn.sendall((text + "\n").encode("utf-8"))
 
-    def _ack(self, seq):
+    def _ack(self, seq, result=1):
         """`K <seq> 1 0` for a `#<seq>` command, on a dongle with acks."""
-        if seq is not None and (CAPS & 1):
-            self._send_text(f"K {seq} 1 0")
+        if seq is not None and (self.caps & CAP_CMD_ACKS):
+            self._send_text(f"K {seq} {result} 0")
 
     # -- receivers ---------------------------------------------------------
 
     def _receiver_status(self, r):
-        pf = (0x01 if r["playing"] else 0) | (0x02 if r["paused"] else 0)
+        dmx = r["dmx"]
+        if dmx:
+            dmx.tick()
+            r.update(show_id=dmx.show_id, loaded=dmx.state in (LOADED, PLAYING, PAUSED),
+                     ready=dmx.start_ms is not None, playing=dmx.state == PLAYING,
+                     paused=dmx.state == PAUSED)
+        ctrl = r["control"]
+        if ctrl:
+            playing = ctrl.playing()
+            r.update(show_id=ctrl.show_id, loaded=bool(ctrl.loaded()), ready=ctrl.start_ms is not None,
+                     playing=playing, paused=ctrl.paused())
+        pf = (0x01 if r["playing"] else 0) | (0x02 if r["paused"] else 0) | (
+            0x40 if ctrl and ctrl.active() else 0)
         return {
-            "i": r["ident"], "n": r["node"], "b": 100, "s": 0,
+            "i": r["ident"], "n": r["node"], "b": 100, "s": r["show_id"],
             "l": int(r["loaded"]), "r": int(r["ready"]),
             "t": _now_ms(), "x": 4, "sp": 100, "rt": 0, "pf": pf,
-            "fw": DONGLE_FW, "bv": 11, "bt": 1, "nb": 1, "nbd": 0,
-            "ca": 8, "fd": 1000, "rc": MOCK_RX_CAPS, "rd": 1,
-            "rc2": RX_CAP2_RANGING if r["ranging"] else 0,
-            "c": [0, 0],
+            "fw": DONGLE_FW, "bv": 11, "bt": 1, "nb": 0 if dmx else 1, "nbd": 0,
+            "ca": 0 if dmx else 8, "fd": 1000, "rc": MOCK_RX_CAPS, "rd": 1,
+            "rc2": self._caps2(r),
+            "c": [r["continuity"], 0],
         }
+
+    @staticmethod
+    def _caps2(r):
+        return (RX_CAP2_RANGING if r["ranging"] else 0) | (RX_CAP2_CONTROL if r["control"] else 0)
 
     def _rxcfg(self, r):
         return {
             "type": "rxcfg", "i": r["ident"], "n": r["node"],
-            "fw": DONGLE_FW, "bv": 11, "bt": 1, "nb": 1, "nbd": 0,
-            "ca": 8, "fd": 1000, "rc": MOCK_RX_CAPS, "rd": 1,
+            "fw": DONGLE_FW, "bv": 11, "bt": 1, "nb": 0 if r["dmx"] else 1, "nbd": 0,
+            "ca": 0 if r["dmx"] else 8, "fd": 1000, "rc": MOCK_RX_CAPS, "rd": 1,
             "ch": RF_CHANNEL, "sid": 0, "txp": -3, "rxg": 0,
             "pcap": -3, "sxp": 0, "rg": 0,
             # 4.5: ReceiverConfigExt.reserved[0], bit 0 = RX_CAP2_RANGING.
-            "rc2": RX_CAP2_RANGING if r["ranging"] else 0,
+            "rc2": self._caps2(r),
             "t": _now_ms(),
         }
+
+    # -- shows and DMX -------------------------------------------------------
+
+    def _send_dmxupd(self, dmx, always=False):
+        """At once on a change that matters, otherwise at most every 100 ms."""
+        status, now = dmx.status(), time.monotonic()
+        at, last = self._dmx_sent.get(dmx.ident, (0, {}))
+        changed = any(status[k] != last.get(k) for k in ("st", "flt", "err", "gen", "lit", "rdm"))
+        if always or changed or now - at >= 0.1:
+            self._dmx_sent[dmx.ident] = (now, status)
+            self._send(status)
+
+    def _cmd_receiver(self, cmd, args, seq):
+        r = self.receivers.get(args[0]) if args else None
+        dmx = r and r["dmx"]
+        ctrl = r and r["control"]
+        if cmd in CTRL_CMDS and not ctrl:
+            self._send_text(f"CV NOCTRL {args[0] if args else ''}")
+            return self._ack(seq, 3)
+        if ctrl:
+            before = self._receiver_status(r)
+            if not ctrl.handle(cmd, args[1:]):
+                self._send_text(f"CV {cmd}")
+                return self._ack(seq, 3)
+            self._ack(seq)
+            status = self._receiver_status(r)
+            if any(status[k] != before[k] for k in ("s", "l", "r", "pf")):
+                self._send({"type": "rxupd", **status})
+            return None
+        if cmd in DMX_CMDS:
+            if not dmx:
+                self._send_text(f"CV NODMX {args[0] if args else ''}")
+                return self._ack(seq, 3)
+            if cmd == "dmxdata" and self.sim.rng.random() < self.dmx_loss:
+                return self._ack(seq, 0)
+            if not dmx.handle(cmd, args[1:]):
+                self._send_text(f"CV {cmd}")
+                return self._ack(seq, 3)
+            self._ack(seq)
+            return self._send_dmxupd(dmx)
+        if dmx and cmd in CUE_CMDS:
+            self._send_text(f"CV NOCUE {args[0]}")
+            return self._ack(seq, 3)
+        if dmx:
+            dmx.show_command(cmd, args[1:])
+            self._ack(seq)
+            return self._send_dmxupd(dmx, always=True)
+        if r and cmd == "startload":
+            r.update(expected=int(args[1]), show_id=int(args[2]), cues=set(), loaded=False,
+                     ready=False, playing=False, paused=False)
+        elif r and cmd == "showloadn":
+            r["cues"] |= {int(args[3 + 2 * i]) for i in range(int(args[1]))}
+            r["loaded"] = len(r["cues"]) >= r["expected"] > 0
+        elif r and cmd == "showstart":
+            r["ready"] = r["loaded"] and int(args[3]) == r["show_id"]
+        elif r and cmd == "reset":
+            r.update(show_id=0, expected=0, cues=set(), loaded=False, ready=False, playing=False, paused=False)
+        elif r and cmd == "stop":
+            r.update(ready=False, playing=False, paused=False)
+        self._ack(seq)
 
     # -- range (5.1 - 5.3) -------------------------------------------------
 
@@ -470,6 +576,8 @@ class MockBridge:
             return  # acked when the pair finishes or is rejected
         if cmd == "rxcfg" and len(words) >= 2 and words[1] in self.receivers:
             self._send(self._rxcfg(self.receivers[words[1]]))
+        if cmd in DMX_CMDS or cmd in CTRL_CMDS or cmd in CUE_CMDS or cmd in SHOW_CMDS:
+            return self._cmd_receiver(cmd, words[1:], seq)
         # A dongle with command acks answers every `#<seq> ...` line once.
         # Everything else counts as delivered.
         self._ack(seq)
@@ -519,7 +627,7 @@ class MockBridge:
                     "q": 0,
                     "qmax": 32,
                     "csim": 1000,
-                    "caps": CAPS,
+                    "caps": self.caps,
                     "receivers": [self._receiver_status(r) for r in self.receivers.values()],
                 }
                 if self.ranging:
@@ -527,6 +635,9 @@ class MockBridge:
                     status["caps2"] = DONGLE_CAPS2_RANGING
                     status["rd"] = 1
                 self._send(status)
+                for r in self.receivers.values():
+                    if r["dmx"]:
+                        self._send_dmxupd(r["dmx"], always=True)
                 if first:
                     # Like the dongle's initial config query of each receiver.
                     for r in self.receivers.values():

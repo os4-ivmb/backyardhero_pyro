@@ -1,6 +1,7 @@
 import { LibraryRating } from "@/components/inventory/LibraryFeedback";
 import { ManufacturerField, ShareItem, changeInventoryType } from "@/components/inventory/LibraryFields";
 import InventoryEffect from "@/components/simulation/InventoryEffect";
+import { linkedLight } from "@/components/dmx/DeviceTypeList";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { MdClose } from "react-icons/md";
 import { FaImage } from "react-icons/fa6";
@@ -8,7 +9,7 @@ import { FaImage } from "react-icons/fa6";
 import useAppStore from "@/store/useAppStore";
 import { Section, Button, IconButton, Card, cn } from "@/design";
 
-import InventoryList from "./InventoryList";
+import InventoryList, { DMX_TAB } from "./InventoryList";
 import SegmentsEditor from "./SegmentsEditor";
 import { isSegmentableType } from "@/util/segments";
 import { saveSectionCuts } from "@/util/simulation/effects";
@@ -463,7 +464,7 @@ export default function InventoryManager() {
   const { inventory, createInventoryItem, updateInventoryItem, fetchInventory, deleteInventoryItem } = useAppStore();
   const [activeItem, setActiveItem] = useState(false);
   const [newItem, setNewItem] = useState(false);
-  const [activeTab, setActiveTab] = useState("multishot");
+  const [activeTab, setActiveTab] = useState(() => (linkedLight() ? DMX_TAB : "multishot"));
 
   const setEditorActive = (it) => { setActiveItem(it); setNewItem(false); };
   const startNewItem = () => { setActiveItem(false); setNewItem(true); };
@@ -495,8 +496,8 @@ export default function InventoryManager() {
     <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 py-6">
       <Section
         title="Inventory"
-        description="Manage multishot items, single shots, artillery packs and fuse."
-        actions={<Button variant="primary" onClick={startNewItem}>Add item</Button>}
+        description="Manage multishot items, single shots, artillery packs, fuse and DMX lights."
+        actions={activeTab === DMX_TAB ? null : <Button variant="primary" onClick={startNewItem}>Add item</Button>}
       >
         <InventoryList
           activeTab={activeTab}
@@ -507,7 +508,7 @@ export default function InventoryManager() {
         />
       </Section>
       <AddInventoryForm
-        initialType={inventoryTabs[activeTab].types[0]}
+        initialType={inventoryTabs[activeTab]?.types[0]}
         activeItem={activeItem}
         showNewItem={newItem}
         addItemFnc={addOrCreateItem}

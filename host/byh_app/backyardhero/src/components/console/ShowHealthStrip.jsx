@@ -5,8 +5,10 @@ import useAppStore from "@/store/useAppStore";
 import useStateAppStore, { isLmtOnline } from "@/store/useStateAppStore";
 import { Button, cn } from "@/design";
 import { isPollableReceiver } from "@/util/receivers";
+import { controlItems, cueNumber, isControlItem } from "@/util/control";
 import { downloadAppShow } from "@/util/exportAppShow";
 import { isManualSequenceShow } from "@/util/showConfig";
+import { lightReceiverIds, lookItems } from "@/util/dmx";
 import HardwareStepButton from "./HardwareStepButton";
 
 // 4-metric pre-flight strip. Calm by default — only goes "loud" when a
@@ -54,6 +56,12 @@ export default function ShowHealthStrip({ connectivityOnly = false } = {}) {
     try {
       const { data: racks } = await axios.get("/api/racks", { params: { show_id: stagedShow.id } });
       downloadAppShow(stagedShow, { racks, inventory });
+      const looks = lookItems(stagedShow.items).length;
+      const controls = controlItems(stagedShow.items).length;
+      if (looks || controls) {
+        const left = [looks && `${looks} DMX look${looks > 1 ? "s" : ""}`, controls && `${controls} control action${controls > 1 ? "s" : ""}`];
+        await asyncAlert(`The phone app only fires cues, so the exported show leaves out ${left.filter(Boolean).join(" and ")}.`);
+      }
     } catch {
       await asyncAlert("Could not export the show and rack plan. Check the connection and try again.");
     } finally {
@@ -74,16 +82,17 @@ export default function ShowHealthStrip({ connectivityOnly = false } = {}) {
     // transmit-only types like BILUSOCN_433_TX_ONLY). Including them
     // would peg every metric to "0 of N" forever even when the show is
     // perfectly healthy.
-    const showReceivers = new Set();
+    const showReceivers = new Set(lightReceiverIds(stagedShow));
     const showCues = new Set();
 
     stagedShow.items.forEach((item) => {
-      if (!item.zone || !item.target) return;
+      if (!item.zone || !cueNumber(item)) return;
       Object.entries(receivers).forEach(([k, r]) => {
         if (!isPollableReceiver(r)) return;
-        if (r.cues && r.cues[item.zone] && r.cues[item.zone].includes(item.target)) {
+        if (r.cues && r.cues[item.zone] && r.cues[item.zone].includes(cueNumber(item))) {
           showReceivers.add(k);
-          showCues.add(`${item.zone}:${item.target}`);
+          // A relay may show no continuity, so control cues are not counted.
+          if (!isControlItem(item)) showCues.add(`${item.zone}:${item.target}`);
         }
       });
     });

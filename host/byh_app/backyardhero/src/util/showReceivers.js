@@ -6,12 +6,12 @@
 //
 //   {
 //     id: string,                     // see kind below
-//     kind: 'native' | 'bilusocn',    // see below; defaults to 'native'
+//     kind: 'native' | 'bilusocn' | 'dmx',  // see below; defaults to 'native'
 //     label?: string,
 //     cues: number,
 //   }
 //
-// Two kinds:
+// Three kinds:
 //
 // - kind: 'native' (default; what every show pre-Bilusocn-zone-rework uses):
 //     `id` is the DB receiver ident (same string used by `item.zone` on
@@ -27,8 +27,17 @@
 //     synthesizes 3 ephemeral 4-cue receiver rows per zone (1-4, 5-8,
 //     9-12) so the existing zone/target -> device_id resolver finds them.
 //
+// - kind: 'dmx':
+//     `id` is the DB receiver ident, as for 'native'. It has `fixtures` (see
+//     util/dmx.js) instead of `cues`, and its timeline items are looks.
+//
 // Entries persisted before this rework have no `kind` field; they are
 // treated as 'native'.
+
+import { cueNumber } from "./control.js";
+import { compareFixtures, isDmxEntry, RECEIVER_KIND_DMX } from './dmx.js';
+
+export { isDmxEntry, RECEIVER_KIND_DMX };
 
 // Kind constants. Use these instead of string literals to keep the
 // surface area greppable and to make the verifier/materializer
@@ -37,6 +46,7 @@ export const RECEIVER_KIND_NATIVE = 'native';
 export const RECEIVER_KIND_BILUSOCN = 'bilusocn';
 
 export function entryKind(entry) {
+  if (isDmxEntry(entry)) return RECEIVER_KIND_DMX;
   return entry?.kind === RECEIVER_KIND_BILUSOCN
     ? RECEIVER_KIND_BILUSOCN
     : RECEIVER_KIND_NATIVE;
@@ -96,13 +106,14 @@ export function dbReceiverCueCount(receiver) {
  * Build the `availableDevices` map the builder consumes (zone -> [1..N])
  * from a showReceivers list. Each entry contributes its `id` as the zone
  * name and `[1..cues]` as the targets. Bilusocn entries always expose
- * 12 cues regardless of any stale `cues` value on the entry.
+ * 12 cues regardless of any stale `cues` value on the entry. DMX receivers
+ * have no cues to fire, so they are left out.
  */
 export function availableDevicesFromShowReceivers(showReceivers) {
   const out = {};
   if (!Array.isArray(showReceivers)) return out;
   for (const entry of showReceivers) {
-    if (!entry || !entry.id) continue;
+    if (!entry || !entry.id || isDmxEntry(entry)) continue;
     const n = isBilusocnEntry(entry)
       ? BILUSOCN_ZONE_CUES
       : Math.max(0, parseInt(entry.cues, 10) || 0);
@@ -132,7 +143,7 @@ export function buildShowReceiverCueMap(hardwareReceivers, showReceivers) {
   if (!Array.isArray(showReceivers) || showReceivers.length === 0) return hw;
   const out = {};
   for (const entry of showReceivers) {
-    if (!entry || !entry.id) continue;
+    if (!entry || !entry.id || isDmxEntry(entry)) continue;
     const zoneKey = String(entry.id);
     const n = isBilusocnEntry(entry)
       ? BILUSOCN_ZONE_CUES
@@ -238,7 +249,7 @@ export function deriveShowReceiversFromLegacy({
   if (Array.isArray(items)) {
     for (const it of items) {
       if (!it || !it.zone) continue;
-      const target = parseInt(it.target, 10);
+      const target = cueNumber(it);
       if (!Number.isFinite(target) || target <= 0) continue;
       const cur = usedCounts.get(it.zone) || 0;
       if (target > cur) usedCounts.set(it.zone, target);
@@ -288,7 +299,7 @@ export function highestUsedCueForReceiver(items, receiverId) {
   let max = 0;
   for (const it of items) {
     if (!it || it.zone !== receiverId) continue;
-    const t = parseInt(it.target, 10);
+    const t = cueNumber(it);
     if (Number.isFinite(t) && t > max) max = t;
   }
   return max;
@@ -317,8 +328,13 @@ export function itemsCountForReceiver(items, receiverId) {
 //   - "disabled":     DB row exists but enabled === false
 //   - "insufficient": DB row exists & enabled but its cue count < entry.cues
 //
+//   - "fixtures":     a DMX receiver whose saved lights differ from the show's,
+//                     or that is set up as a cue receiver. `fixtureIssues` and
+//                     `extraFixtures` say how (util/dmx.js compareFixtures).
+//
 // "missing" and "disabled" are HARD errors -- the daemon can't address the
 // receiver at all, so we block load and surface a red badge on the menu.
+// "fixtures" is a SOFT warning too: the show's own copy is what plays.
 // "insufficient" is a SOFT warning -- the show will still load and fire,
 // but cue numbers above the receiver's count won't physically actuate.
 // We let operators build/load shows in this state intentionally (e.g.
@@ -334,6 +350,7 @@ export const SHOW_RECEIVER_STATUS = Object.freeze({
   MISSING: 'missing',
   DISABLED: 'disabled',
   INSUFFICIENT: 'insufficient',
+  FIXTURES: 'fixtures',
 });
 
 export function verifyShowReceivers(showReceivers, dbReceivers) {
@@ -356,6 +373,17 @@ export function verifyShowReceivers(showReceivers, dbReceivers) {
     if (row.enabled === false) {
       return { entry, status: SHOW_RECEIVER_STATUS.DISABLED, dbReceiver: row };
     }
+    if (isDmxEntry(entry)) {
+      const { issues, extra } = compareFixtures(entry, row.fixtures);
+      if (!Array.isArray(row.fixtures)) issues.unshift({ kind: 'role' });
+      return {
+        entry,
+        status: issues.length ? SHOW_RECEIVER_STATUS.FIXTURES : SHOW_RECEIVER_STATUS.OK,
+        dbReceiver: row,
+        fixtureIssues: issues,
+        extraFixtures: extra,
+      };
+    }
     const have = dbReceiverCueCount(row);
     const need = parseInt(entry.cues, 10) || 0;
     if (have < need) {
@@ -376,7 +404,8 @@ export function verifyShowReceivers(showReceivers, dbReceivers) {
         || r.status === SHOW_RECEIVER_STATUS.DISABLED,
   );
   const hasWarning = results.some(
-    (r) => r.status === SHOW_RECEIVER_STATUS.INSUFFICIENT,
+    (r) => r.status === SHOW_RECEIVER_STATUS.INSUFFICIENT
+        || r.status === SHOW_RECEIVER_STATUS.FIXTURES,
   );
   return { results, hasError, hasWarning };
 }
@@ -391,16 +420,18 @@ export function summarizeVerificationErrors(verification) {
   if (!verification || (!verification.hasError && !verification.hasWarning)) {
     return null;
   }
-  const counts = { missing: 0, disabled: 0, insufficient: 0 };
+  const counts = { missing: 0, disabled: 0, insufficient: 0, fixtures: 0 };
   for (const r of verification.results) {
     if (r.status === SHOW_RECEIVER_STATUS.MISSING) counts.missing++;
     if (r.status === SHOW_RECEIVER_STATUS.DISABLED) counts.disabled++;
     if (r.status === SHOW_RECEIVER_STATUS.INSUFFICIENT) counts.insufficient++;
+    if (r.status === SHOW_RECEIVER_STATUS.FIXTURES) counts.fixtures++;
   }
   const parts = [];
   if (counts.missing) parts.push(`${counts.missing} missing`);
   if (counts.disabled) parts.push(`${counts.disabled} disabled`);
   if (counts.insufficient) parts.push(`${counts.insufficient} under-cued`);
+  if (counts.fixtures) parts.push(`${counts.fixtures} with different lights`);
   return parts.join(', ');
 }
 

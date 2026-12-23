@@ -7,6 +7,8 @@ import { cn, Stat, Dot, IconButton, Badge } from "@/design";
 import { MdRefresh, MdCloseFullscreen, MdOpenInFull, MdSignalWifi4Bar, MdSignalWifiOff, MdRestartAlt } from "react-icons/md";
 import Toast from "../common/Toast";
 import GpioOverrideBar from "./GpioOverrideBar";
+import ControlOnBar from "./ControlOnBar";
+import { VirtualSwitchFooter } from "./VirtualSwitches";
 import DongleLinkIcon from "../common/DongleLinkIcon";
 import { summarizeReceivers } from "@/util/receivers";
 import { HARDWARE } from "@/util/clientEnv";
@@ -386,6 +388,7 @@ export default function StatusBar() {
           forced; sits directly above the status row so a forced
           arm/start/fire is impossible to miss. */}
       <GpioOverrideBar />
+      <ControlOnBar />
 
       <div
         className="px-3 h-12 flex items-center gap-2 lg:gap-4 text-sm"
@@ -435,9 +438,14 @@ export default function StatusBar() {
               {/* Distinct TX pulse — only visible while the daemon reports
                   the device transmitting. Lives next to the dongle stat
                   because that's the signal it qualifies. */}
-              {dongleTone === "ok" && deviceIsTransmitting ? (
+              {/* With virtual switches in the row its space stays reserved,
+                  so a pulse can't slide a switch under the pointer. */}
+              {dongleTone === "ok" && (deviceIsTransmitting || switchlessBase) ? (
                 <span
-                  className="inline-flex items-center gap-1 ml-1 text-2xs text-live font-semibold"
+                  className={cn(
+                    "inline-flex items-center gap-1 ml-1 text-2xs text-live font-semibold",
+                    !deviceIsTransmitting && "invisible"
+                  )}
                   title="Base is actively transmitting"
                 >
                   <span className="w-1.5 h-1.5 rounded-full bg-live animate-livePulse" />
@@ -523,7 +531,17 @@ export default function StatusBar() {
         <div className="h-6 w-px bg-border-subtle" aria-hidden />
 
         {/* ─── Show group ─────────────────────────────────────────────── */}
-        <Stat label="Show" value={showLabel} tone={showTone} dot size="sm" />
+        <Stat
+          label="Show"
+          value={showLabel}
+          tone={showTone}
+          dot
+          size="sm"
+          className={linkOk && switchlessBase ? "min-w-[52px]" : undefined}
+        />
+
+        {/* ─── Virtual switches (switchless Omni base only) ───────────── */}
+        <VirtualSwitchFooter fw={stateData.fw_state} live={linkOk} />
 
         {/* ─── Cursor (always visible) ────────────────────────────────── */}
         <div className="flex items-center gap-2 ml-auto">

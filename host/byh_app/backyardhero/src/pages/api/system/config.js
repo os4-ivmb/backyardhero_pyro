@@ -116,6 +116,7 @@ async function buildReceiversMap(req) {
         radio: row.radio ?? null,
         cues_available: row.cues_available ?? null,
         config_data: row.config_data || {},
+        fixtures: row.fixtures ?? null,
       };
     }
     return out;

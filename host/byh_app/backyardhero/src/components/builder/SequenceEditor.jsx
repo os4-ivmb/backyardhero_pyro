@@ -4,6 +4,8 @@ import { MdDragIndicator } from "react-icons/md";
 
 import { itemColorOf, getTypeLabel } from "@/constants";
 import { cn } from "@/design";
+import { isControlItem } from "@/util/control";
+import { isDmxItem, itemPlace, stepContents } from "@/util/dmx";
 import {
   STEP_FIRE_SIMULTANEOUS,
   STEP_FIRE_STAGGERED,
@@ -93,8 +95,7 @@ function StepModeBar({ step, onUpdateStep }) {
   );
 }
 
-function StepItem({ item, receiverLabels, offsetMs, dropBefore, dragging, onDragState, onEdit, onRemove }) {
-  const zoneLabel = receiverLabels?.[item.zone] || item.zone;
+function StepItem({ item, receiverLabels, lights, offsetMs, dropBefore, dragging, onDragState, onEdit, onRemove }) {
   return (
     <div
       draggable
@@ -113,6 +114,8 @@ function StepItem({ item, receiverLabels, offsetMs, dropBefore, dragging, onDrag
       title="Double-click to edit · drag to reorder or move to another step"
       className={cn(
         "group relative flex items-stretch gap-2 rounded-sm border border-border-subtle bg-surface-2 pr-1 cursor-grab active:cursor-grabbing",
+        isDmxItem(item) && "border-dashed",
+        isControlItem(item) && "border-purple-500/70",
         dragging && "opacity-40"
       )}
     >
@@ -129,7 +132,7 @@ function StepItem({ item, receiverLabels, offsetMs, dropBefore, dragging, onDrag
           {item.name || getTypeLabel(item.type) || "Cue"}
         </div>
         <div className="truncate text-2xs text-fg-muted">
-          {getTypeLabel(item.type)} · {zoneLabel}:{item.target}
+          {getTypeLabel(item.type)} · {itemPlace(item, receiverLabels, lights)}
         </div>
       </div>
       {offsetMs != null ? (
@@ -155,6 +158,7 @@ function StepItem({ item, receiverLabels, offsetMs, dropBefore, dragging, onDrag
 export default function SequenceEditor({
   steps,
   receiverLabels,
+  lights,
   onAddToStep,
   onEditItem,
   onRemoveItem,
@@ -255,7 +259,7 @@ export default function SequenceEditor({
                 <div className="min-w-0 flex-1">
                   <div className="eyebrow">Step</div>
                   <div className="text-2xs text-fg-muted">
-                    {step.items.length} cue{step.items.length === 1 ? "" : "s"}
+                    {stepContents(step.items)}
                   </div>
                 </div>
                 <button
@@ -284,6 +288,7 @@ export default function SequenceEditor({
                     key={item.id}
                     item={item}
                     receiverLabels={receiverLabels}
+                    lights={lights}
                     offsetMs={
                       step.fireMode === STEP_FIRE_STAGGERED && step.items.length > 1
                         ? itemIndex * step.intervalMs

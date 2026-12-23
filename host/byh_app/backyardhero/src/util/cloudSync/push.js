@@ -4,6 +4,7 @@
 //   * inventory       → builder_inventory                 (local int id → cloud uuid)
 //   * firing profiles → builder_inventory_firing_profile  (keyed by inv uuid)
 //   * receivers       → builder_receivers                 (keyed by textual ident)
+//   * DMX types       → builder_dmx_types                 (keyed by textual ident)
 //   * shows           → builder_shows  (display_payload inventory refs remapped;
 //                       audio bytes uploaded to Storage + urls rewritten)
 //   * racks           → builder_racks  (show_id + cell/fuse inventory refs remapped),
@@ -26,6 +27,7 @@ import { getSyncState, setSyncState } from './state';
 const T_INVENTORY = 'builder_inventory';
 const T_PROFILES = 'builder_inventory_firing_profile';
 const T_RECEIVERS = 'builder_receivers';
+const T_DMX_TYPES = 'builder_dmx_types';
 const T_SHOWS = 'builder_shows';
 const T_RACKS = 'builder_racks';
 const AUDIO_BUCKET = process.env.BYH_AUDIO_BUCKET || 'show-audio';
@@ -208,7 +210,7 @@ const blank = () => ({ inserted: 0, updated: 0, skipped: 0, errors: [] });
  */
 export async function runPush() {
   const { sb, userId, email } = await getAuthedClient();
-  const { inventoryQueries, firingProfileQueries, receiverQueries, showQueries, rackQueries } =
+  const { inventoryQueries, firingProfileQueries, receiverQueries, dmxTypeQueries, showQueries, rackQueries } =
     getQueries();
 
   const report = {
@@ -216,6 +218,7 @@ export async function runPush() {
     inventory: blank(),
     firingProfiles: blank(),
     receivers: blank(),
+    dmxTypes: blank(),
     shows: blank(),
     racks: blank(),
     warnings: [],
@@ -328,13 +331,16 @@ export async function runPush() {
       cues_data: row.cues_data || {},
       enabled: row.enabled !== false,
       metadata: row.metadata || {},
+      // Only on DMX receivers, so the others keep their existing hashes and
+      // never depend on the cloud fixtures column.
+      ...(row.fixtures ? { fixtures: row.fixtures } : {}),
     };
     const hash = hashOf(payload);
     const st = getSyncState('receiver', row.id);
     try {
       const { data: existing, error: selErr } = await sb
         .from(T_RECEIVERS)
-        .select('id')
+        .select('*')
         .eq('ident', row.id)
         .maybeSingle();
       if (selErr) throw selErr;
@@ -352,6 +358,8 @@ export async function runPush() {
             cues_data: payload.cues_data,
             enabled: payload.enabled,
             metadata: payload.metadata,
+            // A receiver that stopped being a DMX one loses its lights there too.
+            ...(payload.fixtures || existing.fixtures ? { fixtures: payload.fixtures ?? null } : {}),
           })
           .eq('id', existing.id);
         if (error) throw error;
@@ -369,6 +377,44 @@ export async function runPush() {
       }
     } catch (err) {
       report.receivers.errors.push({ ident: row.id, error: err?.message || String(err) });
+    }
+  }
+
+  // ── DMX device types (keyed by textual ident) ───────────────────────────
+  for (const row of dmxTypeQueries.getAll.all()) {
+    const type = JSON.parse(row.data);
+    const payload = {
+      user_id: userId,
+      ident: type.id,
+      manufacturer: type.manufacturer,
+      model: type.model,
+      kind: type.kind || 'other',
+      data: type,
+    };
+    const hash = hashOf(payload);
+    const st = getSyncState('dmx_type', type.id);
+    try {
+      const { data: existing, error: selErr } = await sb
+        .from(T_DMX_TYPES)
+        .select('id')
+        .eq('ident', type.id)
+        .eq('user_id', userId)
+        .maybeSingle();
+      if (selErr) throw selErr;
+      if (existing && st?.last_pushed_hash === hash) {
+        report.dmxTypes.skipped++;
+        continue;
+      }
+      const { data, error } = await sb
+        .from(T_DMX_TYPES)
+        .upsert(payload, { onConflict: 'user_id,ident' })
+        .select('id')
+        .single();
+      if (error) throw error;
+      setSyncState('dmx_type', type.id, data.id, hash);
+      report.dmxTypes[existing ? 'updated' : 'inserted']++;
+    } catch (err) {
+      report.dmxTypes.errors.push({ ident: type.id, error: err?.message || String(err) });
     }
   }
 
@@ -534,6 +580,7 @@ export async function runPush() {
     report.inventory.errors.length +
     report.firingProfiles.errors.length +
     report.receivers.errors.length +
+    report.dmxTypes.errors.length +
     report.shows.errors.length +
     report.racks.errors.length;
 

@@ -1,4 +1,5 @@
 import { getRepo } from "@/data";
+import { fixturesProblem } from "@/util/dmxFixtures";
 
 /**
  * GET /api/receivers/:id
@@ -6,7 +7,7 @@ import { getRepo } from "@/data";
  *
  * PATCH /api/receivers/:id
  *   → updates one or more of: label, type, cues_data, enabled, metadata,
- *     config_data.
+ *     config_data, fixtures (an array on a DMX receiver, null on a cue one).
  *     Only the provided fields are updated. configuration_version is bumped
  *     by the underlying SQL.
  *     Body: { label?, type?, cues_data?, enabled?, metadata?, config_data? }
@@ -47,7 +48,9 @@ export default async function handler(req, res) {
     if (!(await repo.receivers.getById(id))) {
       return res.status(404).json({ error: 'Receiver not found.' });
     }
-    const { label, type, cues_data, enabled, metadata, config_data } = req.body || {};
+    const { label, type, cues_data, enabled, metadata, config_data, fixtures } = req.body || {};
+    const problem = fixtures == null ? null : fixturesProblem(fixtures);
+    if (problem) return res.status(400).json({ error: problem });
 
     // Lightweight validation. cues_data must be an object-of-arrays.
     if (cues_data !== undefined) {
@@ -83,7 +86,7 @@ export default async function handler(req, res) {
     }
 
     try {
-      await repo.receivers.update(id, { label, type, cues_data, enabled, metadata, config_data });
+      await repo.receivers.update(id, { label, type, cues_data, enabled, metadata, config_data, fixtures });
       return res.status(200).json(await repo.receivers.getById(id));
     } catch (error) {
       console.error(`Failed to update receiver ${id}:`, error);

@@ -48,7 +48,7 @@ export default function MobileShell({
         {children}
       </main>
       {statusBar ? (
-        <div className="border-t border-border-subtle bg-surface-1/95 backdrop-blur">
+        <div className="relative z-30 border-t border-border-subtle bg-surface-1/95 backdrop-blur">
           {statusBar}
         </div>
       ) : null}

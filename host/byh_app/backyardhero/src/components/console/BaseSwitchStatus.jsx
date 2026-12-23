@@ -1,14 +1,9 @@
 import useAppMode from "@/design/useAppMode";
 import useStateFields from "@/store/useStateFields";
-
-const SWITCHES = [
-  ["switch", "Show start"],
-  ["arm", "Arm"],
-  ["manfire", "Manual fire"],
-];
+import { BASE_SWITCHES, switchValueLabel } from "@/util/virtualSwitches";
 
 // The daemon owns the effective values, including any Settings override.
-// This panel has no command path.
+// This panel has no command path; the controls are in the footer.
 export default function BaseSwitchStatus() {
   const { switchlessBase } = useAppMode();
   const { fw_state: fw } = useStateFields(["fw_state.gpio"]);
@@ -25,7 +20,7 @@ export default function BaseSwitchStatus() {
         </p>
       ) : null}
       <dl className="space-y-1.5 text-sm">
-        {SWITCHES.map(([key, label]) => {
+        {BASE_SWITCHES.map(([key, label]) => {
           const value = fw?.gpio?.effective?.[key];
           const overridden = fw?.gpio?.overrides?.[key]?.active === true;
           return (
@@ -33,7 +28,7 @@ export default function BaseSwitchStatus() {
               <dt className="text-fg-secondary">{label}</dt>
               <dd className="flex items-center gap-2">
                 {overridden && <span className="text-xs text-armed-fg">Settings override</span>}
-                <span className="font-medium">{value === true ? "On" : value === false ? "Off" : "Unknown"}</span>
+                <span className="font-medium">{switchValueLabel(value)}</span>
               </dd>
             </div>
           );

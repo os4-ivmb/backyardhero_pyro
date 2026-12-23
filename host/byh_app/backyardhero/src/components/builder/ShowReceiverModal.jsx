@@ -14,12 +14,12 @@ import {
   RECEIVER_KIND_BILUSOCN,
   RECEIVER_KIND_NATIVE,
   SHOW_RECEIVER_CUE_OPTIONS,
-  entryKind,
   highestUsedCueForReceiver,
   isBilusocnEntry,
   validateBilusocnZoneSelection,
 } from "@/util/showReceivers";
 import useAppStore from "@/store/useAppStore";
+import { RECEIVER_KIND_DMX, isDmxEntry, resolveFixtures, showFixture } from "@/util/dmx";
 
 // The native (BYH) receiver type. Bilusocn zones are configured inline (the
 // other tab) and never become palette rows, so the only kind we create here is
@@ -42,6 +42,7 @@ export async function createNativeReceiver({
   digits,
   label,
   cues,
+  dmx = false,
   dbReceivers,
 }) {
   const clean = (digits || "").replace(/\D/g, "");
@@ -53,8 +54,9 @@ export async function createNativeReceiver({
       id,
       label: (label || "").trim() || id,
       type: NATIVE_RECEIVER_TYPE,
-      cues_data: buildCuesData(id, cues),
+      cues_data: buildCuesData(id, dmx ? 0 : cues),
       enabled: true,
+      ...(dmx && { fixtures: [] }),
     });
   } catch (err) {
     throw new Error(err?.response?.data?.error || err?.message || "Failed to create receiver.");
@@ -83,6 +85,10 @@ export async function createNativeReceiver({
 //        receiver is blocked with an explanatory message so the user
 //        resolves the conflict by either deleting items or picking a
 //        larger count first.
+//
+//      - "Receiver type" makes the entry a DMX receiver instead: no cue
+//        count, and it brings in the lights saved on the receiver. Locked
+//        in EDIT mode like the id, because its items are looks, not cues.
 //
 // 2. Bilusocn / 433 MHz
 //      - The show owns a Bilusocn dipswitch zone outright -- there is
@@ -123,12 +129,16 @@ export default function ShowReceiverModal({
   // In edit mode the kind is locked to the entry's kind. In add mode
   // it's the active tab; default to native.
   const [activeKind, setActiveKind] = useState(
-    isEdit ? entryKind(entry) : RECEIVER_KIND_NATIVE,
+    isEdit ? tabOf(entry) : RECEIVER_KIND_NATIVE,
   );
+  // Native tab: a DMX receiver runs lights instead of firing cues.
+  const [isDmx, setIsDmx] = useState(isDmxEntry(entry));
+  const { dmxTypes, fetchDmxTypes } = useAppStore();
+  useEffect(() => { if (isOpen) fetchDmxTypes(); }, [isOpen, fetchDmxTypes]);
 
   // Native-tab state.
   const [receiverId, setReceiverId] = useState(
-    !isEdit || entryKind(entry) === RECEIVER_KIND_NATIVE
+    !isEdit || tabOf(entry) === RECEIVER_KIND_NATIVE
       ? entry?.id || ""
       : "",
   );
@@ -153,6 +163,7 @@ export default function ShowReceiverModal({
   const [newIdent, setNewIdent] = useState("");
   const [newLabel, setNewLabel] = useState("");
   const [newCues, setNewCues] = useState(SHOW_RECEIVER_CUE_OPTIONS[0]);
+  const [newDmx, setNewDmx] = useState(false);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState(null);
 
@@ -161,8 +172,10 @@ export default function ShowReceiverModal({
   // failed save doesn't haunt a different entry.
   useEffect(() => {
     if (!isOpen) return;
-    const kind = isEdit ? entryKind(entry) : RECEIVER_KIND_NATIVE;
+    const kind = isEdit ? tabOf(entry) : RECEIVER_KIND_NATIVE;
     setActiveKind(kind);
+    setIsDmx(isDmxEntry(entry));
+    setNewDmx(false);
     if (kind === RECEIVER_KIND_BILUSOCN) {
       setReceiverId("");
       setBilusocnZone(entry?.id ? String(entry.id) : "");
@@ -193,6 +206,7 @@ export default function ShowReceiverModal({
         digits: newIdent,
         label: newLabel,
         cues: newCues,
+        dmx: newDmx,
         dbReceivers,
       });
       // Select the freshly-created receiver and collapse the sub-form.
@@ -233,6 +247,16 @@ export default function ShowReceiverModal({
       setReceiverId(selectableReceivers[0][0]);
     }
   }, [isOpen, isEdit, activeKind, receiverId, selectableReceivers]);
+
+  // A receiver already set up for lights starts out as one here too.
+  const pickedFixtures = dbReceivers?.[receiverId]?.fixtures;
+  useEffect(() => {
+    if (isOpen && !isEdit) setIsDmx(Array.isArray(pickedFixtures));
+  }, [isOpen, isEdit, receiverId, pickedFixtures]);
+  const bringsIn = useMemo(
+    () => resolveFixtures(pickedFixtures, dmxTypes).filter((f) => f.type).map(showFixture),
+    [pickedFixtures, dmxTypes],
+  );
 
   // Highest cue number actually used on this receiver right now. Drives
   // the shrink validation and the "max used" hint under the cue dropdown.
@@ -275,6 +299,16 @@ export default function ShowReceiverModal({
       setError("Pick a receiver.");
       return;
     }
+    const trimmedLabel = (label || "").trim();
+    if (isDmx) {
+      onSave({
+        id: receiverId,
+        kind: RECEIVER_KIND_DMX,
+        ...(trimmedLabel && { label: trimmedLabel }),
+        fixtures: isEdit ? entry.fixtures || [] : bringsIn,
+      });
+      return;
+    }
     const cueCount = parseInt(cues, 10);
     if (!SHOW_RECEIVER_CUE_OPTIONS.includes(cueCount)) {
       setError("Cue count must be a multiple of 8 between 8 and 64.");
@@ -295,7 +329,6 @@ export default function ShowReceiverModal({
       kind: RECEIVER_KIND_NATIVE,
       cues: cueCount,
     };
-    const trimmedLabel = (label || "").trim();
     if (trimmedLabel) cleaned.label = trimmedLabel;
     onSave(cleaned);
   };
@@ -372,6 +405,10 @@ export default function ShowReceiverModal({
               cues={cues}
               onCuesChange={setCues}
               highestUsedCue={highestUsedCue}
+              isDmx={isDmx}
+              onDmxChange={setIsDmx}
+              fixtureCount={isEdit ? null : bringsIn.length}
+              skippedCount={isEdit ? 0 : (pickedFixtures?.length || 0) - bringsIn.length}
             />
             {!isEdit && (
               creatingNew ? (
@@ -382,6 +419,8 @@ export default function ShowReceiverModal({
                   onLabelChange={setNewLabel}
                   cues={newCues}
                   onCuesChange={setNewCues}
+                  isDmx={newDmx}
+                  onDmxChange={setNewDmx}
                   busy={createBusy}
                   error={createError}
                   onCreate={handleCreateReceiver}
@@ -445,6 +484,27 @@ function ReceiverKindTab({ active, onClick, label }) {
   );
 }
 
+// Which tab an entry belongs to. DMX receivers are native ones.
+const tabOf = (entry) =>
+  isBilusocnEntry(entry) ? RECEIVER_KIND_BILUSOCN : RECEIVER_KIND_NATIVE;
+
+function ReceiverTypeField({ isDmx, onChange, locked, hint }) {
+  return (
+    <Field label="Receiver type" hint={hint}>
+      <select
+        value={isDmx ? "dmx" : "cue"}
+        onChange={(e) => onChange(e.target.value === "dmx")}
+        className={cn(selectClass, locked && "opacity-70 cursor-not-allowed")}
+        disabled={locked}
+        title={locked ? "Fixed once the receiver is in the show. Remove it and add it again to change it." : undefined}
+      >
+        <option value="cue">Cue receiver</option>
+        <option value="dmx">DMX receiver</option>
+      </select>
+    </Field>
+  );
+}
+
 // Inline create-a-receiver card shown under the native picker in ADD mode.
 // Mints a logical receiver into the user's palette (cloud: builder_receivers;
 // device: the Receivers table) so it can immediately be picked above.
@@ -462,6 +522,8 @@ export function NewReceiverCard({
   onCreate,
   onCancel,
   cuesLockedHint,
+  isDmx = false,
+  onDmxChange,
 }) {
   return (
     <div className="flex flex-col gap-3 rounded-sm border border-border-subtle bg-surface-base/40 px-3 py-3">
@@ -498,7 +560,9 @@ export function NewReceiverCard({
         />
       </Field>
 
-      <Field label="Number of cues" hint={cuesLockedHint}>
+      {onDmxChange ? <ReceiverTypeField isDmx={isDmx} onChange={onDmxChange} /> : null}
+
+      {isDmx ? null : <Field label="Number of cues" hint={cuesLockedHint}>
         {cuesLockedHint ? (
           <input
             type="text"
@@ -519,7 +583,7 @@ export function NewReceiverCard({
             ))}
           </select>
         )}
-      </Field>
+      </Field>}
 
       {error ? (
         <div className="rounded-sm border border-danger/40 bg-danger-bg/60 px-3 py-2 text-xs text-danger-fg">
@@ -550,7 +614,16 @@ function NativeReceiverFields({
   cues,
   onCuesChange,
   highestUsedCue,
+  isDmx,
+  onDmxChange,
+  fixtureCount,
+  skippedCount,
 }) {
+  const dmxHint = !isDmx || fixtureCount == null ? undefined
+    : (fixtureCount
+        ? `Its ${fixtureCount === 1 ? "fixture" : `${fixtureCount} fixtures`} will be added to the show.`
+        : "It has no fixtures yet. Add them in the Target Grid.")
+      + (skippedCount > 0 ? ` ${skippedCount} more cannot be used because the device type is missing.` : "");
   return (
     <>
       {noReceiversAvailable ? (
@@ -599,7 +672,9 @@ function NativeReceiverFields({
         />
       </Field>
 
-      <Field
+      <ReceiverTypeField isDmx={isDmx} onChange={onDmxChange} locked={isEdit} hint={dmxHint} />
+
+      {isDmx ? null : <Field
         label="Number of cues"
         hint={
           isEdit && highestUsedCue > 0
@@ -618,7 +693,7 @@ function NativeReceiverFields({
             </option>
           ))}
         </select>
-      </Field>
+      </Field>}
     </>
   );
 }

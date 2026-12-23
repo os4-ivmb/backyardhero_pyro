@@ -33,9 +33,11 @@ const { logger } = logmod;
 const { isWin, resources, userDirs } = require('./paths');
 const { Supervisor } = require('./supervisor');
 const { detectDonglePort } = require('./serial');
-const { initAutoUpdates, confirmStartup } = require('./updater');
+const { initAutoUpdates, confirmStartup, cancelInstallOnQuit } = require('./updater');
 const { syncBaseConfig } = require('./config_sync');
-const { prepareUpgrade, writeHostVersion } = require('./upgrade');
+const { prepareUpgrade, readHostVersion, writeHostVersion, isBrokenPython } = require('./upgrade');
+const { checkBundle } = require('./bundlecheck');
+const { cleanPythonEnv } = require('./pyenv');
 const { readShowState, showActive } = require('./showstate');
 const { initPower } = require('./power');
 const { startHealthProbes, httpProbe } = require('./health');
@@ -43,6 +45,10 @@ const procutil = require('./procutil');
 
 const UI_PORT = 1776;
 const UI_URL = `http://127.0.0.1:${UI_PORT}/`;
+// This version's installer (file names from electron-builder).
+const INSTALLER_URL = 'https://backyard-hero.com/download/desktop/' + encodeURIComponent(
+  isWin ? `Backyard Hero Setup ${app.getVersion()}.exe` : `Backyard Hero-${app.getVersion()}-arm64.dmg`,
+);
 const WHOAMI_URL = `http://127.0.0.1:${UI_PORT}/api/whoami`;
 // TCP ports the services listen on (bridge 9000, flash server 9001, ws 8090,
 // Next 1776). Checked before start so a foreign listener is reported instead
@@ -140,7 +146,7 @@ function buildEnv(userPaths, runtimeCfg) {
   const augmentedPath = pathParts.join(pathSep);
 
   return {
-    ...process.env,
+    ...cleanPythonEnv(),
     PATH: augmentedPath,
     BYH_DATA_DIR: userPaths.dataDir,
     BYH_CONFIG_DIR: userPaths.configDir,
@@ -447,6 +453,25 @@ function dialogFor(opts) {
   return mainWindow && !mainWindow.isDestroyed() ? dialog.showMessageBox(mainWindow, opts) : dialog.showMessageBox(opts);
 }
 
+/** Part of the app is missing: explain, offer the installer, and quit. */
+async function reportIncompleteInstall(reason) {
+  logger.error(`incomplete install: ${reason}`);
+  const { response } = await dialogFor({
+    type: 'error',
+    buttons: ['Download installer', 'Quit'],
+    defaultId: 0,
+    cancelId: 1,
+    title: 'Installation incomplete',
+    message: `Backyard Hero v${app.getVersion()} did not finish installing.`,
+    detail:
+      'Some of its files are missing. This can happen if the computer is restarted during an update, or if security software removes files.\n\n' +
+      'Your shows and settings are stored separately and have not been changed. Download the installer again, run it, and wait for it to finish.',
+  });
+  if (response === 0) await shell.openExternal(INSTALLER_URL).catch((err) => logger.warn(`openExternal failed: ${err.message}`));
+  quitConfirmed = true;
+  app.quit();
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1400,
@@ -526,6 +551,7 @@ function createWindow() {
   mainWindow.on('session-end', () => {
     logger.warn('session-end: Windows is ending the session; stopping services');
     systemShutdown = true;
+    cancelInstallOnQuit();
     if (supervisor) supervisor.signalAll();
   });
 
@@ -756,6 +782,17 @@ async function main() {
   const stale = await supervisor.cleanupStale();
   if (stale.length) logger.warn(`killed leftover services from a previous run: pids ${stale.join(', ')}`);
 
+  // First start of this version: is everything there? An update that was cut
+  // short leaves an app that opens but cannot run its services.
+  if (app.isPackaged && readHostVersion(dirs.dataDir)?.version !== app.getVersion()) {
+    const bundle = await checkBundle(resources.root);
+    if (!bundle.ok) {
+      await reportIncompleteInstall(`${bundle.bad.length} of ${bundle.total} files missing or damaged: ${bundle.bad.slice(0, 20).join(', ')}`);
+      return;
+    }
+    logger.info(`install check: ${bundle.total} files present`);
+  }
+
   // Base config in step with this version (T13); DB backup on version change (T23).
   syncBaseConfig(dirs.configDir, resources.defaultConfig, {
     tag: (() => { try { return JSON.parse(fs.readFileSync(path.join(dirs.dataDir, 'host_version.json'), 'utf8')).version; } catch { return null; } })(),
@@ -783,6 +820,10 @@ async function main() {
       app.quit();
       return;
     }
+  }
+  if (upgrade.error && isBrokenPython(upgrade.error)) {
+    await reportIncompleteInstall(upgrade.error);
+    return;
   }
   if (upgrade.error) {
     dialog.showErrorBox('Database backup failed', upgrade.error + '\nStartup stopped to protect your data. Check free space and try again.');
@@ -849,6 +890,7 @@ async function main() {
   powerMonitor.on('shutdown', () => {
     logger.warn('system shutdown/logout: stopping services without waiting');
     systemShutdown = true;
+    cancelInstallOnQuit();
     supervisor.signalAll();
   });
 

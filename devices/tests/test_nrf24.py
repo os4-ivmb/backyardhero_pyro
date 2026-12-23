@@ -31,7 +31,9 @@ class FirmwareTests(unittest.TestCase):
         for path in ("os4_dongle/os4_dongle.ino", "byh_omni/omni_dongle.cpp"):
             with self.subTest(path=path):
                 source = (ROOT / path).read_text()
-                run("""
+                parser = ("#include \"" + str(ROOT / "byh_omni/omni_dmx_parse.h") + "\""
+                          if path.startswith("byh_omni/") else functions(source, "nextDecimal"))
+                run(parser + """
 #include <string>
 using String = std::string;
 enum { SHOW_LOADN, SHOW_LOADN_MAX_CUES=6 };
@@ -41,7 +43,7 @@ struct QueuedCommand {
   uint8_t showload_position_1, showload_position_2;
   struct Cue {uint32_t time; uint8_t position;} loadn_cues[6];
 };
-""" + functions(source, "nextDecimal parseRepeat parseManualPosition parseShowLoad parseShowLoadN") + """
+""" + functions(source, "parseRepeat parseManualPosition parseShowLoad parseShowLoadN") + """
 int main() {
   QueuedCommand q{};
   for (auto bad : {"", "-1", "128", "256", "4294967296", "0x10", "abc", "0 256", "0 1 2"})
@@ -146,6 +148,7 @@ struct ReceiverOtaStatusMessage {uint8_t type, chunk, data[9];};
 const uint32_t ACK_PAYLOAD_REFRESH_MS = 250;
 uint8_t sample, flags, chunk;
 uint8_t currentStateFlags() {return flags;}
+bool dmxStatusChanged() {return false;}
 void buildStatus(ReceiverStatusMessage* m) {*m = {10, sample, flags};}
 void buildConfigResponse(ReceiverConfigResponseMessage* m) {*m = {19};}
 void buildConfigExt(ReceiverConfigExt* m) {*m = {};}
@@ -331,6 +334,8 @@ int main() {
                 limits = "\n".join(re.findall(r"^#define OTA_\w+_MS .+", source, re.M))
                 # omni v53: STOP switches off cues that are already firing.
                 limits += "\n#include <cstring>\n#define STOP_ENDS_PULSES %d" % (name == "byh_omni")
+                if name == "os4_receiver":
+                    limits += "\n#include \"%s\"\nControlCues controlCues;" % (ROOT / name / "control_cues.h")
                 run(limits + """
 #define DBG_PRINTLN(...)
 #define OTA_LOG(...)
@@ -344,6 +349,12 @@ bool isPlaying, isPaused, startReady, loadComplete;
 uint64_t showStartTime, showPauseTimeAcc, timePaused;
 int currentShowId, expectedTargets, beatFlashCount;
 void resetSystem() {}
+bool isDmxReceiver() {return false;}
+void syncDmxShow(bool) {assert(false);}
+namespace omni_dmx {
+  void reset() {assert(false);}
+  void stop() {assert(false);}
+}
 void refreshFiring() {++refreshes;}
 enum {GENERIC_PLAY, GENERIC_PAUSE, GENERIC_STOP, GENERIC_RESET};
 struct GenericMessage {uint8_t type;};

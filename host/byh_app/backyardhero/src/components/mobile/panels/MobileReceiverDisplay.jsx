@@ -11,6 +11,9 @@ import { FaCircleQuestion, FaTriangleExclamation } from "react-icons/fa6";
 import useAppStore from "@/store/useAppStore";
 import { Card, Button, Badge, Section, cn } from "@/design";
 import ReceiverCueGrid from "@/components/receivers/ReceiverCueGrid";
+import FixtureCheck from "@/components/dmx/FixtureCheck";
+import ReceiverLightsCard from "@/components/dmx/ReceiverLightsCard";
+import { isDmxEntry } from "@/util/dmx";
 import { isPollableReceiver } from "@/util/receivers";
 import { SHOW_RECEIVER_STATUS } from "@/util/showReceivers";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
@@ -29,6 +32,7 @@ import useShowReceiverVerification from "@/util/useShowReceiverVerification";
 //   * Tap "Fetch cfg" to refresh receiver-reported config.
 //   * Show-verification banner with the same wording as the desktop one.
 //
+// A DMX receiver's lights can be edited here, since they are addressed on site.
 // Edit mode (label / cue-count / force-zones / add-receiver) is desk
 // work; not duplicated here.
 // ---------------------------------------------------------------------------
@@ -178,7 +182,11 @@ function MobileReceiverCard({
         </div>
       ) : null}
 
-      {cues.length > 0 ? (
+      {isEnabled && !isBilusocn ? (
+        <ReceiverLightsCard id={rcvName} label={receiverLabel || receiver.label || rcvName} receiver={receiver} online={isOnline} />
+      ) : null}
+
+      {cues.length > 0 && !receiver.fixtures ? (
         <div>
           <div className="flex items-center justify-between mb-1.5">
             <span className="eyebrow">
@@ -194,6 +202,7 @@ function MobileReceiverCard({
             cues={cues}
             continuity={receiver.status?.continuity}
             itemsByTarget={showMapping?.[firstZone]}
+            zone={firstZone}
             mobile
           />
         </div>
@@ -238,7 +247,7 @@ function ErrorReceiverCard({ entry, kind }) {
         <div className="text-sm text-danger-fg/90 mt-0.5">{message}</div>
         <div className="text-xs text-fg-muted mt-1">{hint}</div>
         <div className="text-2xs text-fg-muted mt-1 num">
-          Show expects {entry.cues} cue{entry.cues === 1 ? "" : "s"}.
+          {isDmxEntry(entry) ? "The show uses it for lights." : `Show expects ${entry.cues} cue${entry.cues === 1 ? "" : "s"}.`}
         </div>
       </div>
     </Card>
@@ -247,7 +256,7 @@ function ErrorReceiverCard({ entry, kind }) {
 
 export default function MobileReceiverDisplay({ setCurrentTab }) {
   const {
-    stagedShow, systemConfig,
+    stagedShow, systemConfig, saveConsoleSettings,
     receivers: dbReceivers, fetchReceivers,
     retryReceiver, fetchReceiverConfig,
   } = useAppStore();
@@ -283,6 +292,7 @@ export default function MobileReceiverDisplay({ setCurrentTab }) {
         ...def,
         status: liveRow.status,
         drift: liveRow.drift,
+        dmx: liveRow.dmx,
         cues: def.cues,
         enabled: def.enabled,
       };
@@ -401,6 +411,16 @@ export default function MobileReceiverDisplay({ setCurrentTab }) {
           >
             View show loadout
           </Button>
+        ) : null}
+
+        {verification.hasStagedShow ? (
+          <FixtureCheck
+            className="mt-2"
+            results={verification.results}
+            onChangeShow={(id, fixtures) => saveConsoleSettings(stagedShow.id, {
+              showReceivers: stagedShow.showReceivers.map((e) => (e.id === id ? { ...e, fixtures } : e)),
+            })}
+          />
         ) : null}
 
         {/* Show-verification: render whichever shape each entry is in. */}

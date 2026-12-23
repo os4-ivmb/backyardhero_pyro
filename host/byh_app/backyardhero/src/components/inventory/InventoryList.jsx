@@ -23,8 +23,11 @@ import ShotProfileModal from "./ShotProfileModal";
 import LiftDelayModal from "./LiftDelayModal";
 import ShellPackEditor from "./ShellPackEditor";
 import ImportCatalogModal from "./ImportCatalogModal";
+import DeviceTypeList from "@/components/dmx/DeviceTypeList";
 
 const TAB_KEYS = Object.keys(TAB_CONFIG);
+// Lights are not consumed, so the DMX tab lists device types instead of items.
+export const DMX_TAB = "dmx";
 // Shells and fuses stay visible at zero quantity: shells are tracked per pack
 // and fuse quantity isn't a per-use count.
 const ALWAYS_SHOWN_TYPES = new Set(["AERIAL_SHELL", "FUSE"]);
@@ -58,6 +61,9 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
   const [sortDirection, setSortDirection] = useState("asc");
   const [firingProfiles, setFiringProfiles] = useState({});
   const profileRevision = useAppStore(s => s.shotProfileRevision);
+  const dmxTypeCount = useAppStore((s) => Object.keys(s.dmxTypes || {}).length);
+  const fetchDmxTypes = useAppStore((s) => s.fetchDmxTypes);
+  useEffect(() => { fetchDmxTypes(); }, [fetchDmxTypes]);
   const [profileItem, setProfileItem] = useState(null);
   const [liftDelayItem, setLiftDelayItem] = useState(null);
   const [shellPackItem, setShellPackItem] = useState(null);
@@ -118,7 +124,7 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
   }, [visibleInventory]);
 
   const filtered = useMemo(() => {
-    const allowed = new Set(TAB_CONFIG[activeTab].types);
+    const allowed = new Set(TAB_CONFIG[activeTab]?.types);
     return sorted.filter((it) => allowed.has(it.type));
   }, [sorted, activeTab]);
 
@@ -359,13 +365,14 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
     },
   };
 
-  const activeColumns = TAB_CONFIG[activeTab].columns;
+  const isDmx = activeTab === DMX_TAB;
+  const activeColumns = TAB_CONFIG[activeTab]?.columns;
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div role="tablist" className="flex max-w-full items-center overflow-x-auto overflow-y-hidden border-b border-border-subtle">
-          {TAB_KEYS.map((key) => {
+          {[...TAB_KEYS, DMX_TAB].map((key) => {
             const active = activeTab === key;
             return (
               <button
@@ -380,18 +387,18 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
                     : "text-fg-muted border-transparent hover:text-fg-secondary"
                 )}
               >
-                {TAB_CONFIG[key].label}
+                {TAB_CONFIG[key]?.label ?? "DMX"}
                 <span className={cn(
                   "rounded-sm px-1.5 text-2xs num",
                   active ? "bg-accent-muted text-accent-fg" : "bg-surface-3 text-fg-muted"
                 )}>
-                  {tabCounts[key] || 0}
+                  {(key === DMX_TAB ? dmxTypeCount : tabCounts[key]) || 0}
                 </span>
               </button>
             );
           })}
         </div>
-        <div className="flex items-center gap-3">
+        <div className={cn("flex items-center gap-3", isDmx && "hidden")}>
           <label
             className="inline-flex items-center gap-1.5 text-sm text-fg-secondary cursor-pointer select-none"
             title="Hide items with 0 quantity. Shells and fuses are always shown."
@@ -409,6 +416,7 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
         </div>
       </div>
 
+      {isDmx ? <DeviceTypeList /> : <>
       {/* Tools — collapsible. Subordinate to the main table; doesn't compete. */}
       <Card padding="none" tone="neutral">
         <button
@@ -563,6 +571,7 @@ export default function InventoryList({ inventory, setActiveItem, refreshInvento
           {totalValue.toLocaleString("en-US", { style: "currency", currency: "USD" })}
         </span>
       </p>
+      </>}
 
       <ShotProfileModal
         isVisible={!!profileItem}

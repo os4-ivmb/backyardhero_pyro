@@ -1,3 +1,4 @@
+import { cueNumber } from "@/util/control";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 
 import useAppStore from "@/store/useAppStore";
@@ -18,6 +19,7 @@ import { isPollableReceiver } from "@/util/receivers";
 import { parseAudioField, totalShowAudioDuration } from "@/utils/audioTracks";
 import { isManualSequenceShow, showConfigOf } from "@/util/showConfig";
 import { applySegmentToCue } from "@/util/segments";
+import { fixtureIndex, lightReceiverIds } from "@/util/dmx";
 
 // ---------------------------------------------------------------------------
 // ConsolePanel — the operational console (replaces homepanel/StatusPanel.jsx).
@@ -89,15 +91,17 @@ export default function ConsolePanel() {
   // "All receivers online" gates the Load action's warning chip. It only
   // considers pollable receivers -- TX-only units (bilusocn) can never
   // report status back, so we don't block on them.
+  const lights = useMemo(() => fixtureIndex(stagedShow?.showReceivers), [stagedShow?.showReceivers]);
+
   const allReceiversOnline = useMemo(() => {
     if (!stagedShow || !stagedShow.items) return true;
     const receivers = stateData.fw_state?.receivers || systemConfig?.receivers || {};
-    const showReceivers = new Set();
+    const showReceivers = new Set(lightReceiverIds(stagedShow));
     stagedShow.items.forEach((item) => {
-      if (!item.zone || !item.target) return;
+      if (!item.zone || !cueNumber(item)) return;
       Object.entries(receivers).forEach(([k, r]) => {
         if (!isPollableReceiver(r)) return;
-        if (r.cues?.[item.zone]?.includes(item.target)) showReceivers.add(k);
+        if (r.cues?.[item.zone]?.includes(cueNumber(item))) showReceivers.add(k);
       });
     });
     let allOnline = true;
@@ -401,6 +405,7 @@ export default function ConsolePanel() {
           inventory={inventory}
           firingProfiles={profiles}
           items={stagedShow.items}
+          lights={lights}
           setTimeCursor={setTimeCursor}
           timeCursor={timeCursor}
           readOnly

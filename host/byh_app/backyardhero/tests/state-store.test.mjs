@@ -43,3 +43,12 @@ test('configuration and status change together and local edits do not renew netw
   store.getState().setStateData({fw_state: {}});
   assert.equal(store.getState().clientRxAt, 0);
 });
+
+test('DMX status is live and joins the static receiver config', () => {
+  const send = useStateAppStore.getState().handleSocketMessage;
+  const fixtures = [{ id: 'f1' }];
+  send({ _rcfg: { a: { label: 'Lights', fixtures } }, rev: 'D' });
+  send({ fw_state: { receivers_rev: 'D', receivers: { a: { dmx: { state: 2, at: 5 } } } } });
+  assert.deepEqual(useStateAppStore.getState().stateData.fw_state.receivers.a,
+    { label: 'Lights', fixtures, dmx: { state: 2, at: 5 } });
+});

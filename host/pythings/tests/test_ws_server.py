@@ -20,6 +20,8 @@ def test_receiver_split_and_revision(modules):
     assert live == {'a': {'status': {'lmt': 1}, 'drift': 3}}
     fw['receivers']['a']['status']['lmt'] = 2
     assert ws._split_receivers(fw)[2] == rev
+    fw['receivers']['a']['dmx'] = {'state': 2, 'at': 5}
+    assert ws._split_receivers(fw)[1:] == ({'a': {'status': {'lmt': 2}, 'drift': 3, 'dmx': {'state': 2, 'at': 5}}}, rev)
     fw['receivers']['a']['label'] = 'B'
     assert ws._split_receivers(fw)[2] != rev
 

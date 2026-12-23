@@ -293,6 +293,13 @@
 //   radio exchange. Status tick carries `trc`. RAM only; no wire change.
 // v38: Identify the product and version in the app descriptor.
 // v39: Recover a stalled USB link without losing the receiver OTA session.
+// v40: 2026-12-22 - Control cues (docs/CONTROL_CUES_FIRMWARE_SPEC.md): a cue
+//   output held on, or switched on and off, to drive a relay. Host lines
+//   `ctrlbegin`, `ctrldata` and `ctrlset`, sent as CTRL_LOAD (30) and CTRL_SET
+//   (31). Advertised as `caps` bit 0x400. The receiver's second capability
+//   byte comes from its config response extension, as on byh_omni v45+, and
+//   goes to the host as `rc2`. A stop, unicast or broadcast, drops queued
+//   control commands.
 #include "firmware_version.h"
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
@@ -341,7 +348,10 @@ enum MessageType {
   RECEIVER_CONFIG_RESPONSE = 19,  // receiver -> dongle (in ACK payload)
   BCAST_CONTROL            = 20,  // T27: dongle -> every receiver, no ACK
   // 21 / 22 are taken by SX1280 OTA (OTA_DATA2 / OTA_QUERY) on byh_omni.
-  BEAT_FLASH               = 23   // beat sync flash schedule (see the receiver)
+  BEAT_FLASH               = 23,  // beat sync flash schedule (see the receiver)
+  // 24..29 are DMX on byh_omni.
+  CTRL_LOAD                = 30,  // v40: load a show's control events
+  CTRL_SET                 = 31   // v40: switch one control cue by hand
 };
 
 // Bit flags for ReceiverConfigSetMessage.flags. flags == 0 is a pure
@@ -435,6 +445,39 @@ struct BeatFlashMessage {
 
 static_assert(sizeof(BeatFlashMessage) == 10, "beat flash wire layout changed");
 
+// v40: control cues. Same layouts as os4_receiver/control_cues.h.
+#define CTRL_LOAD_BEGIN 0
+#define CTRL_LOAD_DATA  1
+#define CTRL_MAX_EVENTS 255
+#define CTRL_EVENT_BYTES 13
+#define CTRL_EVENTS_PER_FRAME 2
+#define CTRL_MIN_PHASE_MS 10
+#define CTRL_ALL 0xFF
+
+struct CtrlLoadBegin {
+  uint8_t  type, op;     // CTRL_LOAD, CTRL_LOAD_BEGIN
+  uint16_t showId;
+  uint8_t  numCues;      // cues to fire, may be 0
+  uint8_t  numEvents;
+  uint32_t crc32;        // of all events in order
+} __attribute__((packed));
+
+struct CtrlLoadData {    // followed by 1 or 2 events, CTRL_EVENT_BYTES each
+  uint8_t type, op;      // CTRL_LOAD, CTRL_LOAD_DATA
+  uint8_t tag;           // low byte of the load's crc32
+  uint8_t first;         // index of the first event here
+} __attribute__((packed));
+
+struct CtrlSet {
+  uint8_t  type, position;   // CTRL_ALL with onMs 0 = everything off
+  uint16_t onMs, offMs;      // onMs 0 = off, offMs 0 = sustained
+  uint16_t holdMs;
+} __attribute__((packed));
+
+#define CTRL_FRAME_MAX (sizeof(CtrlLoadData) + CTRL_EVENTS_PER_FRAME * CTRL_EVENT_BYTES)
+static_assert(sizeof(CtrlLoadBegin) == 10 && sizeof(CtrlSet) == 8 && CTRL_FRAME_MAX == 30,
+              "control cue wire layout changed");
+
 // Status piggybacks in the auto-ACK from receiver -> master.
 // Must stay <= 32 bytes (nRF24 max payload). Currently 31 bytes packed.
 struct ReceiverStatusMessage {
@@ -456,11 +499,15 @@ struct ReceiverStatusMessage {
 #define LEGACY_RECEIVER_STATUS_SIZE 31
 #define STATE_FLAG_PLAYING 0x01
 #define STATE_FLAG_PAUSED  0x02
+#define STATE_FLAG_CTRL    0x40   // v40: a control action is running
 // ReceiverConfigResponseMessage.reserved[3] capability bits (T12).
 #define RX_CAP_STATUS_FLAGS 0x01
 #define RX_CAP_TIMED_PAUSE  0x02
 #define RX_CAP_RF_CONFIG    0x04   // reserved[4] channel, reserved[5] system ID
 #define RX_CAP_RADIO_POWER  0x40   // settable TX power / RX gain; reserved[2] / [7] (byh_omni v44+)
+#define RX_CAP_CONFIG_EXT   0x80   // ReceiverConfigExt follows the config response
+// ReceiverConfigExt.reserved[0] capability bits, `rc2` to the host.
+#define RX_CAP2_CONTROL     0x02   // control cues
 static_assert(sizeof(ReceiverStatusMessage) == 32, "receiver status wire layout changed");
 
 // dongle -> receiver: fetch config (and optionally apply settings).
@@ -502,6 +549,19 @@ struct ReceiverConfigResponseMessage {
 } __attribute__((packed));
 
 static_assert(sizeof(ReceiverConfigResponseMessage) == 17, "config response wire layout changed");
+
+// v40: appended to the config response with RX_CAP_CONFIG_EXT. Same layout as
+// byh_omni/omni_proto_ext.h; all but `reserved` describe an SX1280 link.
+struct ReceiverConfigExt {
+  uint8_t ver;                // 1
+  int8_t  powerCapDbm;
+  uint8_t profile;
+  uint8_t backupChannel;
+  uint8_t rfConfigGen;
+  uint8_t rfPendingGen;
+  uint8_t reserved[2];        // reserved[0] = RX_CAP2_*
+} __attribute__((packed));
+static_assert(sizeof(ReceiverConfigExt) == 8, "config extension layout changed");
 
 // ---------------------------------------------------------------------------
 // OTA flash protocol -- mirrors os4_receiver.ino. See FW_VERSION v10 notes.
@@ -587,6 +647,7 @@ struct ReceiverInfo {
   // capability bits from its config response (RX_CAP_*).
   uint8_t stateFlags;
   uint8_t caps;
+  uint8_t caps2;       // v40: RX_CAP2_*, 0 without a config extension
   // T26: the receiver's stored RF channel / system ID (valid with
   // RX_CAP_RF_CONFIG). It answered us, so they match ours today; reported so
   // the host can show and persist them.
@@ -718,9 +779,13 @@ struct QueuedCommand {
   uint16_t showstart_showId;
   uint8_t repeat_count;
 
-  // For SHOW_LOADN
+  // For SHOW_LOADN, and the ready-made frame of CTRL_LOAD / CTRL_SET.
   uint8_t loadn_count;
-  ShowLoadNCue loadn_cues[SHOW_LOADN_MAX_CUES];
+  uint8_t ctrl_len;
+  union {
+    ShowLoadNCue loadn_cues[SHOW_LOADN_MAX_CUES];
+    uint8_t ctrl_frame[CTRL_FRAME_MAX];
+  };
 
   // For RECEIVER_CONFIG_QUERY (FW v16+). cfg_flags is the bitset that
   // gates which trailing fields actually get applied on the receiver;
@@ -1026,6 +1091,7 @@ static inline void radioEnterRx() { radio.startListening(); radioListening = tru
 #define DONGLE_CAPS_BCAST       0x04   // `bcast <op> <showId> <at>` (T27)
 #define DONGLE_CAPS_BEAT_FLASH  0x10   // `beatflash IDENT <showId> <firstMs> <intervalMs> <count> <rep>`
 #define DONGLE_CAPS_RADIO_POWER 0x20   // v36: JSON rf_pwr / rf_rxg, `rxcfg ... txp / rxg`; status pwr / pcap / rxg
+#define DONGLE_CAPS_CTRL        0x400  // v40: `ctrlbegin`, `ctrldata`, `ctrlset`; rxcfg / status rc2
 uint16_t pendingSeq = 0;
 uint8_t  cmdResult = CMD_HANDLED;
 
@@ -1052,9 +1118,10 @@ void enqueueCommand(const QueuedCommand& cmd) {
 }
 
 // STOP, PAUSE and MANUAL_FIRE jump the queue (enqueuePriorityCommand) and
-// are never evicted to make room for another command.
+// are never evicted to make room for another command. CTRL_SET follows them
+// (enqueueControlSet).
 static inline bool isPriorityType(uint8_t t) {
-  return t == MANUAL_FIRE || t == GENERIC_STOP || t == GENERIC_PAUSE;
+  return t == MANUAL_FIRE || t == GENERIC_STOP || t == GENERIC_PAUSE || t == CTRL_SET;
 }
 
 // Queue full: make room for a priority command by dropping the newest
@@ -1097,6 +1164,27 @@ void enqueuePriorityCommand(const QueuedCommand& cmd) {
   }
   cmdQueueHead = (cmdQueueHead - 1 + MAX_COMMANDS_IN_QUEUE) % MAX_COMMANDS_IN_QUEUE;
   commandBuffer[cmdQueueHead] = cmd;
+  cmdQueueCount++;
+}
+
+// CTRL_SET goes ahead of ordinary commands but behind the priority ones
+// already waiting (they are always together at the head), so an "off" can't
+// pass an earlier "on" for the same cue.
+void enqueueControlSet(const QueuedCommand& cmd) {
+  if (isQueueFull() && !evictNewestNonPriority()) {
+    Serial.println(F("ERR: Command queue full. Priority command dropped."));
+    emitCmdResult(cmd.seq, CMD_DROPPED);
+    return;
+  }
+  cmdQueueHead = (cmdQueueHead - 1 + MAX_COMMANDS_IN_QUEUE) % MAX_COMMANDS_IN_QUEUE;
+  int slot = cmdQueueHead;
+  for (int k = 0; k < cmdQueueCount; k++) {
+    int next = (slot + 1) % MAX_COMMANDS_IN_QUEUE;
+    if (!isPriorityType(commandBuffer[next].messageType)) break;
+    commandBuffer[slot] = commandBuffer[next];
+    slot = next;
+  }
+  commandBuffer[slot] = cmd;
   cmdQueueCount++;
 }
 
@@ -1497,6 +1585,7 @@ ReceiverInfo* getReceiverByIdent(const String &ident, bool createIfNotExist) {
     r.successCount = 0;
     r.stateFlags = 0;
     r.caps = 0;
+    r.caps2 = 0;
     traceResetCounters(&r);
     r.consecutiveFailures = 0;
     r.pollMisses = 0;
@@ -1808,6 +1897,7 @@ void emitRxCfg(const ReceiverInfo* r) {
   d["ca"]   = r->cuesAvailable;
   d["fd"]   = r->fireDurationMs;
   d["rc"]   = r->caps;
+  d["rc2"]  = r->caps2;
   if (r->caps & RX_CAP_RF_CONFIG) {
     d["ch"]  = r->rxRfChannel;
     d["sid"] = r->rxRfSystemId;
@@ -1855,6 +1945,12 @@ ReceiverInfo* ingestConfigResponse(const uint8_t* buf, uint8_t len, uint64_t now
   r->boardVersion      = cr->boardVersion;
   r->boardType         = cr->reserved[1];
   r->caps              = cr->reserved[3];
+  r->caps2             = 0;
+  if ((r->caps & RX_CAP_CONFIG_EXT) &&
+      len >= sizeof(ReceiverConfigResponseMessage) + sizeof(ReceiverConfigExt)) {
+    const ReceiverConfigExt* ext = (const ReceiverConfigExt*)(cr + 1);
+    if (ext->ver >= 1) r->caps2 = ext->reserved[0];
+  }
   r->rxRfChannel       = cr->reserved[4];
   r->rxRfSystemId      = cr->reserved[5];
   r->rxTxPowerDbm      = (int8_t)cr->reserved[2];
@@ -2401,6 +2497,66 @@ bool parseShowLoadN(const String& argsAfterIdent, QueuedCommand& qc) {
   return parseRepeat(cursor, qc);
 }
 
+// v40 control cue lines, parsed into the frame that goes on the air.
+//   ctrlbegin IDENT <showId> <numCues> <numEvents> <crc32>
+//   ctrldata  IDENT <tag> <first> <hex>      1 or 2 events, 26 digits each
+//   ctrlset   IDENT <position> <onMs> <offMs> <holdMs>
+bool parseCtrlBegin(const char* cursor, QueuedCommand& qc) {
+  uint32_t showId, cues, events, crc;
+  if (!nextDecimal(cursor, UINT16_MAX, showId) || !nextDecimal(cursor, 128, cues) ||
+      !nextDecimal(cursor, CTRL_MAX_EVENTS, events) || !events ||
+      !nextDecimal(cursor, UINT32_MAX, crc) || *cursor) return false;
+  CtrlLoadBegin m = { (uint8_t)CTRL_LOAD, CTRL_LOAD_BEGIN, (uint16_t)showId,
+                      (uint8_t)cues, (uint8_t)events, crc };
+  qc.messageType = CTRL_LOAD;
+  qc.ctrl_len = sizeof(m);
+  memcpy(qc.ctrl_frame, &m, sizeof(m));
+  return true;
+}
+
+// Hex helpers. We use raw 0..9a..fA..F in the wire protocol so a
+// `flash_data` line is one printable token after the chunk index.
+inline int hexNyb(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+bool parseCtrlData(const char* cursor, QueuedCommand& qc) {
+  uint32_t tag, first;
+  if (!nextDecimal(cursor, UINT8_MAX, tag) ||
+      !nextDecimal(cursor, CTRL_MAX_EVENTS - 1, first)) return false;
+  size_t digits = strlen(cursor);
+  if (digits != CTRL_EVENT_BYTES * 2 && digits != CTRL_EVENT_BYTES * 4) return false;
+  if (first + digits / (CTRL_EVENT_BYTES * 2) > CTRL_MAX_EVENTS) return false;
+  CtrlLoadData m = { (uint8_t)CTRL_LOAD, CTRL_LOAD_DATA, (uint8_t)tag, (uint8_t)first };
+  memcpy(qc.ctrl_frame, &m, sizeof(m));
+  for (size_t i = 0; i < digits / 2; i++) {
+    int hi = hexNyb(cursor[i * 2]), lo = hexNyb(cursor[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return false;
+    qc.ctrl_frame[sizeof(m) + i] = (uint8_t)((hi << 4) | lo);
+  }
+  qc.messageType = CTRL_LOAD;
+  qc.ctrl_len = sizeof(m) + digits / 2;
+  return true;
+}
+
+bool parseCtrlSet(const char* cursor, QueuedCommand& qc) {
+  uint32_t pos, onMs, offMs, holdMs;
+  if (!nextDecimal(cursor, CTRL_ALL, pos) || !nextDecimal(cursor, UINT16_MAX, onMs) ||
+      !nextDecimal(cursor, UINT16_MAX, offMs) || !nextDecimal(cursor, UINT16_MAX, holdMs) ||
+      *cursor) return false;
+  if (pos > 127 && (pos != CTRL_ALL || onMs)) return false;
+  if (onMs && (onMs < CTRL_MIN_PHASE_MS || (offMs && offMs < CTRL_MIN_PHASE_MS) || !holdMs)) return false;
+  CtrlSet m = { (uint8_t)CTRL_SET, (uint8_t)pos, (uint16_t)onMs, (uint16_t)offMs, (uint16_t)holdMs };
+  qc.messageType = CTRL_SET;
+  qc.ctrl_len = sizeof(m);
+  memcpy(qc.ctrl_frame, &m, sizeof(m));
+  qc.repeat_count = 2;   // repeating it is harmless
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // OTA flash mode driver.
 // ---------------------------------------------------------------------------
@@ -2412,15 +2568,6 @@ rf24_datarate_e otaWireRate(uint8_t b) {
   if (b == 1) return RF24_1MBPS;
   if (b == 2) return RF24_2MBPS;
   return RF24_250KBPS;
-}
-
-// Hex helpers. We use raw 0..9a..fA..F in the wire protocol so a
-// `flash_data` line is one printable token after the chunk index.
-inline int hexNyb(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-  return -1;
 }
 
 // Parse 2*N hex characters from `s` into `out`. Returns the number of
@@ -3518,7 +3665,16 @@ void processSerialCommandBody(String inStr) {
     if (otaActive) { cmdResult = CMD_REJECTED; Serial.println(F("CV BUSY OTA")); return; }
     unsigned op = 0, showId = 0;
     unsigned long long at = 0;
-    if (sscanf(args.c_str(), "%u %u %llu", &op, &showId, &at) < 2 ||
+    int fields = sscanf(args.c_str(), "%u %u %llu", &op, &showId, &at);
+    if (fields >= 2 && op == 1) {
+      // Nothing still queued may turn a control cue back on after the stop.
+      for (uint8_t i = 0; i < numReceivers; i++) {
+        if (showId == 0 || receivers[i].showId == showId) {
+          scrubQueueForNodeTypes(receivers[i].nodeID, TYPE_BIT(CTRL_LOAD) | TYPE_BIT(CTRL_SET));
+        }
+      }
+    }
+    if (fields < 2 ||
         !sendBroadcastControl((uint8_t)op, (uint16_t)showId, (uint64_t)at)) {
       cmdResult = CMD_REJECTED;
       Serial.println(F("CV bcast"));
@@ -3710,6 +3866,19 @@ void processSerialCommandBody(String inStr) {
     qc.beat_intervalMs = (uint16_t)intervalMs;
     qc.beat_count = (uint8_t)count;
     qc.repeat_count = rep > 0 ? (uint8_t)(rep > 10 ? 10 : rep) : 1;
+  } else if (cmdStr == "ctrlbegin" || cmdStr == "ctrldata" || cmdStr == "ctrlset") {
+    if (!(rinfo->caps2 & RX_CAP2_CONTROL)) {
+      cmdResult = CMD_REJECTED; Serial.print(F("CV NOCTRL ")); Serial.println(ident);
+      return;
+    }
+    const char* params = paramsStr.c_str();
+    bool parsed = cmdStr == "ctrlbegin" ? parseCtrlBegin(params, qc)
+                : cmdStr == "ctrldata"  ? parseCtrlData(params, qc)
+                                        : parseCtrlSet(params, qc);
+    if (!parsed) {
+      cmdResult = CMD_REJECTED; Serial.print(F("CV ")); Serial.println(cmdStr);
+      return;
+    }
   } else if (cmdStr == "rxcfg") {
     // FW v16: receiver config query/set. Grammar:
     //   rxcfg IDENT                  (pure fetch)
@@ -3798,17 +3967,19 @@ void processSerialCommandBody(String inStr) {
     pendingSeq = 0;
     if (qc.messageType == GENERIC_STOP) {
       // Anything queued for this node that would re-arm or restart it after
-      // the stop goes: PLAY, PAUSE, SHOW_START and load frames.
+      // the stop goes: PLAY, PAUSE, SHOW_START, load frames and control cues.
       scrubQueueForNodeTypes(targetNodeID,
           TYPE_BIT(GENERIC_PLAY) | TYPE_BIT(GENERIC_PAUSE) |
           TYPE_BIT(SHOW_START) | TYPE_BIT(START_LOAD) |
-          TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH));
+          TYPE_BIT(SHOW_LOAD) | TYPE_BIT(SHOW_LOADN) | TYPE_BIT(BEAT_FLASH) |
+          TYPE_BIT(CTRL_LOAD) | TYPE_BIT(CTRL_SET));
     } else if (qc.messageType == GENERIC_PAUSE) {
       // PAUSE jumps the queue, so an older queued PLAY would otherwise run
       // after it and undo the pause.
       scrubQueueForNodeTypes(targetNodeID, TYPE_BIT(GENERIC_PLAY));
     }
-    if (isPriorityType(qc.messageType)) enqueuePriorityCommand(qc);
+    if (qc.messageType == CTRL_SET) enqueueControlSet(qc);
+    else if (isPriorityType(qc.messageType)) enqueuePriorityCommand(qc);
     else enqueueCommand(qc);
     if (debugMode > 0) {
       Serial.print(F("C+ Q (repeat=")); Serial.print(qc.repeat_count); Serial.println(F(")"));
@@ -3905,6 +4076,7 @@ static inline bool armsFollowUp(uint8_t t) {
     case START_LOAD: case SHOW_LOAD: case SHOW_LOADN: case SHOW_START:
     case GENERIC_PLAY: case GENERIC_STOP: case GENERIC_RESET: case GENERIC_PAUSE:
     case RESET_DVC: case RECEIVER_CONFIG_QUERY:
+    case CTRL_LOAD: case CTRL_SET:
       return true;
     default:
       return false;
@@ -3967,6 +4139,9 @@ void dispatchOneCommand(uint64_t now) {
       case BEAT_FLASH:
         ok = sendBeatFlash(cmd.targetNodeID, cmd.beat_showId, cmd.beat_firstMs,
                            cmd.beat_intervalMs, cmd.beat_count, now); break;
+      case CTRL_LOAD:
+      case CTRL_SET:
+        ok = sendCommandFrame(cmd.targetNodeID, cmd.ctrl_frame, cmd.ctrl_len, now); break;
       default:
         Serial.print(F("ERR: unknown cmd type=")); Serial.println(cmd.messageType);
         emitCmdResult(cmd.seq, CMD_NOT_DELIVERED);
@@ -4250,7 +4425,7 @@ void emitStatusTick(uint64_t now) {
   doc["off"] = countBackedOffReceivers();
   // Capability bits: bit 0 = `#<seq>` command acks (T14).
   doc["caps"] = DONGLE_CAPS_CMD_ACKS | DONGLE_CAPS_TIMED_PAUSE | DONGLE_CAPS_BCAST |
-                DONGLE_CAPS_BEAT_FLASH | DONGLE_CAPS_RADIO_POWER;
+                DONGLE_CAPS_BEAT_FLASH | DONGLE_CAPS_RADIO_POWER | DONGLE_CAPS_CTRL;
   // v36: radio power. pwr = TX dBm at the chip as applied, pcap = the most
   // this dongle allows, rxg = RX gain byte. rd = radio (0 nRF24), as byh_omni.
   doc["pwr"]  = nrfPowerAppliedDbm();
@@ -4298,6 +4473,7 @@ void emitStatusTick(uint64_t now) {
       ro["ca"]  = r.cuesAvailable;
       ro["fd"]  = r.fireDurationMs;
       ro["rc"]  = r.caps;
+      ro["rc2"] = r.caps2;
     }
 
     JsonArray ca = ro.createNestedArray("c");

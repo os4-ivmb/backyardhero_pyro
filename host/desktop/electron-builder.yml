@@ -26,6 +26,10 @@ files:
 
 asar: true
 
+# Runs the packaged Python once and lists the packaged files, so a broken
+# package fails the build and a half-finished install is detected at startup.
+afterPack: scripts/after-pack.cjs
+
 extraResources:
   - from: resources
     to: .

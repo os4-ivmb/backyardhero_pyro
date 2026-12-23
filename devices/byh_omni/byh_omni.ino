@@ -8,6 +8,7 @@
 #include "omni_hw.h"
 #include "omni_sx.h"
 #include "omni_version.h"
+#include "omni_dmx.h"
 #include "omni_dongle.h"
 #include "omni_radio_power.h"
 #include "omni_link.h"       // v53: backup channel, clock path delay
@@ -21,6 +22,8 @@
 //   * Receiver (default): full parity with os4_receiver.ino FW v30. The
 //     vNN / H# tags referenced in comments below are documented in that
 //     file's FW_VERSION history.
+//   * DMX receiver: a 470 ohm board identifier reserves the cue pins for
+//     UART1 and RS-485. Cue output-enable stays off for the whole boot.
 //   * Dongle: the host promoter (200k to ground on BOARD_CT) and an open
 //     sense line both select this role at DONGLE_SENSE_ADC_MIN or above.
 //     An unterminated cue chain also leaves the sense line open.
@@ -30,6 +33,13 @@
 //   * Hub dongle: dongle mode with the base expansion board's hub switch closed at
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
+//
+// v57: Detect up to 12 cue boards, with only the first eight addressable.
+//   DMX expansion. A stable 470 ohm board ID selects the DMX receiver
+//   with cue outputs inhibited. UART1 streams all 512 levels. Shows,
+//   manual fades, read-back faults and RDM use the same radio link as
+//   clock and playback controls. Host Omni advertises caps bit 0x200
+//   and reports dmxupd and dmxrdm separately from cue continuity.
 //
 // v56: A consistently grounded BOARD_CT selects a switchless USB base.
 //   Report switchless_base independently of the current board_sense_hint.
@@ -324,7 +334,8 @@ enum OmniRole : uint8_t {
   OMNI_ROLE_RECEIVER = 0,
   OMNI_ROLE_DONGLE,
   OMNI_ROLE_HUB_DONGLE,
-  OMNI_ROLE_SWITCHLESS_BASE
+  OMNI_ROLE_SWITCHLESS_BASE,
+  OMNI_ROLE_DMX_RECEIVER
 };
 OmniRole omniRole = OMNI_ROLE_RECEIVER;
 
@@ -395,7 +406,8 @@ const bool RECEIVER_USES_V1_CUES = false;
 // FIRE pulse width is now a runtime value (`fireDurationMs`) backed by NVS
 // instead of the old compile-time #define FIRE_MS_DURATION 1000 (receiver v22).
 
-int NUM_BOARDS = 1;
+uint8_t detectedBoards = 0;  // physical count for diagnostics and config
+int NUM_BOARDS = 1;         // usable count, with a one-board storage fallback
 int NUM_LEDS = (8 * NUM_BOARDS);
 bool noBoardsDetected = false;
 
@@ -711,7 +723,7 @@ struct ReceiverConfigResponseMessage {
   uint8_t  nodeID;            // low byte; legacy offset preserved
   uint8_t  fwVersion;         // FW_VERSION
   uint8_t  boardVersion;      // Runtime boardVersion loaded from NVS
-  uint8_t  numBoards;         // 0 if noBoardsDetected, else detected NUM_BOARDS
+  uint8_t  numBoards;         // physical count, 0..12
   uint8_t  noBoardsDetected;  // 0 or 1
   uint8_t  cuesAvailable;     // 0 if noBoardsDetected, else NUM_BOARDS * 8
   uint16_t fireDurationMs;    // currently-effective fire pulse width (ms)
@@ -767,7 +779,7 @@ uint8_t  otaPendingDataRate = 0;       // applied after we ACK OTA_BEGIN
 uint32_t otaStartedMs = 0;
 uint32_t otaProgressMs = 0;
 
-// Hold an accepted config reply through idle refreshes until the next
+// Hold an accepted config or RDM reply through idle refreshes until the next
 // unicast (normally the base's follow-up CLOCK_SYNC) or a radio reset.
 bool configResponsePending = false;
 // v47: RF trace, set with `TRACE <0|1|2>` on USB serial (RAM only; a
@@ -797,6 +809,14 @@ bool lastAckPayloadValid = false;
 RF24 radio;
 // v37: which radio this board has (from omniSelectHardware()).
 OmniRadioKind radioKind = OMNI_RADIO_NRF24;
+bool isDmxReceiver() {
+  return omniRole == OMNI_ROLE_DMX_RECEIVER;
+}
+
+bool isReceiverRole() {
+  return omniRole == OMNI_ROLE_RECEIVER || isDmxReceiver();
+}
+
 static inline bool isSx() { return radioKind == OMNI_RADIO_SX1280; }
 // v45 (T13) staged RF switch state; see serviceRfSwitch().
 uint8_t  rfGen = 0;
@@ -1239,7 +1259,12 @@ void serviceBeatFlash() {
 }
 
 void handleShowStart(ShowStartMessage* msg) {
+  if (isDmxReceiver()) omni_dmx::cancelRdm();
   if (msg->showId == currentShowId && loadComplete) {
+    if (isDmxReceiver() && showStartTime != msg->targetStartTime) {
+      showPauseTimeAcc = 0;
+      if (isPaused) timePaused = getSynchronizedTime();
+    }
     startReady = true;
     showStartTime = msg->targetStartTime;
     DBG_PRINT("Show Start confirmed. start=");
@@ -1249,10 +1274,33 @@ void handleShowStart(ShowStartMessage* msg) {
   }
 }
 
+// A new DMX load disarms the old timeline without changing the published
+// levels. Keep its status and the legacy control/OTA gates in sync.
+void syncDmxShow(bool disarm) {
+  if (disarm) {
+    isPlaying = isPaused = startReady = false;
+    timePaused = showPauseTimeAcc = showStartTime = 0;
+  }
+  currentShowId = omni_dmx::showId();
+  loadComplete = omni_dmx::loaded();
+}
+
+void runDmxLoop() {
+  uint64_t base = isPaused ? timePaused : getSynchronizedTime();
+  omni_dmx::tick(base < showPauseTimeAcc ? 0 : base - showPauseTimeAcc,
+                 showStartTime, isPlaying, isPaused);
+  if (loadComplete && !omni_dmx::loaded()) syncDmxShow(true); // natural end
+}
+
 // Return the receiver to a fully idle state. START_LOAD, GENERIC_RESET and
 // RESET_DVC all come through here, so a receiver that missed a STOP cannot
 // carry isPlaying (or an old pause offset) into the next show.
 void resetSystem() {
+  if (isDmxReceiver()) {
+    omni_dmx::reset();
+    syncDmxShow(true);
+    return;
+  }
   isPlaying = false;
   isPaused = false;
   timePaused = 0;
@@ -1295,6 +1343,11 @@ void handleGeneric(GenericMessage* msg, uint8_t msgSize) {
       isPaused = false;
       break;
     case GENERIC_STOP:
+      if (isDmxReceiver()) {
+        omni_dmx::stop();
+        syncDmxShow(true);
+        break;
+      }
       isPlaying = false;
       isPaused = false;
       timePaused = 0;
@@ -1637,6 +1690,7 @@ void handleOtaBegin(OtaBeginMessage* msg) {
   // integrity is enforced by the software CRC32 we accumulate over every
   // written chunk (otaCrc32Running) and compare against otaCrc32Expected
   // in handleOtaEnd before committing the image (H1).
+  if (isDmxReceiver()) omni_dmx::reset();  // keep sending zero through the update
   otaState = OTA_STATE_PREP_OK;
   otaStartedMs = otaProgressMs = millis();
   OTA_LOG(F("[OTA] BEGIN ok size="));
@@ -1982,6 +2036,7 @@ uint8_t currentStateFlags() {
   uint8_t f = 0;
   if (isPlaying) f |= STATE_FLAG_PLAYING;
   if (isPaused)  f |= STATE_FLAG_PAUSED;
+  if (isDmxReceiver()) f |= STATE_FLAG_DMX;
   return f;
 }
 
@@ -2015,15 +2070,21 @@ void buildStatus(ReceiverStatusMessage* msg) {
   msg->ident[sizeof(msg->ident) - 1] = '\0';
   msg->stateFlags = currentStateFlags();
 
-  uint8_t* shiftInput = inputSnapshot();
-  msg->cont64_0 = 0;
-  msg->cont64_1 = 0;
-  for (uint8_t i = 0; i < 8; i++) {
-    if (i < NUM_BOARDS) msg->cont64_0 |= ((uint64_t)shiftInput[i]) << (i * 8);
-  }
-  for (uint8_t i = 0; i < 8; i++) {
-    uint8_t boardIdx = i + 8;
-    if (boardIdx < NUM_BOARDS) msg->cont64_1 |= ((uint64_t)shiftInput[boardIdx]) << (i * 8);
+  if (isDmxReceiver()) {
+    static_assert(sizeof(ReceiverStatusMessage) == 32, "receiver status wire layout changed");
+    DmxStatus d = omni_dmx::status();
+    memcpy((uint8_t*)msg + offsetof(ReceiverStatusMessage, cont64_0), &d, sizeof(d));
+  } else {
+    uint8_t* shiftInput = inputSnapshot();
+    msg->cont64_0 = 0;
+    msg->cont64_1 = 0;
+    for (uint8_t i = 0; i < 8; i++) {
+      if (i < NUM_BOARDS) msg->cont64_0 |= ((uint64_t)shiftInput[i]) << (i * 8);
+    }
+    for (uint8_t i = 0; i < 8; i++) {
+      uint8_t boardIdx = i + 8;
+      if (boardIdx < NUM_BOARDS) msg->cont64_1 |= ((uint64_t)shiftInput[boardIdx]) << (i * 8);
+    }
   }
   msg->nodeIDHigh = (uint8_t)(NODE_ID >> 8);
   uint32_t buildUs = micros() - buildStartUs;
@@ -2063,30 +2124,37 @@ void refreshAckPayload(bool idleRefresh) {
   lastAckPayloadRefresh = millis();
 }
 
-// A local flag change needs a fresh reply sooner than the periodic tick.
+// The level renderer and RDM task can finish after the command ACK was
+// queued. Make those changes visible to the follow-up poll. Leave frame
+// counts to the periodic refresh and never replace a dedicated reply.
+bool dmxStatusChanged() {
+  if (!isDmxReceiver()) return false;
+  DmxStatus prev;
+  memcpy(&prev, (const uint8_t*)&lastAckPayload + offsetof(ReceiverStatusMessage, cont64_0),
+         sizeof(prev));
+  DmxStatus next = omni_dmx::status();
+  return prev.state != next.state || prev.flags != next.flags || prev.fault != next.fault;
+}
+
 // Allow the current ACK to finish first (130 us + 329 bits at 250 kbps).
 void serviceAckRefresh() {
   uint32_t age = millis() - lastAckPayloadRefresh;
   if (age > ACK_PAYLOAD_REFRESH_MS ||
-      (lastAckPayloadValid && lastAckPayload.stateFlags != currentStateFlags() &&
-       (isSx() || age >= 3))) {
+      (lastAckPayloadValid && (isSx() || age >= 3) &&
+       (lastAckPayload.stateFlags != currentStateFlags() || dmxStatusChanged()))) {
     refreshAckPayload(true);
   }
 }
 
-// FW v22: build the receiver-side configuration snapshot. cuesAvailable
-// is the *physically usable* cue count -- 0 when no boards detected,
-// otherwise NUM_BOARDS * 8. numBoards mirrors that: when no boards are
-// detected we report 0 even though setBoardCount() clamps the runtime
-// NUM_BOARDS to 1 internally for buffer-sizing safety. The host should
-// never have to know about that internal clamp.
+// nb reports the physical count. ca is the addressable capacity and never
+// includes boards beyond eight or the one-board storage fallback.
 void buildConfigResponse(ReceiverConfigResponseMessage* msg) {
   memset(msg, 0, sizeof(*msg));
   msg->type             = RECEIVER_CONFIG_RESPONSE;
   msg->nodeID           = (uint8_t)(NODE_ID & 0xFF);
   msg->fwVersion        = FW_VERSION;
   msg->boardVersion     = boardVersion;
-  msg->numBoards        = noBoardsDetected ? 0 : (uint8_t)NUM_BOARDS;
+  msg->numBoards        = detectedBoards;
   msg->noBoardsDetected = noBoardsDetected ? 1 : 0;
   msg->cuesAvailable    = noBoardsDetected ? 0 : (uint8_t)(NUM_BOARDS * 8);
   msg->fireDurationMs   = fireDurationMs;
@@ -2105,6 +2173,7 @@ void buildConfigResponse(ReceiverConfigResponseMessage* msg) {
   msg->reserved[2]      = (uint8_t)txPowerAppliedDbm();
   msg->reserved[7]      = rfRxGainNow();
   msg->reserved[3]     |= RX_CAP_CONFIG_EXT;
+  if (isDmxReceiver()) msg->reserved[3] &= ~RX_CAP_BEAT_FLASH;
 }
 
 // v45: the extension block that follows the 17-byte response
@@ -2131,6 +2200,20 @@ void loadConfigResponseIntoAck() {
   configResponsePending = radioLoadReply(buf, sizeof(buf));
   lastAckPayloadValid = false;
   lastAckPayloadRefresh = millis();
+}
+
+// An RDM reply occupies the same protected ACK slot as a config response.
+// Return true if this request installed a dedicated reply for the next poll.
+bool handleDmxFrame(const uint8_t *buf, uint8_t len) {
+  bool newLoad = false;
+  uint8_t reply[32];
+  uint8_t replyLen = omni_dmx::handleFrame(buf, len, isSx(), newLoad, reply);
+  syncDmxShow(newLoad);
+  if (!replyLen) return false;
+  configResponsePending = radioLoadReply(reply, replyLen);
+  lastAckPayloadValid = false;
+  lastAckPayloadRefresh = lastCmdReceivedMs = millis();
+  return true;
 }
 
 // FW v22: handle an incoming RECEIVER_CONFIG_QUERY. flags == 0 is a
@@ -2537,26 +2620,22 @@ bool saveFireDurationToNVS(uint16_t value) {
   return true;
 }
 
-// Read a single line (CR/LF terminated) from Serial without blocking. Returns
-// true and writes a null-terminated string into `out` (capacity outCap) when
-// a complete line has arrived. Internal state is static to this function.
-bool readSerialLine(char* out, size_t outCap) {
-  static char buf[64];
+// The caller retains the storage between passes. Discard an entire
+// oversized line so a suffix cannot be interpreted as another command.
+bool readSerialLine(char* buf, size_t capacity) {
   static size_t len = 0;
   while (Serial.available()) {
     int c = Serial.read();
     if (c < 0) break;
     if (c == '\r') continue;
     if (c == '\n') {
-      buf[len] = '\0';
-      strncpy(out, buf, outCap);
-      out[outCap - 1] = '\0';
+      bool valid = len < capacity;
+      if (valid) buf[len] = '\0';
       len = 0;
-      return true;
+      return valid;
     }
-    if (len + 1 < sizeof(buf)) buf[len++] = (char)c;
-    // Silently drop overflow; the next CR/LF starts a fresh line.
-    else len = 0;
+    if (!c || len + 1 >= capacity) len = capacity;
+    else buf[len++] = (char)c;
   }
   return false;
 }
@@ -2629,12 +2708,14 @@ void serviceRfTraceSummary() {
                 (unsigned long)rft.procMaxUs,
                 (unsigned long)(rftLastFrameMs ? nowMs - rftLastFrameMs : 0),
                 (unsigned long)pollGapEstimateMs(), (unsigned long)adaptiveDisconnectMs(),
-                gotCommand ? 1 : 0, NUM_BOARDS, noBoardsDetected ? 1 : 0,
+                gotCommand ? 1 : 0, detectedBoards, noBoardsDetected ? 1 : 0,
                 isPlaying ? 1 : 0, rfChannel, rssi, rft.disconnects, (unsigned long)traceDropped);
   memset(&rft, 0, sizeof(rft));
 }
 
 bool handleProvisioningLine(const char* line) {
+  // The host protocol uses lowercase dmxset. Never consume it here.
+  if (omni_dmx::handleUsb(line, isDmxReceiver(), otaIsActive())) return true;
   // v47: RF trace. `TRACE` alone reports the level. In a dongle role the
   // same command sets the dongle's trace, whose lines go to the host link.
   if (strncmp(line, "TRACE", 5) == 0 && (line[5] == '\0' || line[5] == ' ')) {
@@ -2646,7 +2727,7 @@ bool handleProvisioningLine(const char* line) {
         Serial.println(F("ERR TRACE -- usage: TRACE <0|1|2>"));
         return true;
       }
-      if (omniRole == OMNI_ROLE_RECEIVER) {
+      if (isReceiverRole()) {
         rfTraceLevel = (uint8_t)lv;
         memset(&rft, 0, sizeof(rft));
       } else {
@@ -2654,7 +2735,7 @@ bool handleProvisioningLine(const char* line) {
       }
     }
     Serial.print(F("OK TRACE "));
-    Serial.println(omniRole == OMNI_ROLE_RECEIVER ? rfTraceLevel : omni_dongle::traceLevel());
+    Serial.println(isReceiverRole() ? rfTraceLevel : omni_dongle::traceLevel());
     return true;
   }
   if (strncmp(line, "GETID", 5) == 0) {
@@ -2673,6 +2754,9 @@ bool handleProvisioningLine(const char* line) {
     Serial.print(F(" KEYFP="));
     if (haveRfKey) Serial.printf("%04x", rf2::keyFingerprint(rfKey));
     else Serial.print(F("none"));
+    if (omniPins && isReceiverRole()) {
+      Serial.printf(" BOARDS=%u CUES=%d", (unsigned)detectedBoards, noBoardsDetected ? 0 : NUM_BOARDS * 8);
+    }
     Serial.println();
     return true;
   }
@@ -2897,9 +2981,10 @@ bool handleProvisioningLine(const char* line) {
 // Process one serial line if available. Always safe to call from the main
 // loop; it's the host-side hook for `devices/utils/flash_omni.py`.
 void serviceSerialProvisioning() {
-  char line[64];
-  if (!readSerialLine(line, sizeof(line))) return;
-  handleProvisioningLine(line);
+  static char small[64];
+  char *bench = omni_dmx::usbBuffer();
+  char *line = bench ? bench : small;
+  if (readSerialLine(line, bench ? omni_dmx::USB_CAP : sizeof(small))) handleProvisioningLine(line);
 }
 
 // Visual cue for the operator that this unit hasn't been provisioned yet.
@@ -3106,7 +3191,7 @@ void statusLEDStartupSequence() {
 
   delay(STATUS_BATTERY_HOLD_MS);
 
-  if (omniRole != OMNI_ROLE_RECEIVER) {
+  if (!isReceiverRole()) {
     // 3rd flash in dongle roles: all yellow. NODE_ID is meaningless here.
     breatheStatusSolid(255, 200, 0);
     return;
@@ -3206,7 +3291,17 @@ void updateStatusLEDs() {
     }
   }
 
-  if (expectedTargets > 0 && !loadComplete) {
+  if (isDmxReceiver()) {
+    DmxStatus d = omni_dmx::status();
+    uint32_t color = 0;
+    if (d.fault || d.state == DMX_FAILED) {
+      if ((currentMillis / 250) % 2) color = statusStrip.Color(255, 0, 0);
+    } else if (d.state == DMX_LOADING) color = statusStrip.Color(255, 165, 0);
+    else if (d.state == DMX_LOADED && startReady) color = statusStrip.Color(255, 0, 255);
+    else if (d.state == DMX_LOADED || d.state == DMX_PAUSED) color = statusStrip.Color(0, 255, 255);
+    else if (d.state == DMX_PLAYING) color = statusStrip.Color(255, 255, 255);
+    statusStrip.setPixelColor(2, color);
+  } else if (expectedTargets > 0 && !loadComplete) {
     statusStrip.setPixelColor(2, statusStrip.Color(255, 165, 0));
   } else if (loadComplete && !startReady) {
     statusStrip.setPixelColor(2, statusStrip.Color(0, 255, 255));
@@ -3241,29 +3336,13 @@ OmniBoardSense readBoardSense() {
   return sense;
 }
 
-// Each cue board adds a series resistor (R18, 1k on cue v3/v4/v4.1).
-// The end cap grounds the far end. Exclude ground from the one-board band.
-void setBoardCount(int targetY) {
-  if      (targetY <= END_CAP_ADC_MAX) NUM_BOARDS = 0;
-  else if (targetY < 1100) NUM_BOARDS = 1;
-  else if (targetY < 1900) NUM_BOARDS = 2;
-  else if (targetY < 2500) NUM_BOARDS = 3;
-  else if (targetY < 3150) NUM_BOARDS = 4;
-  else if (targetY < 3500) NUM_BOARDS = 5;
-  else if (targetY < 4000) NUM_BOARDS = 6;
-  else if (targetY < 4400) NUM_BOARDS = 7;
-  else if (targetY < 5000) NUM_BOARDS = 8;
-  else NUM_BOARDS = 0;
-
-  if(NUM_BOARDS == 0) {
-    NUM_BOARDS = 1;
-    noBoardsDetected = true;
-    DBG_PRINTLN("No Cue board detected. Defaulting to 1");
-  }else{
-    noBoardsDetected = false;
-  }
-  NUM_LEDS = (8 * NUM_BOARDS);
-  
+// R18 adds 1k per cue module. The end cap grounds the far end.
+void setBoardCount(uint8_t count) {
+  detectedBoards = count;
+  noBoardsDetected = count == 0;
+  NUM_BOARDS = count > CUE_CHAIN_MAX_BOARDS ? CUE_CHAIN_MAX_BOARDS : count;
+  if (noBoardsDetected) NUM_BOARDS = 1;
+  NUM_LEDS = 8 * NUM_BOARDS;
 }
 
 // M2: 74HC595 setup/clock-pulse timing. The chip is rated for tens of MHz;
@@ -3285,13 +3364,11 @@ void myShiftOut(uint8_t dataPin, uint8_t clockPin, uint8_t bitOrder, uint8_t val
   }
 }
 
-// Longest cue-board chain setBoardCount() can report.
-#define CUE_CHAIN_MAX_BOARDS 8
-
 // v46: drive the cue chain's shared output enable. v8+ boards invert it
 // through an NPN (GPIO high pulls the 595s' /OE low = outputs on, 10k
 // pull-up = off); earlier boards wire the GPIO straight to /OE.
 void setCueOutputsEnabled(bool enabled) {
+  if (enabled && isDmxReceiver()) return;
   bool level = (boardVersion >= 8) ? enabled : !enabled;
   digitalWrite(SHIFT_OUT_OE, level ? HIGH : LOW);
 }
@@ -3305,11 +3382,10 @@ void setCueOutputsEnabled(bool enabled) {
 // chain before OE turns on. OE is left as-is during the shift: if it is off,
 // nothing is driven; if it is on, another cue is firing and must not blink.
 void writeOutputShiftRegister(uint8_t targets[], size_t numTargets) {
-  // Always clock the longest possible chain. NUM_BOARDS is measured only at
-  // boot, so boards added since would otherwise keep their random power-up
-  // bits or catch bits spilling down the chain. Bytes past the real end of
-  // the chain fall off harmlessly.
-  uint8_t shiftData[CUE_CHAIN_MAX_BOARDS];
+  if (isDmxReceiver()) return;
+  // Every frame leads with zero bytes for physical boards 9..12. With only
+  // eight bytes a previous frame could move into the unaddressable tail.
+  uint8_t shiftData[CUE_DETECT_MAX];
   memset(shiftData, 0, sizeof(shiftData));
   bool anyOn = false;
 
@@ -3317,13 +3393,13 @@ void writeOutputShiftRegister(uint8_t targets[], size_t numTargets) {
     uint8_t index = targets[i];
     uint8_t boardIndex = index / 8;
     uint8_t position = index % 8;
-    if (boardIndex >= NUM_BOARDS || boardIndex >= CUE_CHAIN_MAX_BOARDS) continue;
+    if (noBoardsDetected || boardIndex >= NUM_BOARDS || boardIndex >= CUE_CHAIN_MAX_BOARDS) continue;
     shiftData[boardIndex] |= (1 << position);
     anyOn = true;
   }
 
   digitalWrite(SHIFT_OUT_LATCH, LOW);
-  for (int i = CUE_CHAIN_MAX_BOARDS - 1; i >= 0; i--) {
+  for (int i = CUE_DETECT_MAX - 1; i >= 0; i--) {
     myShiftOut(SHIFT_OUT_DATA, SHIFT_OUT_CLOCK, MSBFIRST, shiftData[i]);
   }
   digitalWrite(SHIFT_OUT_LATCH, HIGH);
@@ -3345,6 +3421,10 @@ void latchShiftRegister() {
 }
 
 void readInputShiftRegister(uint8_t *buffer, uint8_t numBytes) {
+  if (isDmxReceiver()) {
+    memset(buffer, 0, numBytes);
+    return;
+  }
   latchShiftRegister();
   for (int i = numBytes - 1; i >= 0; i--) {
     uint8_t pos = numBytes - i - 1;
@@ -3446,12 +3526,9 @@ void setupBoardPins() {
   pinMode(SHIFT_OUT_LATCH, OUTPUT);
   pinMode(SHIFT_OUT_DATA, OUTPUT);
 
-  digitalWrite(SHIFT_OUT_LATCH, LOW);
-  for (int i = CUE_CHAIN_MAX_BOARDS - 1; i >= 0; i--) myShiftOut(SHIFT_OUT_DATA, SHIFT_OUT_CLOCK, MSBFIRST, 0);
-  digitalWrite(SHIFT_OUT_LATCH, HIGH);
-  // v46: OE stays off here. The receiver turns it on per fire
-  // (writeOutputShiftRegister); the dongle roles turn it on once the role
-  // is known, below, because the host module keys 433 MHz through the chain.
+  // This clock is also DMX driver-enable. Do not pulse it until the ID is
+  // known. OE remains disabled until a complete zero frame has been latched.
+  digitalWrite(SHIFT_OUT_CLOCK, LOW);
 
   pinMode(SHIFT_IN_CLOCK, OUTPUT);
   pinMode(SHIFT_IN_LATCH, OUTPUT);
@@ -3464,19 +3541,21 @@ void setupBoardPins() {
 // low sample, or count an intermittently grounded line as a cue board.
 void selectBootRole(const OmniBoardSense& sense, uint8_t& hostInputs) {
   hostInputs = 0;
-  if (sense.maximum <= END_CAP_ADC_MAX) {
+  setBoardCount(sense.cueCount());
+  if (sense.grounded()) {
     omniRole = OMNI_ROLE_SWITCHLESS_BASE;
-  } else if (sense.minimum <= END_CAP_ADC_MAX) {
-    omniRole = OMNI_ROLE_RECEIVER;
-    setBoardCount(0);  // no usable boards
-  } else if (sense.average >= DONGLE_SENSE_ADC_MIN) {
+  } else if (sense.dmx()) {
+    omniRole = OMNI_ROLE_DMX_RECEIVER;
+    digitalWrite(SHIFT_OUT_CLOCK, LOW);  // DE off, including during provisioning
+  } else if (sense.high()) {
+    writeOutputShiftRegister(nullptr, 0);
     hostInputs = omni_dongle::readHostInputs();
     omniRole = (hostInputs & (1 << HOST_IN_HUB_INDEX)) ? OMNI_ROLE_HUB_DONGLE
                                                        : OMNI_ROLE_DONGLE;
     setCueOutputsEnabled(true);
   } else {
     omniRole = OMNI_ROLE_RECEIVER;
-    setBoardCount(sense.average);
+    if (detectedBoards) writeOutputShiftRegister(nullptr, 0);
   }
 }
 
@@ -3500,8 +3579,8 @@ void setup() {
     return;
   }
 
-  // H7: pin the ADC to 13-bit so calculateBatteryLevel / setBoardCount
-  // thresholds (raw up to ~7400 / ~5000) aren't silently broken by a core
+  // H7: pin the ADC to 13-bit so battery and BOARD_CT thresholds
+  // aren't silently broken by a core
   // default of 12-bit (which caps raw at 4095 -> battery always reads min).
   analogReadResolution(13);
 
@@ -3523,6 +3602,10 @@ void setup() {
   Serial.println();
   Serial.print(F("FW Version: "));    Serial.println(FW_VERSION);
   Serial.print(F("Board-count ADC: ")); Serial.println(sense.average);
+  if (omniRole == OMNI_ROLE_RECEIVER) {
+    Serial.printf("Cue boards: %u detected, %d addressable\n",
+                  (unsigned)detectedBoards, noBoardsDetected ? 0 : NUM_BOARDS);
+  }
   if (omniRole == OMNI_ROLE_DONGLE || omniRole == OMNI_ROLE_HUB_DONGLE) {
     Serial.print(F("Host inputs: 0b")); Serial.println(hostInputs, BIN);
   }
@@ -3530,6 +3613,7 @@ void setup() {
   if (switchlessBase)                    Serial.println(F("switchless USB base"));
   else if (omniRole == OMNI_ROLE_HUB_DONGLE) Serial.println(F("hub dongle"));
   else if (omniRole == OMNI_ROLE_DONGLE) Serial.println(F("dongle"));
+  else if (isDmxReceiver())              Serial.println(F("DMX receiver"));
   else                                   Serial.println(F("receiver"));
   Serial.print(F("Ident: "));         Serial.println(RECEIVER_IDENT);
   Serial.print(F("NODE_ID: "));       Serial.println(NODE_ID);
@@ -3539,9 +3623,14 @@ void setup() {
   statusStrip.begin();
   statusStrip.clear();
   statusStrip.show();
+  // Establish a dark universe before the startup animation or a potentially
+  // indefinite radio retry. Without an identity DE stays off.
+  if (isDmxReceiver() && isProvisioned && !omni_dmx::start()) {
+    Serial.println(F("ERROR: DMX output unavailable"));
+  }
   statusLEDStartupSequence();
 
-  if (omniRole != OMNI_ROLE_RECEIVER) {
+  if (!isReceiverRole()) {
     OmniDongleConfig cfg;
     cfg.boardVersion       = boardVersion;
     cfg.boardCountAdcBoot  = sense.average;
@@ -3572,12 +3661,13 @@ void setup() {
     return;
   }
 
-  strip.begin();
-  strip.clear();
-  strip.show();
-  strip.updateLength(NUM_LEDS);
-
-  testLEDStrip();
+  if (!isDmxReceiver()) {
+    strip.begin();
+    strip.clear();
+    strip.show();
+    strip.updateLength(NUM_LEDS);
+    testLEDStrip();
+  }
 
   // Bail out before radio init if we have no identity. The main loop will
   // breathe magenta and service the SETID serial command. Once the host
@@ -3642,8 +3732,10 @@ void setup() {
   Serial.println((uint32_t)receiverReadAddress(), HEX);
   }  // nRF24
 
-  zeroTargets();
-  testLEDStrip_pulsingGreen();
+  if (!isDmxReceiver()) {
+    zeroTargets();
+    testLEDStrip_pulsingGreen();
+  }
   Serial.println(F("SUCCESS: Omni started!"));
   Serial.print(F("My name is "));
   Serial.println(RECEIVER_IDENT);
@@ -3675,7 +3767,7 @@ void loop() {
     delay(10);
     return;
   }
-  if (omniRole != OMNI_ROLE_RECEIVER) {
+  if (!isReceiverRole()) {
     omni_dongle::loop();
     return;
   }
@@ -3724,7 +3816,8 @@ void loop() {
   }
 #endif
 
-  runPlayLoop();
+  if (isDmxReceiver()) runDmxLoop();
+  else runPlayLoop();
 
   uint8_t buf[RX_FRAME_CAP];
   uint8_t msgSize = 0;
@@ -3775,26 +3868,33 @@ void loop() {
 
     // Bounds-check each message struct against the wire size before casting.
     switch (mType) {
+      case DMX_LOAD_BEGIN:
+      case DMX_LOAD_DATA:
+      case DMX_LOAD_COMMIT:
+      case DMX_SET:
+      case DMX_RDM:
+        if (isDmxReceiver() && handleDmxFrame(buf, msgSize)) continue;
+        break;
       case MANUAL_FIRE:
-        if (msgSize >= sizeof(ManualFireMessage)) handleManualFire((ManualFireMessage*)buf);
+        if (!isDmxReceiver() && msgSize >= sizeof(ManualFireMessage)) handleManualFire((ManualFireMessage*)buf);
         break;
       case CLOCK_SYNC:
         if (msgSize >= sizeof(ClockSyncMessage)) handleClockSync((ClockSyncMessage*)buf, msgSize, rxMs);
         break;
       case START_LOAD:
-        if (msgSize >= sizeof(StartLoadMessage)) handleStartLoad((StartLoadMessage*)buf);
+        if (!isDmxReceiver() && msgSize >= sizeof(StartLoadMessage)) handleStartLoad((StartLoadMessage*)buf);
         break;
       case SHOW_LOAD:
-        if (msgSize >= sizeof(ShowLoadMessage)) handleShowLoad((ShowLoadMessage*)buf);
+        if (!isDmxReceiver() && msgSize >= sizeof(ShowLoadMessage)) handleShowLoad((ShowLoadMessage*)buf);
         break;
       case SHOW_LOADN:
-        if (msgSize >= 2) handleShowLoadN((ShowLoadNMessage*)buf, msgSize);
+        if (!isDmxReceiver() && msgSize >= 2) handleShowLoadN((ShowLoadNMessage*)buf, msgSize);
         break;
       case SHOW_START:
         if (msgSize >= sizeof(ShowStartMessage)) handleShowStart((ShowStartMessage*)buf);
         break;
       case BEAT_FLASH:
-        if (msgSize >= sizeof(BeatFlashMessage)) handleBeatFlash((BeatFlashMessage*)buf);
+        if (!isDmxReceiver() && msgSize >= sizeof(BeatFlashMessage)) handleBeatFlash((BeatFlashMessage*)buf);
         break;
       case GENERIC_PLAY:
       case GENERIC_STOP:
@@ -3844,8 +3944,10 @@ void loop() {
     refreshAckPayload(false);
 
     // Trigger non-blocking decorative animations on certain commands.
-    if (mType == SHOW_START)         requestAnim(ANIM_SMOOTH_WAVE);
-    else if (mType == GENERIC_RESET) requestAnim(ANIM_SMOOTHER_SWEEP);
+    if (!isDmxReceiver()) {
+      if (mType == SHOW_START)         requestAnim(ANIM_SMOOTH_WAVE);
+      else if (mType == GENERIC_RESET) requestAnim(ANIM_SMOOTHER_SWEEP);
+    }
 
     // Stamp in raw millis (monotonic) so the disconnect math is
     // unaffected by handleClockSync mutating clock_offset above.
@@ -3856,8 +3958,10 @@ void loop() {
 
   serviceAckRefresh();
 
-  updateNonBlockingAnim();
-  serviceBeatFlash();
+  if (!isDmxReceiver()) {
+    updateNonBlockingAnim();
+    serviceBeatFlash();
+  }
   updateStatusLEDs();
   serviceRfTraceSummary();
 
@@ -3894,7 +3998,7 @@ void loop() {
     DBG_PRINTLN("ms, isPlaying=");
     DBG_PRINT(isPlaying ? 1 : 0);
     DBG_PRINTLN(") -- re-arming radio, NOT aborting show");
-    if (isPlaying) {
+    if (!isDmxReceiver() && isPlaying) {
       // Visual cue for the operator that this receiver lost the dongle
       // briefly. The animation is non-blocking and lasts ~1s; firing
       // continues on the loaded schedule throughout.
@@ -3915,6 +4019,8 @@ void loop() {
     // until the next real contact arrives.
     lastCmdReceivedMs = nowMs;
   }
+
+  if (isDmxReceiver()) return;
 
   // Auto-clear stale firing state if the show loop didn't (defensive).
   bool doRefresh = false;

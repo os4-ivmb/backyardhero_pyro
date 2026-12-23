@@ -1,6 +1,7 @@
 import { lifetimes } from "./catalog.js";
 import { computeShots } from "../timelineShots.js";
 import { isSingleShot } from "../singleShot.js";
+import { cueItems } from "../dmx.js";
 import { cueLaunch, tubeLaunch, launchDirection } from "./launch.js";
 import { applySegmentToCue, findCueSegment, getSegments } from "../segments.js";
 import {
@@ -165,7 +166,9 @@ function eventPalette({ colors, fadeTo }, index) {
 
 // Compile once per edit, never per frame. Event time is the visible effect
 // on the timeline. The rising spark is a short visual lead-in only.
-export function buildScene({ items, receivers, locations, inventory = [], profiles = {}, racks = [] }) {
+export function buildScene({ items: all, receivers, locations, inventory = [], profiles = {}, racks = [] }) {
+  // Lights are not drawn.
+  const items = cueItems(all);
   const { pins, missing, originOf } = layoutOrigins(items, receivers, locations);
   const byId = Object.fromEntries(inventory.map((item) => [item.id, item]));
   const rackById = new Map(racks.map(rack => [String(rack.id), rack]));

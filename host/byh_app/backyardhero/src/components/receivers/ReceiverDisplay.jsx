@@ -1,7 +1,7 @@
 import useStateFields from "@/store/useStateFields";
 import useAppStore from "@/store/useAppStore"
 import useStateAppStore, { serverElapsedMs, getReceiverTimeoutMs, isLmtOnline } from "@/store/useStateAppStore";
-import { asyncConfirm } from "@/components/common/AsyncPrompt";
+import { asyncAlert, asyncConfirm } from "@/components/common/AsyncPrompt";
 import { Button } from "@/design/Button";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { 
@@ -36,6 +36,8 @@ import {
   BILUSOCN_RANGE_STARTS,
   BILUSOCN_RANGE_LEN,
 } from "@/util/showReceivers";
+import ReceiverLights from "@/components/dmx/ReceiverLights";
+import FixtureCheck from "@/components/dmx/FixtureCheck";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
 import { fwOutOfDate, latestForBoard, RADIO_LABEL } from "@/util/firmwareVersion";
 import { formatTxPower, formatLinkQuality, linkRssiColor, linkWorstRssi, sxProfileLabel, RADIO_SX1280 } from "@/util/radioPower";
@@ -69,7 +71,8 @@ import { formatTxPower, formatLinkQuality, linkRssiColor, linkWorstRssi, sxProfi
 //   collapsed "Ignored Receivers" section (locked page only; a staged show's
 //   own receivers stay in its grid).
 // v1.9.0: Lay out receiver cues in physical eight-output modules.
-const FW_VERSION = "1.9.0";
+// v1.10.0: DMX receivers list and edit their lights in place of cues.
+const FW_VERSION = "1.10.0";
 
 // Selectable values for the "Force zones" override on non-Bilusocn
 // receivers. 0 means "no override" -- read the receiver's NUM_BOARDS
@@ -336,6 +339,10 @@ function SingleReceiver({
   const isBilusocn = isBilusocnType(receiver.type);
   const bilusocnCurrent = isBilusocn ? parseBilusocnCues(receiver.cues) : null;
 
+  // A receiver with a list of lights, even an empty one, runs DMX.
+  const fixtures = pendingEdit?.fixtures !== undefined ? pendingEdit.fixtures : receiver.fixtures;
+  const isDmx = Array.isArray(fixtures);
+
   // Host-side "Force zones" override. 0 means "don't force" (use the
   // receiver-reported cues_available). Pending value falls back to the
   // currently-persisted override.
@@ -368,7 +375,7 @@ function SingleReceiver({
 
   return (
     <div
-      className={`border rounded-xl p-4 ${bgColor} text-white shadow-md dark:bg-gray-700 dark:border-gray-600 flex flex-col gap-3 w-72 relative ${
+      className={`border rounded-xl p-4 ${bgColor} text-white shadow-md dark:bg-gray-700 dark:border-gray-600 flex flex-col gap-3 ${isDmx ? "w-[27rem] max-w-full" : "w-72"} relative ${
         isBilusocn ? "border-amber-500/60" : ""
       }`}
     >
@@ -622,7 +629,20 @@ function SingleReceiver({
       {/* Cues Section. For Bilusocn the zone is independent of ident, so
           surface it in the header to disambiguate sibling modules sharing
           the same zone. */}
-      <div className="space-y-2">
+      {isDmx ? (
+        <div className="space-y-2">
+          <b className="block text-gray-300">DMX fixtures</b>
+          <ReceiverLights
+            id={rcv_name}
+            label={receiverLabel || receiver.label || rcv_name}
+            receiver={receiver}
+            fixtures={fixtures}
+            online={isConnectionGood && !ignored}
+            editMode={editMode}
+            onChange={(next) => onPendingEditChange?.(rcv_name, { fixtures: next })}
+          />
+        </div>
+      ) : <div className="space-y-2">
         <b className="block text-gray-300">
           {isBilusocn && firstZone
             ? `Zone ${firstZone} • Cues ${bilusocnCurrent.rangeStart}-${bilusocnCurrent.rangeStart + BILUSOCN_RANGE_LEN - 1}`
@@ -632,8 +652,9 @@ function SingleReceiver({
           cues={receiver.cues?.[firstZone]}
           continuity={receiver.status?.continuity}
           itemsByTarget={showMapping?.[firstZone]}
+          zone={firstZone}
         />
-      </div>
+      </div>}
 
       {/* Health Bar - Muted at bottom */}
       {healthPercent !== null && (
@@ -692,7 +713,25 @@ function SingleReceiver({
               placeholder={rcv_name}
             />
           </label>
-          {isBilusocn ? (
+          {!isBilusocn && (
+            <label className="flex flex-col gap-1">
+              <span className="text-xs text-gray-400">Receiver type</span>
+              <select
+                value={isDmx ? "dmx" : "cue"}
+                onChange={(e) => onPendingEditChange?.(rcv_name, {
+                  fixtures: e.target.value === "dmx" ? receiver.fixtures || [] : null,
+                })}
+                className="px-2 py-1 rounded bg-gray-900 border border-gray-600 text-white text-xs"
+              >
+                <option value="cue">Cue receiver</option>
+                <option value="dmx">DMX receiver</option>
+              </select>
+              {!isDmx && receiver.fixtures?.length ? (
+                <span className="text-xs text-amber-300">Saving removes its list of fixtures.</span>
+              ) : null}
+            </label>
+          )}
+          {isDmx ? null : isBilusocn ? (
             // Legacy Bilusocn rows are read-mostly: the only edit we
             // still surface in the locked panel is enable/disable +
             // label (above) so operators can quiet them while they
@@ -973,6 +1012,7 @@ export default function ReceiverDisplay({ setCurrentTab }) {
       fetchReceiverConfig,
       latestFirmware,
       stagedShowId,
+      saveConsoleSettings,
     } = useAppStore();
     const stateData = useStateFields([
       "fw_state.receivers",
@@ -1048,6 +1088,7 @@ export default function ReceiverDisplay({ setCurrentTab }) {
       label: "",
       type: "",
       cueCount: 8,
+      dmx: false,
     });
     const [addBusy, setAddBusy] = useState(false);
     const [addError, setAddError] = useState(null);
@@ -1093,6 +1134,7 @@ export default function ReceiverDisplay({ setCurrentTab }) {
           // Status / drift come from the daemon's broadcast.
           status: liveRow.status,
           drift: liveRow.drift,
+          dmx: liveRow.dmx,
           // Keep cues from the DB definition, not from the live row, so cue
           // edits show immediately in edit mode without waiting for a daemon
           // reload.
@@ -1106,6 +1148,7 @@ export default function ReceiverDisplay({ setCurrentTab }) {
         if (out[id].ignored) {
           out[id].status = undefined;
           out[id].drift = undefined;
+          out[id].dmx = undefined;
         }
       }
       return out;
@@ -1170,7 +1213,10 @@ export default function ReceiverDisplay({ setCurrentTab }) {
             || (bilusocnCurrent && merged.zone === bilusocnCurrent.zone);
           const noRangeChange = merged.rangeStart === undefined
             || (bilusocnCurrent && merged.rangeStart === bilusocnCurrent.rangeStart);
+          const noFixtureChange = merged.fixtures === undefined
+            || JSON.stringify(merged.fixtures) === JSON.stringify(def.fixtures ?? null);
           if (
+            noFixtureChange &&
             noLabelChange &&
             noEnabledChange &&
             noCueChange &&
@@ -1444,6 +1490,7 @@ export default function ReceiverDisplay({ setCurrentTab }) {
               }
             }
           }
+          if (edit.fixtures !== undefined) patch.fixtures = edit.fixtures;
           if (Object.keys(patch).length === 0) continue;
           await updateReceiver(id, patch);
         }
@@ -1455,6 +1502,7 @@ export default function ReceiverDisplay({ setCurrentTab }) {
       } catch (e) {
         console.error('Failed to save receiver edits:', e);
         // Stay unlocked so the user can correct / retry.
+        await asyncAlert(`The changes were not all saved. ${e?.response?.data?.error || e?.message || ""}`);
       } finally {
         setSavingEdits(false);
       }
@@ -1495,6 +1543,7 @@ export default function ReceiverDisplay({ setCurrentTab }) {
         label: "",
         type: "",
         cueCount: 8,
+        dmx: false,
       });
     }, []);
 
@@ -1546,7 +1595,7 @@ export default function ReceiverDisplay({ setCurrentTab }) {
         return;
       }
 
-      const cueCount = Math.max(0, Math.min(256, parseInt(addForm.cueCount, 10) || 0));
+      const cueCount = Math.max(0, Math.min(256, addForm.dmx ? 0 : parseInt(addForm.cueCount, 10) || 0));
       const cuesData = buildCuesData(id, cueCount);
 
       setAddBusy(true);
@@ -1557,6 +1606,7 @@ export default function ReceiverDisplay({ setCurrentTab }) {
           type,
           cues_data: cuesData,
           enabled: true,
+          ...(addForm.dmx && { fixtures: [] }),
         });
         // New rows count as a config change; surface the dirty indicator on
         // the lock button so the user knows the daemon needs a reload. We
@@ -1957,6 +2007,17 @@ export default function ReceiverDisplay({ setCurrentTab }) {
                     </select>
                   </label>
                   <label className="flex flex-col gap-1">
+                    <span className="text-xs text-gray-400">Receiver type</span>
+                    <select
+                      value={addForm.dmx ? "dmx" : "cue"}
+                      onChange={(e) => setAddForm((f) => ({ ...f, dmx: e.target.value === "dmx" }))}
+                      className="bg-gray-900 text-white text-sm rounded border border-gray-600 px-2 py-1"
+                    >
+                      <option value="cue">Cue receiver</option>
+                      <option value="dmx">DMX receiver</option>
+                    </select>
+                  </label>
+                  {addForm.dmx ? null : <label className="flex flex-col gap-1">
                     <span className="text-xs text-gray-400"># Cues</span>
                     <input
                       type="number"
@@ -1968,7 +2029,7 @@ export default function ReceiverDisplay({ setCurrentTab }) {
                       }
                       className="bg-gray-900 text-white text-sm rounded border border-gray-600 px-2 py-1 w-24"
                     />
-                  </label>
+                  </label>}
                   <button
                     type="submit"
                     disabled={addBusy}
@@ -2007,6 +2068,15 @@ export default function ReceiverDisplay({ setCurrentTab }) {
                 doesn't have enough cues) and an ErrorReceiverTile for the
                 missing/disabled cases. The Unused Receivers (DB receivers
                 NOT referenced by the show) still collapse below. */}
+            {verification.hasStagedShow && !isShowLoaded && (
+                <FixtureCheck
+                    className="mx-4 mt-4"
+                    results={verification.results}
+                    onChangeShow={(id, fixtures) => saveConsoleSettings(stagedShow.id, {
+                        showReceivers: stagedShow.showReceivers.map((e) => (e.id === id ? { ...e, fixtures } : e)),
+                    })}
+                />
+            )}
             {verification.hasStagedShow && (
                 <div className="flex flex-wrap gap-5 p-4 justify-center">
                     {verification.results.map((r, i) => {

@@ -1,3 +1,5 @@
+import ControlWave from "./ControlWave";
+import { controlText, cueNumber, isControlItem } from "@/util/control";
 import { INV_COLOR_CODE, itemColorOf } from "@/constants";
 import { asyncConfirm, asyncPrompt } from "@/components/common/AsyncPrompt";
 import React, { useState, useRef, memo, useEffect, useMemo } from "react";
@@ -5,6 +7,8 @@ import { FaTrash, FaLock, FaLockOpen, FaPencil, FaArrowRightArrowLeft, FaRegClon
 import { FiZoomIn, FiZoomOut, FiPlus, FiClock, FiZap, FiX, FiBox, FiEye, FiChevronDown, FiCheck } from "react-icons/fi";
 import { computeShots } from "@/util/timelineShots";
 import { cn } from "@/design";
+import { isDmxItem, lightOf } from "@/util/dmx";
+import LookStrips from "@/components/dmx/LookStrips";
 import {
   anyTrackHasBpm,
   generateMultiTrackBeatGrid,
@@ -68,8 +72,14 @@ const TimelineItem = memo(function TimelineItem({
   barH, rowH, topPad, compactItems,
   showZoneCue, showStartTime, showEndTime, groupMembers,
   isSelected, isDragging, isLocked, canDrag, isReadOnly,
-  receiverLabels, firingProfiles, inventory, handlers,
+  receiverLabels, lights, firingProfiles, inventory, handlers, pxPerSec,
 }) {
+  // A look on a light. It has a dashed outline and names its light, so it
+  // cannot be mistaken for a cue.
+  const isLook = isDmxItem(item);
+  const light = lightOf(item, lights);
+  const groupCount = item.dmx?.groups?.length || 0;
+  const isControl = isControlItem(item);
   const { shots, fusedLineStepBoundariesSec } = useMemo(
     () => computeShots(item, firingProfiles, inventory),
     [item, firingProfiles, inventory]
@@ -132,9 +142,16 @@ const TimelineItem = memo(function TimelineItem({
                 key={m.id}
                 className="shrink-0 rounded-xs bg-white/80 border border-white/40 px-1 py-px text-[10px] font-semibold leading-none text-black shadow-e2 whitespace-nowrap"
               >
-                {receiverLabels?.[m.zone] || m.zone}:{m.target}
+                {isLook
+                  ? lightOf(m, lights)?.name || "Missing light"
+                  : `${receiverLabels?.[m.zone] || m.zone}:${cueNumber(m)}`}
               </span>
             ))}
+          {isLook && (
+            <span className="shrink-0 rounded-xs px-1 py-px text-[10px] font-semibold leading-none text-white shadow-e2 whitespace-nowrap" style={{ backgroundColor: color }}>
+              {groupCount} group{groupCount === 1 ? "" : "s"}
+            </span>
+          )}
           {!showZoneCue && groupMembers && (
             <span
               className="shrink-0 px-1 text-[10px] font-mono leading-none bg-surface-base/85 text-fg-primary rounded-sm whitespace-nowrap"
@@ -202,11 +219,13 @@ const TimelineItem = memo(function TimelineItem({
           zIndex: isDragging ? 30 : undefined,
           minWidth: "14px",
           top: `${top * rowH + topPad}px`,
-          backgroundColor: color + "80",
+          backgroundColor: isLook || isControl ? "rgba(10, 12, 18, 0.85)" : color + "80",
+          ...(isControl && { border: `1.5px solid ${color}` }),
+          ...(isLook && { border: `1.5px dashed ${color}` }),
           backgroundImage: hasNoLength
             ? "repeating-linear-gradient(45deg, rgba(255,255,255,0) 0, rgba(255,255,255,0) 7px, rgba(255,255,255,0.1) 7px, rgba(255,255,255,0.1) 14px)"
             : undefined,
-          borderLeft: `2px solid ${color}`,
+          borderLeft: isControl ? `1.5px solid ${color}` : isLook ? "none" : `2px solid ${color}`,
           touchAction: canDrag ? "none" : undefined,
         }}
         data-cue
@@ -218,7 +237,18 @@ const TimelineItem = memo(function TimelineItem({
         onMouseMove={(e) => handlers.mouseMove(e, item)}
         onMouseLeave={() => handlers.mouseLeave()}
       >
-        <div className="flex items-center gap-1 h-full pl-1.5 pr-3 pointer-events-none overflow-hidden">
+        {isLook ? (
+          <div className="flex h-full pointer-events-none overflow-hidden">
+            <span className="flex w-4 shrink-0 items-center justify-center text-[8px] font-bold text-white" style={{ backgroundColor: color }}>
+              <span style={{ writingMode: "vertical-rl", transform: "rotate(180deg)" }}>DMX</span>
+            </span>
+            {compactItems || hasNoLength ? (
+              <span className="self-center truncate pl-1.5 pr-2 font-mono text-[10px] text-white">{fmtDuration(item.duration) || "instant"}</span>
+            ) : <LookStrips look={item.dmx} fixture={light} seconds={num(item.duration)} />}
+          </div>
+        ) : isControl ? (
+          <ControlWave item={item} color={color} pxPerSec={pxPerSec} />
+        ) : <div className="flex items-center gap-1 h-full pl-1.5 pr-3 pointer-events-none overflow-hidden">
           {hasNoLength ? (
             <>
               <FiZap
@@ -236,7 +266,7 @@ const TimelineItem = memo(function TimelineItem({
               {fmtDuration(item.duration)}
             </span>
           )}
-        </div>
+        </div>}
       </div>
 
       {/* Vertical black separators for FUSED_LINE step boundaries */}
@@ -1351,7 +1381,7 @@ const Timeline = memo((props) => {
     const displayItems = [];
     effectiveItems.forEach((it) => {
       const piece = it.itemId != null ? `id:${it.itemId}` : `name:${it.name}`;
-      const key = `${piece}|${it.type}|${num(it.startTime)}|${num(it.duration)}`;
+      const key = `${piece}|${it.type}|${num(it.startTime)}|${num(it.duration)}|${it.control ? controlText(it.control) : ""}`;
       const members = byKey.get(key);
       if (members) {
         members.push(it);
@@ -2133,6 +2163,8 @@ const Timeline = memo((props) => {
                 canDrag={!isReadOnly && !isLocked}
                 isReadOnly={isReadOnly}
                 receiverLabels={props.receiverLabels}
+                lights={props.lights}
+                pxPerSec={innerWidthPx / maxTime}
                 firingProfiles={firingProfiles}
                 inventory={inventory}
                 handlers={itemHandlers}
@@ -2287,6 +2319,9 @@ const Timeline = memo((props) => {
             <span>Start {formatClock(num(tooltip.item.startTime))}</span>
             <span>End {formatClock(num(tooltip.item.startTime) + num(tooltip.item.duration))}</span>
           </div>
+          {isControlItem(tooltip.item) ? (
+            <div className="mt-0.5 text-fg-secondary">Control action, {controlText(tooltip.item.control)}</div>
+          ) : null}
         </div>
       )}
     </div>

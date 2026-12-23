@@ -19,6 +19,7 @@ const COUNT_ENTITIES = [
   ["inventory", "Inventory"],
   ["firingProfiles", "Firing profiles"],
   ["receivers", "Receivers"],
+  ["dmxTypes", "DMX device types"],
   ["shows", "Shows"],
   ["racks", "Racks"],
 ];
@@ -107,8 +108,8 @@ export default function CloudSyncPanel() {
   return (
     <div className="flex flex-col gap-3">
       <p className="text-xs text-fg-muted leading-snug">
-        Push this device&apos;s inventory, firing profiles, receivers, shows, and
-        racks (including show audio) up to your cloud editor. Pushing is one-way
+        Push this device&apos;s inventory, firing profiles, receivers, DMX device
+        types, shows, and racks (including show audio) up to your cloud editor. Pushing is one-way
         (device → cloud) and safe to repeat — items already pushed are updated in
         place rather than duplicated.
       </p>

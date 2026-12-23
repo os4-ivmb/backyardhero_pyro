@@ -36,6 +36,9 @@
 //   receivers.insert(obj)              -> { changes }
 //   receivers.update(id, patch)        -> { changes }
 //   receivers.remove(id)               -> { changes }
+//   dmxTypes.list()                    -> device types[]   (util/dmx.js)
+//   dmxTypes.put(type)                 -> { changes }
+//   dmxTypes.remove(id)                -> { changes }
 
 import { caps } from '@/util/profile';
 import { resolveCtx } from './context';

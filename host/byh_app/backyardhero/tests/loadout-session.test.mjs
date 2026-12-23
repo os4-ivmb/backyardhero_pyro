@@ -142,3 +142,24 @@ test("password attempts are limited and a closed session cannot admit an in-flig
   await run({ action: "close", id }, owner);
   await late;
 });
+
+test("helpers can check off a light's address", async () => {
+  const run = createSessionService();
+  const type = { id: "a/b", manufacturer: "A", model: "B", mode: { name: "1", channels: [{}], groups: [] } };
+  const dmx = buildLoadout({ items: [], showReceivers: [{ id: "RX9", kind: "dmx", fixtures: [{ id: "f1", name: "Par", address: 5, type }] }] });
+  const room = await run({ ...create, plan: dmx, checked: ["d0/0"] }, owner);
+  const guest = await run({ ...join, id: room.id });
+  assert.equal(guest.plan.receivers[0].lights[0].address, 5);
+  assert.equal(guest.checks["d0/0"].name, "Host");
+  await run({ action: "close", id: room.id }, owner);
+});
+
+test("helpers can check off a control cue", async () => {
+  const run = createSessionService();
+  const control = { type: "CONTROL", name: "Fog relay", zone: "RX2", startTime: 1, duration: 2, control: { cue: 3, mode: "sustained" } };
+  const room = await run({ ...create, plan: buildLoadout({ items: [control] }), checked: [] }, owner);
+  const guest = await run({ ...join, id: room.id });
+  assert.deepEqual(guest.plan.receivers[0].cues[0].items.map(i => i.name), ["Fog relay"]);
+  assert.ok((await run({ action: "check", id: room.id, key: "c0/0", done: true, token: guest.token })).checks["c0/0"]);
+  await run({ action: "close", id: room.id }, owner);
+});

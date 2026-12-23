@@ -26,6 +26,13 @@ import {
 } from "@/util/showConfig";
 import ShowHealthStrip from "./ShowHealthStrip";
 import { setStepPressHandler, useStepButtonBound } from "@/util/stepHardwareButton";
+import { cueItems, fixtureIndex, isDmxItem, itemPlace, lightOf, lookItems, reportsDmx } from "@/util/dmx";
+import { sendDmx } from "@/util/dmxCommand";
+import { controlItems, cueNumber, isControlItem, receiverControls } from "@/util/control";
+import { turnOn } from "@/util/controlCues";
+import useShowReceiverVerification from "@/util/useShowReceiverVerification";
+import FixtureCheck from "@/components/dmx/FixtureCheck";
+import ControlCheck from "@/components/common/ControlCheck";
 
 // ---------------------------------------------------------------------------
 // Console for manual-sequence shows. There is no load / countdown: each step
@@ -61,7 +68,7 @@ function isEditableTarget(el) {
   return !!el?.isContentEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
-function StepCard({ step, variant, itemStatus, receiverLabels, fired }) {
+function StepCard({ step, variant, itemStatus, receiverLabels, lights, fired }) {
   const current = variant === "current";
   const staggered = step.fireMode === STEP_FIRE_STAGGERED && step.items.length > 1;
   return (
@@ -101,6 +108,8 @@ function StepCard({ step, variant, itemStatus, receiverLabels, fired }) {
               key={item.id}
               className={cn(
                 "flex items-stretch gap-2 rounded-sm border border-border-subtle bg-surface-1",
+                isDmxItem(item) && "border-dashed",
+                isControlItem(item) && "border-purple-500/70",
                 current ? "pr-2" : "pr-1"
               )}
             >
@@ -115,7 +124,7 @@ function StepCard({ step, variant, itemStatus, receiverLabels, fired }) {
                 </div>
                 {current ? (
                   <div className="truncate text-2xs text-fg-muted">
-                    {getTypeLabel(item.type)} · {receiverLabels?.[item.zone] || item.zone}:{item.target}
+                    {getTypeLabel(item.type)} · {itemPlace(item, receiverLabels, lights)}
                   </div>
                 ) : null}
               </div>
@@ -136,7 +145,7 @@ function StepCard({ step, variant, itemStatus, receiverLabels, fired }) {
 }
 
 export default function ManualSequenceConsole() {
-  const { stagedShow, setStagedShow, systemConfig } = useAppStore();
+  const { stagedShow, setStagedShow, systemConfig, saveConsoleSettings } = useAppStore();
   const stateData = useStateAppStore((s) => s.stateData);
   const { wsAlive, daemonActive, isArmed, startSwActive, isManualFire, isShowLoaded } = useAppMode();
 
@@ -169,14 +178,26 @@ export default function ManualSequenceConsole() {
     return out;
   }, [stagedShow?.showReceivers]);
 
+  const lights = useMemo(() => fixtureIndex(stagedShow?.showReceivers), [stagedShow?.showReceivers]);
+  const verification = useShowReceiverVerification();
+
   const receivers = stateData.fw_state?.receivers || systemConfig?.receivers || {};
   const receiverTimeoutMs = normalizeReceiverTimeoutMs(stateData.fw_state?.settings?.receiver_timeout_ms);
   const itemStatus = (item) => {
     if (kindByZone[String(item.zone)] === RECEIVER_KIND_BILUSOCN) {
       return { tone: "neutral", title: "433 MHz one-way TX (no status)" };
     }
+    if (isControlItem(item) && receiverControls(receivers[item.zone]) === false) {
+      return { tone: "danger", title: "This receiver's firmware does not support control actions" };
+    }
+    if (isDmxItem(item)) {
+      if (!lightOf(item, lights)) return { tone: "danger", title: "This light is no longer in the show" };
+      return reportsDmx(receivers[item.zone])
+        ? { tone: "ok", title: "Receiver online" }
+        : { tone: "danger", title: "Receiver offline, or no DMX board" };
+    }
     const r = Object.values(receivers).find(
-      (rx) => isPollableReceiver(rx) && rx.cues?.[item.zone]?.includes(item.target)
+      (rx) => isPollableReceiver(rx) && rx.cues?.[item.zone]?.includes(cueNumber(item))
     );
     if (!r) return { tone: "neutral", title: "No status from this receiver" };
     const lmt = r.status?.lmt;
@@ -276,32 +297,59 @@ export default function ManualSequenceConsole() {
         { headers: { "Content-Type": "application/json" } },
       );
     };
+    // The answer to a look can take a moment and must not hold up the step.
+    const sendLooks = async (looks) => {
+      const found = looks.filter((item) => lightOf(item, lights));
+      const error = (found.length && await sendDmx({
+        type: "dmx_look",
+        looks: found.map((item) => ({ receiver: String(item.zone), fixture: lightOf(item, lights), groups: item.dmx.groups })),
+      })) || (found.length < looks.length ? "a light is no longer in the show" : null);
+      if (error) setFireError((prev) => [prev, `Step ${step.number}: ${error}`].filter(Boolean).join(" "));
+    };
+    const sendControl = async (item) => {
+      const error = await turnOn(item.zone, cueNumber(item), item.control, Number(item.duration) || 0);
+      if (error) setFireError((prev) => [prev, `Step ${step.number}: ${error}`].filter(Boolean).join(" "));
+    };
+    const send = async (item) => {
+      if (isDmxItem(item)) void sendLooks([item]);
+      else if (isControlItem(item)) void sendControl(item);
+      else return sendFire(item);
+    };
     const CANCELLED = Symbol("cancelled");
     const spacingMs = step.fireMode === STEP_FIRE_STAGGERED ? step.intervalMs : 0;
+    // When everything fires at once, the cues go first, then the control
+    // actions, and the looks follow together in one command.
+    const items = spacingMs ? step.items : cueItems(step.items);
+    const looks = spacingMs ? [] : lookItems(step.items);
+    const controls = spacingMs ? [] : controlItems(step.items);
     const results = await Promise.allSettled(
-      step.items.map((item, i) => {
-        if (i === 0 || !spacingMs) return sendFire(item);
+      items.map((item, i) => {
+        if (i === 0 || !spacingMs) return send(item);
         return new Promise((resolve, reject) => {
           const t = setTimeout(() => {
             pendingFiresRef.current.delete(t);
-            sendFire(item).then(resolve, reject);
+            send(item).then(resolve, reject);
           }, i * spacingMs);
           pendingFiresRef.current.set(t, () => resolve(CANCELLED));
         });
       })
     );
+    controls.forEach(sendControl);
+    if (looks.length) sendLooks(looks);
     const failed = results.filter((r) => r.status === "rejected").length;
     const cancelled = results.filter((r) => r.status === "fulfilled" && r.value === CANCELLED).length;
     setLastFired({ number: step.number, at: now, failed });
     const problems = [];
     if (failed) {
-      problems.push(`${failed} of ${step.items.length} fire command${step.items.length === 1 ? "" : "s"} failed to send`);
+      problems.push(`${failed} of ${items.length} fire command${items.length === 1 ? "" : "s"} failed to send`);
     }
     if (cancelled) {
       problems.push(`${cancelled} cue${cancelled === 1 ? " was" : "s were"} cancelled before firing`);
     }
-    if (problems.length) setFireError(`Step ${step.number}: ${problems.join("; ")}.`);
-  }, [steps, index, kindByZone, setCursor]);
+    if (problems.length) {
+      setFireError((prev) => [prev, `Step ${step.number}: ${problems.join("; ")}.`].filter(Boolean).join(" "));
+    }
+  }, [steps, index, kindByZone, lights, setCursor]);
 
   const jog = useCallback(
     (delta) => setCursor((c) => {
@@ -385,7 +433,7 @@ export default function ManualSequenceConsole() {
     <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col gap-3">
       <Card padding="md" tone={started ? "armed" : "raised"} className="flex flex-col gap-3">
         <div className="flex items-center gap-3 flex-wrap">
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 max-sm:basis-full">
             <div className="eyebrow">Staged show · Manual sequence</div>
             <h2 className="text-2xl font-semibold text-fg-primary truncate tracking-tight">
               {stagedShow?.name || "Untitled"}
@@ -498,6 +546,14 @@ export default function ManualSequenceConsole() {
         ) : null}
       </Card>
 
+      <ControlCheck show={stagedShow} />
+      <FixtureCheck
+        results={verification.results}
+        onChangeShow={(id, fixtures) => saveConsoleSettings(stagedShow.id, {
+          showReceivers: stagedShow.showReceivers.map((e) => (e.id === id ? { ...e, fixtures } : e)),
+        })}
+      />
+
       <ShowHealthStrip connectivityOnly />
 
       <Card padding="none" tone="inset" className="overflow-hidden">
@@ -514,6 +570,7 @@ export default function ManualSequenceConsole() {
                   variant="prev"
                   itemStatus={itemStatus}
                   receiverLabels={receiverLabels}
+                  lights={lights}
                   fired={{ prev: firedPrev }}
                 />
               ) : null}
@@ -526,6 +583,7 @@ export default function ManualSequenceConsole() {
                   variant="current"
                   itemStatus={itemStatus}
                   receiverLabels={receiverLabels}
+                  lights={lights}
                   fired={{ live: started }}
                 />
               ) : (
@@ -537,10 +595,10 @@ export default function ManualSequenceConsole() {
             </div>
             <div className="hidden md:flex justify-start items-center gap-3">
               {next1 ? (
-                <StepCard step={next1} variant="next" itemStatus={itemStatus} receiverLabels={receiverLabels} />
+                <StepCard step={next1} variant="next" itemStatus={itemStatus} receiverLabels={receiverLabels} lights={lights} />
               ) : null}
               {next2 ? (
-                <StepCard step={next2} variant="next2" itemStatus={itemStatus} receiverLabels={receiverLabels} />
+                <StepCard step={next2} variant="next2" itemStatus={itemStatus} receiverLabels={receiverLabels} lights={lights} />
               ) : null}
             </div>
           </div>

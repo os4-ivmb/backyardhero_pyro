@@ -11,10 +11,13 @@ import useAppMode from "@/design/useAppMode";
 import { cn, Stat, Dot, Badge } from "@/design";
 import Toast from "../common/Toast";
 import GpioOverrideBar from "../shell/GpioOverrideBar";
+import ControlOnBar from "../shell/ControlOnBar";
+import { VirtualSwitchList, VirtualSwitchSummary } from "../shell/VirtualSwitches";
 import DongleLinkIcon from "../common/DongleLinkIcon";
 import { summarizeReceivers } from "@/util/receivers";
 import { HARDWARE } from "@/util/clientEnv";
 import { fwOutOfDate, latestForBoard } from "@/util/firmwareVersion";
+import { virtualSwitchView } from "@/util/virtualSwitches";
 import { DONGLE_DEFAULTS, DONGLE_LINK_WIRELESS, selectSerialPayload } from "@/util/dongleLink";
 
 // ---------------------------------------------------------------------------
@@ -178,6 +181,7 @@ export default function MobileStatusBar() {
   const dismissToast = (id) => setToasts((p) => p.filter((t) => t.id !== id));
 
   const linkOk = isConnected && wsAlive;
+  const switches = virtualSwitchView(stateData.fw_state, linkOk);
   const daemonTone = !linkOk ? "neutral" : daemonActive ? "ok" : "danger";
   const daemonLabel = !linkOk ? "—" : daemonActive ? "Active" : "Down";
 
@@ -269,6 +273,7 @@ export default function MobileStatusBar() {
       {/* Anchored software-override banner. Self-hides when nothing is
           forced; full-bleed above the status sheet so it's unmissable. */}
       <GpioOverrideBar compact />
+      <ControlOnBar compact />
 
       <div className="px-2">
         {/* Top row: hero summary + expander toggle. Tap anywhere on the
@@ -370,6 +375,19 @@ export default function MobileStatusBar() {
           </span>
         </button>
 
+        {/* Its own line: beside the items above it would squeeze out the
+            base name and its warnings on a 360px phone. */}
+        {switches && !expanded ? (
+          <button
+            type="button"
+            onClick={() => setExpanded(true)}
+            aria-expanded={false}
+            className="w-full h-8 flex items-center border-t border-border-subtle text-xs text-fg-secondary"
+          >
+            <VirtualSwitchSummary view={switches} />
+          </button>
+        ) : null}
+
         {expanded ? (
           <div className="pb-2 pt-1 border-t border-border-subtle grid grid-cols-2 gap-2 text-xs">
             <div className="flex items-center justify-between">
@@ -397,6 +415,7 @@ export default function MobileStatusBar() {
             {linkOk && switchlessBase ? (
               <span className="col-span-2 text-xs text-fg-secondary">Switchless USB base · No physical switch inputs</span>
             ) : null}
+            <VirtualSwitchList fw={stateData.fw_state} live={linkOk} className="col-span-2" />
             {dongleTone === "danger" && dongleLabel === "Silent" ? (
               <button
                 type="button"

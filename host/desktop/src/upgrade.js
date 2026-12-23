@@ -11,6 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
+const { cleanPythonEnv } = require('./pyenv');
 
 const KEEP_PREUPDATE = 3;
 const BACKUP_TIMEOUT_MS = 60 * 1000;
@@ -68,7 +69,7 @@ function pruneBackups(dataDir, keep = KEEP_PREUPDATE) {
 
 function backupDatabase(pythonBin, src, dst, timeoutMs = BACKUP_TIMEOUT_MS) {
   return new Promise((resolve) => {
-    execFile(pythonBin, ['-c', BACKUP_SNIPPET, src, dst], { timeout: timeoutMs, windowsHide: true }, (err, _out, stderr) => {
+    execFile(pythonBin, ['-c', BACKUP_SNIPPET, src, dst], { timeout: timeoutMs, windowsHide: true, env: cleanPythonEnv() }, (err, _out, stderr) => {
       if (err) {
         try { fs.unlinkSync(dst); } catch { /* ignore */ }
         resolve({ ok: false, error: (stderr && String(stderr).trim()) || err.message });
@@ -77,6 +78,11 @@ function backupDatabase(pythonBin, src, dst, timeoutMs = BACKUP_TIMEOUT_MS) {
       }
     });
   });
+}
+
+/** True when the backup failed because the bundled Python itself is broken or missing. */
+function isBrokenPython(error) {
+  return /ModuleNotFoundError|ImportError|ENOENT|init_fs_encoding|python\d+\.dll/i.test(String(error || ''));
 }
 
 /**
@@ -112,4 +118,4 @@ async function prepareUpgrade({ dataDir, version, pythonBin, log = () => {} }) {
   return result;
 }
 
-module.exports = { prepareUpgrade, writeHostVersion, readHostVersion, compareVersions, backupDatabase };
+module.exports = { prepareUpgrade, writeHostVersion, readHostVersion, compareVersions, backupDatabase, isBrokenPython };

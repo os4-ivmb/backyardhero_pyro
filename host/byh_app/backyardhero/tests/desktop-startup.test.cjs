@@ -147,3 +147,67 @@ test('main.log buffers lines logged before init', () => {
     fs.rmSync(dir, { recursive: true });
   }
 });
+
+const { cleanPythonEnv } = require('../../../desktop/src/pyenv');
+const { writeManifest, checkBundle, MANIFEST } = require('../../../desktop/src/bundlecheck');
+const { isBrokenPython } = require('../../../desktop/src/upgrade');
+
+test('python env: drops the user\'s own Python settings, whatever their case', () => {
+  const env = cleanPythonEnv({ PATH: '/bin', PYTHONHOME: '/x', PythonPath: '/y', BYH_DATA_DIR: '/d' });
+  assert.equal(env.PATH, '/bin');
+  assert.equal(env.BYH_DATA_DIR, '/d');
+  assert.equal(env.PYTHONHOME, undefined);
+  assert.equal(env.PythonPath, undefined);
+  assert.equal(env.PYTHONNOUSERSITE, '1');
+});
+
+test('upgrade: a PYTHONPATH on the machine cannot break the backup', async (t) => {
+  const py = python();
+  if (!py) {
+    t.skip('no python with sqlite3');
+    return;
+  }
+  const dir = tmpdir();
+  const saved = process.env.PYTHONPATH;
+  try {
+    // A foreign sqlite3 that fails exactly like the reported error.
+    fs.writeFileSync(path.join(dir, 'sqlite3.py'), 'raise ModuleNotFoundError("No module named \'sqlite3\'")');
+    execFileSync(py, ['-c', `import sqlite3; sqlite3.connect(${JSON.stringify(path.join(dir, 'backyardhero.db'))}).execute("create table t(x)")`]);
+    process.env.PYTHONPATH = dir;
+    const r = await prepareUpgrade({ dataDir: dir, version: '1.0.0', pythonBin: py });
+    assert.equal(r.error, null);
+    assert.ok(r.backup);
+  } finally {
+    if (saved === undefined) delete process.env.PYTHONPATH;
+    else process.env.PYTHONPATH = saved;
+    fs.rmSync(dir, { recursive: true });
+  }
+});
+
+test('install check: finds missing files and a missing list', async () => {
+  const dir = tmpdir();
+  const lib = path.join(dir, 'python', 'Lib');
+  fs.mkdirSync(path.join(lib, 'sqlite3'), { recursive: true });
+  fs.writeFileSync(path.join(lib, 'os.py'), 'x');
+  fs.writeFileSync(path.join(lib, 'sqlite3', '__init__.py'), 'x');
+  try {
+    assert.equal((await checkBundle(dir)).ok, false);
+    assert.equal(writeManifest(dir), 2);
+    assert.deepEqual(await checkBundle(dir), { ok: true, total: 2, bad: [] });
+    // Written again over an existing list: the list never lists itself.
+    assert.equal(writeManifest(dir), 2);
+    fs.rmSync(path.join(lib, 'sqlite3'), { recursive: true });
+    assert.deepEqual(await checkBundle(dir), { ok: false, total: 2, bad: ['python/Lib/sqlite3/__init__.py'] });
+    fs.rmSync(path.join(dir, MANIFEST));
+    assert.deepEqual((await checkBundle(dir)).bad, [MANIFEST]);
+  } finally {
+    fs.rmSync(dir, { recursive: true });
+  }
+});
+
+test('upgrade: tells a broken Python from a failed backup', () => {
+  assert.equal(isBrokenPython("ModuleNotFoundError: No module named 'sqlite3'"), true);
+  assert.equal(isBrokenPython('spawn C:\\x\\python.exe ENOENT'), true);
+  assert.equal(isBrokenPython('sqlite3.OperationalError: database or disk is full'), false);
+  assert.equal(isBrokenPython('sqlite3.DatabaseError: file is not a database'), false);
+});

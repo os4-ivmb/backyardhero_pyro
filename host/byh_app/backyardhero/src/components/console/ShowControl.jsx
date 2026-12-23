@@ -16,6 +16,8 @@ import {
   totalShowAudioDuration,
 } from "@/utils/audioTracks";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
+import FixtureCheck from "@/components/dmx/FixtureCheck";
+import ControlCheck from "@/components/common/ControlCheck";
 import useHostAudioPlayerMissing, { missingPlayerText } from "@/util/useHostAudioPlayerMissing";
 import { asyncPrompt, asyncAlert } from "@/components/common/AsyncPrompt";
 
@@ -843,10 +845,20 @@ export default function ShowControl({
         </div>
       </div>
 
+      {!isShowLoaded ? <ControlCheck show={stagedShow} /> : null}
+
       {/* Receiver verification banner. Shown ONLY when the staged show
           has verification errors AND it isn't already loaded — at that
           point the daemon is already enforcing whatever set of receivers
           the load wired up, so warning here would be noise. */}
+      {!isShowLoaded ? (
+        <FixtureCheck
+          results={showRcvVerification.results}
+          onChangeShow={(id, fixtures) => saveConsoleSettings(stagedShow.id, {
+            showReceivers: stagedShow.showReceivers.map((e) => (e.id === id ? { ...e, fixtures } : e)),
+          })}
+        />
+      ) : null}
       {!isShowLoaded && showRcvVerification.hasError ? (
         <div className="flex items-start gap-2 rounded-sm border border-danger/40 bg-danger-bg/60 px-3 py-2 text-xs text-danger-fg">
           <FaTriangleExclamation className="mt-0.5 shrink-0" aria-hidden />

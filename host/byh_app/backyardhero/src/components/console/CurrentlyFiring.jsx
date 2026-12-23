@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { controlText, cueNumber, isControlItem } from "@/util/control";
+import { fixtureIndex, isDmxItem, lightOf } from "@/util/dmx";
 
 // "Currently Firing" tiles, shared by the desktop ShowDetails drawer and the
 // mobile console's details card. One tile per cue whose timeline bar spans
@@ -27,6 +29,8 @@ export default function CurrentlyFiring({ show, timeCursor }) {
     return out;
   }, [show?.showReceivers]);
 
+  const lights = useMemo(() => fixtureIndex(show?.showReceivers), [show?.showReceivers]);
+
   const t = num(timeCursor);
   const firing = (show?.items || [])
     .filter((item) => {
@@ -45,15 +49,16 @@ export default function CurrentlyFiring({ show, timeCursor }) {
         const receiver = item.zone ? receiverLabels[item.zone] || item.zone : null;
         return (
           <div
-            key={item.id ?? `${item.zone}:${item.target}:${item.startTime}:${i}`}
-            className="flex flex-col justify-between gap-2 rounded-md border border-border-subtle bg-surface-2 px-3 py-2 min-h-[64px]"
+            key={item.id ?? `${item.zone}:${cueNumber(item)}:${item.startTime}:${i}`}
+            className={`flex flex-col justify-between gap-2 rounded-md border bg-surface-2 px-3 py-2 min-h-[64px] ${isControlItem(item) ? "border-purple-500/70" : "border-border-subtle"}`}
           >
             <span className="font-medium text-fg-primary truncate" title={item.name}>
               {item.name || "Unnamed item"}
             </span>
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="text-fg-secondary truncate">
-                {receiver ? `${receiver} · Cue ${item.target ?? "?"}` : "No cue"}
+                {isDmxItem(item) ? `${receiver} · ${lightOf(item, lights)?.name || "Missing light"}`
+                  : receiver ? `${receiver} · Cue ${cueNumber(item) ?? "?"}${isControlItem(item) ? ` · ${controlText(item.control)}` : ""}` : "No cue"}
               </span>
               <span className="num tabular-nums text-fg-primary shrink-0">
                 {fmtRemaining(remaining)}

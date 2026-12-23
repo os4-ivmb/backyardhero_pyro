@@ -10,6 +10,7 @@ function library(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'byh-library-'));
   const modules = {};
   const load = name => {
+    if (/^\.\/.+\.js$/.test(name)) name = '@/util/' + name.slice(2, -3);
     if (!name.startsWith('@/')) return require(name);
     if (modules[name]) return modules[name];
     const file = path.join(__dirname, '../src', name.slice(2) + '.js');
@@ -134,4 +135,29 @@ test('portable backup includes local media and a missing file report, excluding 
   assert.deepEqual(JSON.parse(entries['missing-media.json']), ['/api/inventory/image/missing.png']);
   assert.equal(entries['backyardhero.db'].includes('cloud_sync_account'), false);
   assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name='cloud_sync_account'").get());
+});
+
+test('device types and receiver fixtures are stored, restored and cleared', async t => {
+  const { sql, repo, db } = library(t);
+  const type = { id: 'acme/par', manufacturer: 'Acme', model: 'Par', kind: 'par', modes: [{ name: '3', channels: [], groups: [] }] };
+  await repo.dmxTypes.put(type);
+  await repo.dmxTypes.put({ ...type, kind: 'other' });
+  assert.deepEqual(await repo.dmxTypes.list(), [{ ...type, kind: 'other' }]);
+
+  await repo.receivers.insert({ id: 'RX1', type: 'T' });
+  assert.equal((await repo.receivers.getById('RX1')).fixtures, null);
+  const fixtures = [{ id: 'f1', name: 'Left', address: 1, type: 'acme/par', mode: '3', uid: null }];
+  await repo.receivers.update('RX1', { fixtures });
+  await repo.receivers.update('RX1', { label: 'Lights' });
+  assert.deepEqual((await repo.receivers.getById('RX1')).fixtures, fixtures);
+
+  const backup = db.name + '.backup';
+  await db.backup(backup);
+  await repo.receivers.update('RX1', { fixtures: null });
+  assert.equal((await repo.receivers.getById('RX1')).fixtures, null);
+  await repo.dmxTypes.remove(type.id);
+  sql.prepareImport(backup);
+  sql.restoreImport(db, backup);
+  assert.equal((await repo.dmxTypes.list()).length, 1);
+  assert.deepEqual((await repo.receivers.getById('RX1')).fixtures, fixtures);
 });

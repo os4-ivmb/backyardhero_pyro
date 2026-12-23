@@ -79,6 +79,16 @@ Outputs land in `host/desktop/dist/` (`.dmg` on macOS, `.exe` on Windows).
 > `resources/ffmpeg/ffmpeg(.exe)` before packaging to bundle it; otherwise the
 > app falls back to an `ffmpeg` on the system `PATH`.
 
+## Incomplete installs
+
+`scripts/after-pack.cjs` runs the packaged Python (imports plus a real database
+backup) and fails the build if anything is missing. It also lists every
+packaged file in `resources/bundle-files.json`. On the first start of each
+version the app checks that list. If files are missing, for example because
+Windows was restarted during a silent update, it says so and links to the
+installer. Every Python child runs without the user's own `PYTHON*` variables
+(`src/pyenv.js`).
+
 ## CI
 
 `.github/workflows/build-desktop.yml` builds Windows x64 and macOS arm64

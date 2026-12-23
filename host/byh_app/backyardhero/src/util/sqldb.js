@@ -239,6 +239,7 @@ function initializeDatabase(db, seed = true) {
       radio INTEGER,
       cues_available INTEGER,
       config_data TEXT NOT NULL DEFAULT '{}', -- JSON: { fire_duration_ms?: number, ... }
+      fixtures TEXT, -- JSON array of lights on a DMX receiver; NULL on a cue receiver
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
     );
@@ -370,6 +371,7 @@ function initializeDatabase(db, seed = true) {
       `ALTER TABLE Receivers ADD COLUMN radio INTEGER`,
       `ALTER TABLE Receivers ADD COLUMN cues_available INTEGER`,
       `ALTER TABLE Receivers ADD COLUMN config_data TEXT NOT NULL DEFAULT '{}'`,
+      `ALTER TABLE Receivers ADD COLUMN fixtures TEXT`,
     ]) {
       try {
         db.exec(sql);
@@ -380,6 +382,20 @@ function initializeDatabase(db, seed = true) {
         }
       }
     }
+
+    // The operator's DMX device types (util/dmx.js). The daemon reads `data`
+    // when it loads a show, for lights saved on a receiver but not in the show.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS DmxDeviceTypes (
+        id TEXT PRIMARY KEY NOT NULL,
+        manufacturer TEXT NOT NULL,
+        model TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'other',
+        data TEXT NOT NULL, -- JSON: the whole device type
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+      );
+    `);
 
     if (seed) seedReceiversFromSystemCfgIfEmpty(db);
   } catch (err) {
@@ -512,8 +528,8 @@ function prepareQueries(db) {
     getAll: db.prepare(`SELECT * FROM Receivers ORDER BY id`),
     getById: db.prepare(`SELECT * FROM Receivers WHERE id = ?`),
     insert: db.prepare(`
-      INSERT INTO Receivers (id, label, type, cues_data, enabled, metadata, configuration_version, config_data)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+      INSERT INTO Receivers (id, label, type, cues_data, enabled, metadata, configuration_version, config_data, fixtures)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
     `),
     // The COALESCE-with-current-row pattern lets callers PATCH any subset of
     // columns without clobbering the others. configuration_version bumps on
@@ -533,6 +549,7 @@ function prepareQueries(db) {
         board_version = COALESCE(?, board_version),
         cues_available = COALESCE(?, cues_available),
         config_data = COALESCE(?, config_data),
+        fixtures = COALESCE(?, fixtures),
         configuration_version = configuration_version + 1,
         updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
@@ -545,6 +562,8 @@ function prepareQueries(db) {
     let cues = {};
     let metadata = {};
     let configData = {};
+    let fixtures = null;
+    try { fixtures = row.fixtures ? JSON.parse(row.fixtures) : null; } catch { fixtures = null; }
     try { cues = row.cues_data ? JSON.parse(row.cues_data) : {}; } catch { cues = {}; }
     try { metadata = row.metadata ? JSON.parse(row.metadata) : {}; } catch { metadata = {}; }
     try { configData = row.config_data ? JSON.parse(row.config_data) : {}; } catch { configData = {}; }
@@ -554,13 +573,14 @@ function prepareQueries(db) {
       cues_data: cues,
       metadata,
       config_data: configData,
+      fixtures: Array.isArray(fixtures) ? fixtures : null,
     };
   }
 
   const receiverQueries = {
     getAll: () => _receiverStmts.getAll.all().map(_hydrateReceiverRow),
     getById: (id) => _hydrateReceiverRow(_receiverStmts.getById.get(id)),
-    insert: ({ id, label, type, cues_data = {}, enabled = true, metadata = {}, config_data = {} }) => {
+    insert: ({ id, label, type, cues_data = {}, enabled = true, metadata = {}, config_data = {}, fixtures = null }) => {
       return _receiverStmts.insert.run(
         id,
         label || id,
@@ -569,6 +589,7 @@ function prepareQueries(db) {
         enabled ? 1 : 0,
         JSON.stringify(metadata),
         JSON.stringify(config_data),
+        fixtures ? JSON.stringify(fixtures) : null,
       );
     },
     /**
@@ -577,11 +598,13 @@ function prepareQueries(db) {
      * (with `.changes`).
      *
      * Pass numbers (or null to clear) for fw_version/board_version/cues_available;
-     * pass an object for config_data (it'll be JSON.stringified).
+     * pass an object for config_data (it'll be JSON.stringified). Pass null
+     * for fixtures to make a DMX receiver a cue receiver again; it is stored
+     * as JSON null, because SQL NULL means "leave alone" here.
      */
     update: (id, {
       label, type, cues_data, enabled, metadata,
-      fw_version, board_version, cues_available, config_data,
+      fw_version, board_version, cues_available, config_data, fixtures,
     } = {}) => {
       return _receiverStmts.update.run(
         label === undefined ? null : label,
@@ -593,17 +616,29 @@ function prepareQueries(db) {
         board_version === undefined ? null : board_version,
         cues_available === undefined ? null : cues_available,
         config_data === undefined ? null : JSON.stringify(config_data),
+        fixtures === undefined ? null : JSON.stringify(fixtures),
         id,
       );
     },
     delete: (id) => _receiverStmts.delete.run(id),
   };
 
-  return { showQueries, inventoryQueries, firingProfileQueries, rackQueries, receiverQueries };
+  const dmxTypeQueries = {
+    getAll: db.prepare('SELECT data FROM DmxDeviceTypes ORDER BY manufacturer COLLATE NOCASE, model COLLATE NOCASE'),
+    put: db.prepare(`
+      INSERT INTO DmxDeviceTypes (id, manufacturer, model, kind, data)
+      VALUES (@id, @manufacturer, @model, @kind, @data)
+      ON CONFLICT(id) DO UPDATE SET manufacturer = excluded.manufacturer, model = excluded.model,
+        kind = excluded.kind, data = excluded.data, updated_at = CURRENT_TIMESTAMP
+    `),
+    delete: db.prepare('DELETE FROM DmxDeviceTypes WHERE id = ?'),
+  };
+
+  return { showQueries, inventoryQueries, firingProfileQueries, rackQueries, receiverQueries, dmxTypeQueries };
 }
 // Restore application data through SQLite so readers see either the complete
 // old snapshot or the complete new one, even with a second WAL connection.
-const restoreTables = ['Show', 'inventory', 'Receivers', 'racks', 'inventoryFiringProfile'];
+const restoreTables = ['Show', 'inventory', 'Receivers', 'racks', 'inventoryFiringProfile', 'DmxDeviceTypes'];
 
 export function prepareImport(file) {
   const staged = new Database(file, { fileMustExist: true });

@@ -86,3 +86,83 @@ static_assert(sizeof(ReceiverConfigExt) == 8, "config extension layout changed")
 
 #define RECEIVER_CONFIG_RESPONSE_LEN 17
 #define RECEIVER_CONFIG_RESPONSE_EXT_LEN (RECEIVER_CONFIG_RESPONSE_LEN + 8)
+
+// DMX expansion. Integers in these packed messages are little-endian. The
+// fixture UID and coarse/fine level bytes retain their order on the cable.
+#define DMX_LOAD_BEGIN  24
+#define DMX_LOAD_DATA   25
+#define DMX_LOAD_COMMIT 26
+#define DMX_SET         27
+#define DMX_RDM         28
+#define DMX_RDM_REPLY   29
+
+#define STATE_FLAG_DMX  0x20
+#define DONGLE_CAPS_DMX 0x200
+#define DMX_SHOW_FORMAT 1
+#define DMX_SHOW_MAX_BYTES 131072
+#define DMX_PIECE_NRF   28
+#define DMX_PIECE_SX    118
+#define DMX_SET_MAX_NRF 23
+#define DMX_SET_MAX_SX  113
+
+enum DmxState : uint8_t {
+  DMX_EMPTY, DMX_LOADING, DMX_LOADED, DMX_PLAYING, DMX_PAUSED, DMX_ENDED, DMX_FAILED
+};
+
+struct DmxLoadBeginMessage {
+  uint8_t type, format;
+  uint16_t gen, showId;
+  uint32_t totalBytes, crc32;
+  uint8_t pieceSize, flags;
+  uint16_t reserved;
+} __attribute__((packed));
+
+struct DmxLoadDataMessage { // followed by the piece
+  uint8_t type, genLow;
+  uint16_t seq;
+} __attribute__((packed));
+
+struct DmxLoadCommitMessage {
+  uint8_t type, flags;
+  uint16_t gen;
+  uint32_t crc32;
+} __attribute__((packed));
+
+struct DmxSetMessage { // followed by one repeated value or countM1 + 1 values
+  uint8_t type, id;
+  uint16_t chanKind, fade10ms, hold10ms;
+  uint8_t countM1;
+} __attribute__((packed));
+
+struct DmxStatus { // replaces both continuity words when STATE_FLAG_DMX is set
+  uint8_t state, fault, loadError, fps;
+  uint16_t gen, nextSeq;
+  uint32_t crc32;
+  uint16_t eventCount;
+  uint8_t flags, version;
+} __attribute__((packed));
+
+struct DmxRdmMessage {
+  uint8_t type, id, op, index, uid[6];
+  uint16_t value;
+  uint8_t offset, reserved;
+} __attribute__((packed));
+
+struct DmxRdmReply { // followed by 0..26 bytes of data
+  uint8_t type, id, op, result, index, total;
+} __attribute__((packed));
+
+struct DmxRdmLight {
+  uint8_t uid[6];
+  uint16_t model, category, footprint, address;
+  uint8_t mode, modes;
+  uint32_t software;
+  uint8_t flags;
+} __attribute__((packed));
+
+static_assert(sizeof(DmxLoadBeginMessage) == 18 && sizeof(DmxLoadDataMessage) == 4 &&
+              sizeof(DmxLoadCommitMessage) == 8 && sizeof(DmxSetMessage) == 9,
+              "DMX command layout changed");
+static_assert(sizeof(DmxStatus) == 16 && sizeof(DmxRdmMessage) == 14 &&
+              sizeof(DmxRdmReply) == 6 && sizeof(DmxRdmLight) == 21,
+              "DMX status or RDM layout changed");
