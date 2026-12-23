@@ -2,7 +2,8 @@ import React, { useEffect, useState } from "react";
 import { Button, Card } from "@/design";
 import useAppStore from "@/store/useAppStore";
 
-const labels = { shell_pack_propose: "Shell pack", dmx_propose: "DMX device type", visual_propose: "3D visuals" };
+const labels = { shell_pack_propose: "Shell pack", piece_propose: "Inventory piece",
+  dmx_propose: "DMX device type", visual_propose: "3D visuals" };
 
 export default function McpInventoryReviews() {
   const [pending, setPending] = useState([]);
@@ -21,9 +22,11 @@ export default function McpInventoryReviews() {
         const rows = await res.json();
         // A link can open in a separate browser from Electron, where a
         // BroadcastChannel message does not reach this inventory view.
-        if (previous?.some(old => !rows.some(row => row.id === old.id && row.count === old.count))) {
+        const completed = previous?.filter(old => !rows.some(row => row.id === old.id && row.count === old.count));
+        if (completed?.length) {
           useAppStore.getState().fetchInventory();
           useAppStore.getState().fetchDmxTypes();
+          if (completed.some(row => row.kind === "piece_propose")) useAppStore.getState().shotProfileChanged();
         }
         previous = rows;
         setPending(rows);

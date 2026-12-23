@@ -78,6 +78,18 @@ test("discovery includes core and inventory tools but never an approval action",
   assert.equal((await request(rpc("unknown/method"))).body.error.code, -32601);
 });
 
+test("new clients discover the product research, shot timing and manual workflows", async () => {
+  const init = await request(rpc("initialize"));
+  assert.match(init.body.result.instructions, /except fuse.*watch.*exact product/i);
+  const list = await request(rpc("tools/list"));
+  const byName = Object.fromEntries(list.body.result.tools.map(t => [t.name, t]));
+  assert.match(byName.shell_pack_propose.description, /video.*average.*5 seconds.*numbered descriptions.*box photos/i);
+  assert.match(byName.dmx_propose.description, /manual.*asking.*complete channel map/i);
+  assert.match(byName.piece_propose.description, /watch.*video.*colored shot timings/i);
+  assert.match(byName.visual_propose.description, /video.*piece_propose.*preserve/i);
+  assert.deepEqual(byName.piece_propose.inputSchema.required, ["operation", "video", "simulation3d"]);
+});
+
 test("a tool call forwards only its arguments and returns MCP text content", async () => {
   const args = { query: "blue ring", min_on_hand: 0 };
   const result = { items: [{ item_id: 5, matching_shell_numbers: [4] }] };

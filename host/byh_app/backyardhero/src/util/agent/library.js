@@ -2,6 +2,7 @@
 // Read-only projections: the agent makes the musical and design choices.
 import { parseMetadata, getSegments, segmentLabel } from "../segments.js";
 import { savedEffect, shellEntries, isColor } from "../simulation/effects.js";
+import { videoReference } from "../simulation/video.js";
 import { dbReceiverCueCount, SHOW_RECEIVER_MAX_CUES, BILUSOCN_RECEIVER_TYPE } from "../showReceivers.js";
 
 export const COLOR_NAMES = [
@@ -141,8 +142,10 @@ export function itemDetails(inventory, profiles, ids) {
     const effect = savedEffect(item);
     const shells = shellEntries(item);
     const sections = getSegments(item);
+    const video = videoReference(item);
     found.push({
       ...itemSummary(item, byId.get(id)),
+      ...(video && { video: { youtube_id: video.videoId, start_s: video.start, offset_s: video.offset } }),
       fuse_delay_s: numberOrNull(item.fuse_delay),
       lift_delay_s: numberOrNull(item.lift_delay),
       ...(shots.length ? {

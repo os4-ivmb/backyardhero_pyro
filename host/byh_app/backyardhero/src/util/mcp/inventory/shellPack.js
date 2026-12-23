@@ -1,16 +1,22 @@
 import { z } from "zod";
 import { isMissingNonNegative } from "../../requiredNumber.js";
 import { normalizeVisualEffect, visualEffectSchema } from "./visual.js";
+import { newVideoFields, productVideo } from "./video.js";
 
 const maxShells = 24;
 const packNumber = z.int().min(1).max(maxShells);
 const shellRow = z.strictObject({
-  number: packNumber.describe("Printed shell number. Omit unknown rows and keep the other numbers unchanged."),
-  description: z.string().trim().max(2000).optional(),
-  colors: z.array(z.string().regex(/^#[0-9A-Fa-f]{6}$/, "Use #RRGGBB colors.")).max(32).optional(),
-  effects: z.array(z.string().trim().min(1).max(80)).max(64).optional(),
-  source: z.string().trim().min(1).max(512).optional().describe("Short evidence label for review only, e.g. box photo 2."),
-  simulation3d: visualEffectSchema.optional(),
+  number: packNumber.describe("Keep the printed shell number, including gaps. Never infer it from video playback order."),
+  description: z.string().trim().max(2000).optional()
+    .describe("Transcribe the matching Quick Add line without its number. Preserve transitions and secondary effects."),
+  colors: z.array(z.string().regex(/^#[0-9A-Fa-f]{6}$/, "Use #RRGGBB colors.")).max(32).optional()
+    .describe("Include every identified color across all stages in order, once each, as #RRGGBB. Omit unknown colors."),
+  effects: z.array(z.string().trim().min(1).max(80)).max(64).optional()
+    .describe("Use visual_schema.shell_labels for Quick Add tags. Include all identified effects, e.g. BROCADE_CROWN and STROBE."),
+  source: z.string().trim().min(1).max(512).optional()
+    .describe("Cite the numbered list or box photo supporting this specific shell. Shown only during review."),
+  simulation3d: visualEffectSchema.optional()
+    .describe("Use visual_schema to build a BYH v1 effect or v2 timeline matching this shell's colors, effects and transitions."),
   replace_existing: z.boolean().optional().describe("Explicitly replace this number's saved 3D preview."),
 });
 
@@ -22,10 +28,20 @@ export const shellPackSchema = z.strictObject({
   type: z.literal("AERIAL_SHELL").optional(),
   name: z.string().trim().max(250).optional(),
   manufacturer: z.string().trim().min(1).max(250).optional(),
-  fuse_delay: z.number().nonnegative().optional().describe("Seconds. Omit if unknown."),
-  lift_delay: z.number().nonnegative().optional().describe("Seconds. Omit if unknown."),
+  video: productVideo.optional().describe("Identify the exact product demo used for the lift estimate and visuals. For an update this is review evidence only."),
+  timing_notes: z.string().trim().min(1).max(512).optional()
+    .describe("For review, give the lift sample count, range, uncertainty and any fuse assumption."),
+  fuse_delay: z.number().nonnegative().optional().describe(
+    "Seconds from ignition to launch. For a new pack, use a known value or propose 5 seconds as a BYH assumption and tell the user. " +
+    "Preserve existing values on update unless explicitly changing them."),
+  lift_delay: z.number().nonnegative().optional().describe(
+    "Seconds from launch to burst. Find and analyze a demo video of the exact product and pack size. " +
+    "Average clear launch-to-burst pairs, excluding cuts and ambiguous overlaps. Report the video, sample count, estimate and uncertainty to the user. " +
+    "Omit if unreliable or if keeping an existing value."),
   pack_size: packNumber.optional().describe("Total numbered positions, required for a new pack. Never reduces an existing pack."),
-  shells: z.array(shellRow).max(maxShells).describe("Only the numbered changes. Omitted rows and fields are preserved."),
+  shells: z.array(shellRow).max(maxShells).describe(
+    "First find the exact pack's numbered descriptions (Quick Add, one per line). For missing entries, look for box photos showing numbers and effects together. " +
+    "Supply only verified numbered changes. Omitted rows and fields are preserved."),
 });
 
 // A malformed stored value must not turn a partial edit into a replacement.
@@ -116,7 +132,7 @@ export function proposeShellPack(existing, input) {
   const after = existing ? { ...existing, metadata } : {
     type: "AERIAL_SHELL", name: "", source: "user_created", available_ct: 0,
     duration: null, fuse_delay: null, lift_delay: null, burn_rate: null, color: null,
-    unit_cost: null, image: null, youtube_link: null, youtube_link_start_sec: null, metadata,
+    unit_cost: null, image: null, ...newVideoFields(request.video), metadata,
   };
   for (const key of ["name", "fuse_delay", "lift_delay"]) {
     if (request[key] !== undefined) after[key] = request[key];
@@ -124,5 +140,9 @@ export function proposeShellPack(existing, input) {
   if (!after.name?.trim()) blockers.push("Enter the pack name.");
   if (isMissingNonNegative(after.fuse_delay)) blockers.push("Enter the fuse delay in seconds.");
   if (isMissingNonNegative(after.lift_delay)) blockers.push("Enter the lift delay in seconds.");
-  return { before: existing, after, warnings, blockers, unresolved, evidence };
+  if (request.timing_notes) warnings.push("Timing notes — " + request.timing_notes);
+  if (!existing && after.fuse_delay === 5 && !request.timing_notes) {
+    warnings.push("Confirm the 5 s fuse delay. This is the usual BYH assumption for a new pack.");
+  }
+  return { before: existing, after, warnings, blockers, unresolved, evidence, video: request.video };
 }

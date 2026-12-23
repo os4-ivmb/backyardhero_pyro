@@ -2,7 +2,9 @@ import { z } from "zod";
 import { inventoryStore } from "../../../data/sqlite/mcpInventory.js";
 import { getSegments } from "../../segments.js";
 import { videoReference } from "../../simulation/video.js";
+import { cakeTypesWithFiringProfiles } from "../../timelineShots.js";
 import { proposeDmx } from "./dmx.js";
+import { proposePiece } from "./piece.js";
 import { proposeShellPack } from "./shellPack.js";
 import { proposeVisual } from "./visual.js";
 import { describeItem, revision } from "./read.js";
@@ -16,15 +18,19 @@ function plan(store, kind, requests) {
   if (kind === "dmx_propose") return proposeDmx(store.types(), first);
   const before = first.id ? store.item(first.id) : null;
   if (first.id && !before) throw new Error("Inventory item not found.");
-  if (kind === "shell_pack_propose") {
-    const result = proposeShellPack(before, first);
-    const { name, metadata } = result.after;
+  if (kind === "shell_pack_propose" || kind === "piece_propose") {
+    const pack = kind === "shell_pack_propose";
+    const checkProfile = !pack && before && cakeTypesWithFiringProfiles(before.type);
+    const profile = checkProfile ? store.profile(before.id) : null;
+    const result = pack ? proposeShellPack(before, first) : proposePiece(before, first, profile);
+    if (checkProfile) result.profile_base = revision(profile);
+    const { name, type, metadata } = result.after;
     if (name && (!before || !equal(before.name, name))) {
       for (const row of store.list()) {
-        if (row.type !== "AERIAL_SHELL" || row.id === before?.id || !equal(name, row.name)) continue;
+        if (row.type !== type || row.id === before?.id || !equal(name, row.name)) continue;
         const maker = describeItem(row).manufacturer;
         if (!maker || !metadata.manufacturer || equal(maker, metadata.manufacturer)) {
-          result.blockers.push(`Pack #${row.id} already uses this name. Check the manufacturer or propose an update by ID.`);
+          result.blockers.push(`${pack ? "Pack" : "Piece"} #${row.id} already uses this name. Check the manufacturer or propose an update by ID.`);
         }
       }
     }
@@ -55,10 +61,10 @@ export function enqueue(store, client, kind, requests) {
     grouped.get(request.id).push(request);
   }
   const entries = Array.from(grouped.values(), group => {
-    const { before, after } = plan(store, kind, group);
+    const { before, after, profile_base } = plan(store, kind, group);
     const base = revision(before);
     if (group.some(r => r.expected_revision != null && r.expected_revision !== base)) throw new Error(stale);
-    return { requests: group, base, status: kind === "visual_preview" ? "preview" : "pending",
+    return { requests: group, base, profile_base, status: kind === "visual_preview" ? "preview" : "pending",
       label: after.name || [after.manufacturer, after.model].filter(Boolean).join(" ") || "New pack" };
   });
   return store.enqueue(client, kind, entries);
@@ -83,24 +89,63 @@ function itemView(row) {
   };
 }
 
+// A profile can change independently of its inventory row, including being
+// created after the review opened. Both must still match at approval.
+function current(entry, result) {
+  return revision(result.before) === entry.base && result.profile_base === entry.profile_base;
+}
+
+// Keep follow-up research prompts with the calling agent. The review page
+// already has its own controls for correcting incomplete proposals.
+function agentGuidance(kind, result, request) {
+  const notes = [];
+  if (kind === "shell_pack_propose") {
+    if (!result.before && result.after.fuse_delay == null) {
+      notes.push("Use the known fuse delay or disclose 5 seconds as the usual BYH assumption for a new pack.");
+    }
+    if (result.after.lift_delay == null) {
+      notes.push("Look for the exact pack video and average clear launch-to-burst intervals. Ask for matching footage if the estimate is unreliable.");
+    }
+    if (result.unresolved.length) {
+      notes.push("Check the numbered Quick Add list, then box photos showing numbers with effects. Leave unmatched numbers unknown.");
+    }
+    const incomplete = request.shells.filter(row => {
+      const shell = result.after.metadata.pack_shell_data.shells[row.number - 1];
+      return shell.description && (!shell.colors?.length || !shell.effects?.length || !shell.simulation3d);
+    });
+    if (incomplete.length) {
+      notes.push("Use visual_schema to check missing colors, effects or 3D visuals for shell numbers " +
+        incomplete.map(row => row.number).join(", ") + ". Report any unknowns.");
+    }
+  }
+  if (kind === "dmx_propose" && result.blockers.length) {
+    notes.push("Resolve unclear channels with the exact manual or ask the user for the missing details. Accept a complete user-defined map.");
+  }
+  return notes;
+}
+
 function inspect(store, kind, entry, local) {
   const { status, requests, label, record_id } = entry;
   if (!requests) return { label, status, record_id };
   let result;
   try {
     result = plan(store, kind, requests);
-    if (revision(result.before) !== entry.base) return { label, status: "stale" };
+    if (!current(entry, result)) return { label, status: "stale" };
   } catch {
     return { label, status: "stale" };
   }
-  const { before, after, warnings, blockers, unresolved, evidence, targets, effect } = result;
+  const { before, after, warnings, blockers, unresolved, evidence, targets, effect, video, shot_profile } = result;
   const pack = kind === "shell_pack_propose";
   const project = kind === "dmx_propose" ? deviceView : itemView;
+  const guidance = local ? [] : agentGuidance(kind, result, requests[0]);
   return {
     label, status, blockers, warnings: [...new Set(warnings)], unresolved, targets,
+    ...(guidance.length && { guidance }),
     ...(pack && before && { references: store.references(before.id) }),
     ...(status === "preview" && { effect }),
-    ...(local && { before: project(before), after: project(after), evidence }),
+    ...(shot_profile && { shot_profile: local ? shot_profile :
+      { action: shot_profile.action, count: shot_profile.count, end_ms: shot_profile.end_ms } }),
+    ...(local && { before: project(before), after: project(after), evidence, video }),
   };
 }
 
@@ -162,7 +207,7 @@ export function decideReview(db, id, body) {
       }
       if (edit.action !== "apply") revise(review.kind, entry, edit);
       const result = plan(store, review.kind, entry.requests);
-      if (revision(result.before) !== entry.base) throw new Error(stale);
+      if (!current(entry, result)) throw new Error(stale);
       if (edit.action !== "apply") continue;
       if (result.blockers.length) throw new Error(result.blockers[0]);
       const record_id = store.apply(review.kind, result);

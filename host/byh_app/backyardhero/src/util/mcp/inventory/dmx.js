@@ -1,5 +1,5 @@
-// Offline transcription of a fixture manual into a library device type. The
-// client reads the manual. No file, URL, receiver or live DMX access here.
+// The client transcribes a matched manual or the user's explicit channel map.
+// No file, URL, receiver or live DMX access here.
 import { z } from 'zod';
 import {
   CHANNEL_ROLES, COLOR_PARTS, DEVICE_KINDS, UNIVERSE, deviceTypeId, groupChannels,
@@ -11,7 +11,7 @@ const text = (max = 160) => z.string().trim().min(1).max(max).regex(/^[^\x00-\x1
 const byte = z.int().min(0).max(255);
 const channelNo = z.int().min(1).max(UNIVERSE);
 const kind = z.enum(DEVICE_KINDS.map(k => k.value));
-const page = z.union([text(80), z.int().positive()]).optional().describe('Source page or table reference for review.');
+const page = z.union([text(80), z.int().positive()]).optional().describe('Actual manual page or table reference. Omit for user-supplied channels.');
 const range = z.strictObject({
   from: byte, to: byte, label: text(240),
   step: z.boolean().describe('True for a discrete setting, false for a continuous range.'),
@@ -20,8 +20,9 @@ const range = z.strictObject({
 const channel = z.strictObject({
   number: channelNo.optional().describe('1-based channel in this mode. Supply in order, including unused channels.'),
   name: text(), does: z.enum(CHANNEL_ROLES.map(r => r.value)),
-  rest: byte.nullish().describe('Resting byte from the manual or operator. Leave unknown if unspecified.'),
-  ranges: z.array(range).max(256).optional(), page,
+  rest: byte.nullish().describe('Resting byte confirmed by the manual or user. Omit if unspecified, even if zero seems likely.'),
+  ranges: z.array(range).max(256).optional().describe('Transcribe the documented or user-specified value ranges. Ask about ambiguous functions or boundaries.'),
+  page,
   section: text(60).optional().describe('Section name for grouping repeated colors, e.g. Center or Arms.'),
 });
 
@@ -46,8 +47,8 @@ const group = z.discriminatedUnion('type', [
 ]);
 const mode = z.strictObject({
   name: text(80), page,
-  channelCount: channelNo.optional().describe('Channel count printed in the manual for cross-checking.'),
-  channels: z.array(channel).min(1).max(UNIVERSE),
+  channelCount: channelNo.optional().describe('Channel count stated by the manual or user for this mode.'),
+  channels: z.array(channel).min(1).max(UNIVERSE).describe('Complete map in channel order, including unused positions. Ask the user for missing rows before proposing.'),
   groups: z.array(group).max(UNIVERSE).optional().describe('Omit to suggest BYH control groups. Supply full groups for exact travel limits, shutter values or unusual layouts.'),
 });
 
@@ -60,8 +61,11 @@ export const dmxSearchSchema = z.strictObject({
 export const dmxProposeSchema = z.strictObject({
   expected_revision: z.string().min(1).optional(),
   id: text(400).optional().describe('Omit for new types. An existing ID updates that same model, replacing only the complete named modes supplied here.'),
-  manufacturer: text(), model: text(), kind,
-  manual: text(400).optional().describe('Manual title, revision or source reference for review only. No fetch.'),
+  manufacturer: text().describe('Confirmed manufacturer or a user-chosen label for a custom map.'),
+  model: text().describe('Exact model and variant or a user-chosen custom name. Keep asking for identification while the device is ambiguous.'),
+  kind,
+  source: z.enum(['manual', 'user']).optional().describe('Use manual for a supplied or researched instruction manual matching this model and mode. Use user when the user supplies every channel directly.'),
+  manual: text(400).optional().describe('Title, revision or reference of the actual manual consulted. Omit when using only user-supplied channels. Review only, no fetch.'),
   unknowns: z.array(text(400)).max(64).optional().describe('List unresolved instructions or illegible entries here. They block saving.'),
   modes: z.array(mode).min(1).max(64),
 });
@@ -99,7 +103,7 @@ function readChannel(c, i, modeName, { warnings, blockers }) {
   });
   if (serviceAction(c.name) && !ranges.some(r => r.risky)) blockers.push(`${where} needs its service ranges identified.`);
   if (ranges.length && ranges.reduce((n, r) => n + r.to - r.from + 1, 0) < 256) {
-    warnings.push(`${where} has undocumented values. Check the gaps against the manual.`);
+    warnings.push(`${where} has undocumented values. Check the gaps against the manual or confirm them with the user.`);
   }
   const row = { name: c.name, does: c.does, rest: c.rest ?? null, ranges };
   if (c.rest != null && touches(row, c.rest)) blockers.push(`${where} rests in a service range.`);
@@ -143,7 +147,7 @@ function transcribe(m, review) {
   const groups = m.groups ?? suggestGroups(channels, m.channels.map(c => c.section));
   if (!m.groups) {
     warnings.push(`Review the suggested groups for ${m.name}, including any dimmer and shutter values.`);
-    if (groups.some(g => g.type === 'position')) warnings.push(`${m.name} uses default travel limits. Verify the degrees in the manual.`);
+    if (groups.some(g => g.type === 'position')) warnings.push(`${m.name} uses default travel limits. Verify the degrees in the manual or with the user.`);
   }
   if (!groups.length) warnings.push(`${m.name} has no control groups for the show editor.`);
   return { name: m.name, channels, groups };
@@ -159,7 +163,10 @@ export function proposeDmx(types, input) {
   if (types.some(t => t !== before && (t.id === key || deviceTypeId(t) === key))) {
     throw new Error('This model already exists. Search for its ID to propose an update.');
   }
-  const warnings = manual ? [`Manual for review — ${manual}`] : [];
+  const warnings = [];
+  if (proposal.source === 'user') warnings.push('The user supplied the channel map directly.');
+  if (manual) warnings.push(`Manual for review — ${manual}`);
+  else if (proposal.source === 'manual') warnings.push('The channel map comes from a manual without a source reference.');
   const blockers = unknowns.map(u => `Resolve before saving — ${u}`);
   const modes = [...(before?.modes || [])];
   const submitted = new Map();

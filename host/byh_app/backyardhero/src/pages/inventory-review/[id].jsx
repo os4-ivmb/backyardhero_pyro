@@ -4,6 +4,7 @@ import { FiBox, FiCheck, FiLayers, FiSliders } from "react-icons/fi";
 import { Badge, Button, cn } from "@/design";
 import McpDmxReview from "@/components/inventory/McpDmxReview";
 import McpPackReview from "@/components/inventory/McpPackReview";
+import McpPieceReview, { PieceVideo, pieceSaveLabel } from "@/components/inventory/McpPieceReview";
 import McpVisualReview from "@/components/inventory/McpVisualReview";
 import { generateEffect, withEffect } from "@/util/simulation/effects";
 
@@ -15,8 +16,9 @@ export function getServerSideProps({ params, res }) {
 }
 
 const kinds = {
-  dmx_propose: [FiSliders, "DMX device type", "Review the channel map against the manual. Saving adds or updates the local type without assigning a fixture."],
+  dmx_propose: [FiSliders, "DMX device type", "Check each mode against the device manual or the channel list you supplied. Saving adds or updates the local type without assigning a fixture."],
   shell_pack_propose: [FiLayers, "Numbered shell pack", "Select a number to inspect its preview. Pack definitions do not change stock counts."],
+  piece_propose: [FiBox, "Inventory piece", "Compare the 3D preview with the product video and check the timing and colors before saving."],
   visual_propose: [FiBox, "3D visuals", "Check each preview before saving. Stock, shot timing profiles and shows stay unchanged."],
   visual_preview: [FiBox, "3D preview", "Explore the visual and export a copy. This preview cannot change inventory."],
 };
@@ -38,6 +40,7 @@ function Pack({ item, busy, submit, onDirtyChange }) {
       <McpPackReview {...item} busy={busy} selectedNumber={number} onSelect={select}
         onDirtyChange={onDirtyChange} onEdit={patch => submit({ action: "edit_pack", patch })} />
       <div className="min-w-0 space-y-3">
+        <PieceVideo video={item.video} isNew={!before} />
         {preview ? <McpVisualReview after={preview} before={before} targets={targets} /> :
           <p className="grid min-h-48 place-items-center rounded border border-dashed border-border text-sm text-fg-secondary">
             Add a description for shell #{number} to see a preview.
@@ -126,6 +129,7 @@ function Review({ id }) {
   };
   const indices = selected.length ? selected : [index];
   const saveLabel = selected.length ? "Save selected (" + selected.length + ")" :
+    kind === "piece_propose" ? pieceSaveLabel(item) :
     kind === "dmx_propose" ? "Save device type" : kind === "shell_pack_propose" ? "Save pack" : "Save visual";
 
   return (
@@ -158,7 +162,9 @@ function Review({ id }) {
         )}
         <article className="min-w-0 space-y-4 rounded-lg border border-border bg-surface-1 p-4 sm:p-5">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="min-w-0 flex-1 break-words text-lg font-semibold">{item.label}</h2>
+            <h2 className="min-w-0 flex-1 break-words text-lg font-semibold">
+              {kind === "piece_propose" ? item.after?.name || item.label : item.label}
+            </h2>
             <Badge tone={item.status === "applied" ? "ok" : item.blockers?.length ? "warn" : "neutral"}>
               {item.blockers?.length ? "Needs changes" : item.status}
             </Badge>
@@ -167,6 +173,7 @@ function Review({ id }) {
           {item.after && (kind === "dmx_propose" ?
             <McpDmxReview {...item} busy={busy} onRest={(mode, channel, rest) => submit({ action: "edit_rest", mode, channel, rest })} /> :
             kind === "shell_pack_propose" ? <Pack {...{ item, busy, submit }} onDirtyChange={setDirty} /> :
+            kind === "piece_propose" ? <McpPieceReview key={index} {...item} /> :
             <McpVisualReview key={index} {...item} />)}
           {item.status === "applied" && <p role="status" className="text-sm text-ok-fg">Saved in inventory · ID {item.record_id}</p>}
           {item.status === "declined" && <p role="status">Declined. Inventory is unchanged.</p>}

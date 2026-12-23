@@ -47,6 +47,34 @@ test('transcribing manual tables proposes reviewed groups and keeps the source e
   assert.doesNotMatch(JSON.stringify(review.after), /Arc Rev B|"page"|"section"|"number"/);
 });
 
+test('a user-specified map needs no manual or page and retains the usual review checks', () => {
+  const custom = { ...fixture, source: 'user', manufacturer: 'Custom', model: 'My lamp', kind: 'dimmer' };
+  const review = proposeDmx([], custom);
+  assert.deepEqual(review.blockers, []);
+  assert.match(review.warnings.join(' '), /user supplied the channel map/i);
+  assert.doesNotMatch(review.warnings.join(' '), /manual|page/i);
+  assert.equal(validateDeviceType(review.after), null);
+  assert.equal(Object.hasOwn(review.after, 'source'), false);
+
+  const incomplete = proposeDmx([], { ...custom, modes: [{ name: 'Main', channelCount: 2,
+    channels: [channel('dimmer', { rest: undefined })] }] });
+  assert.match(incomplete.blockers.join(' '), /2 channels.*confirmed resting value/);
+  assert.equal(incomplete.after.modes[0].channels[0].rest, null);
+  const unsafe = proposeDmx([], { ...custom, modes: [{ name: '1CH', channels: [{ ...wheel, rest: 255 }] }] });
+  assert.match(unsafe.blockers.join(' '), /rests in a service range/);
+});
+
+test('DMX schema distinguishes matched manuals and explicit channel maps and asks for clarification', () => {
+  const { properties } = z.toJSONSchema(dmxProposeSchema, { io: 'input' });
+  assert.deepEqual(properties.source.enum, ['manual', 'user']);
+  assert.match(properties.source.description, /instruction manual.*every channel/);
+  assert.match(properties.model.description, /asking.*ambiguous/);
+  const { channels } = properties.modes.items.properties;
+  assert.match(channels.description, /Ask.*missing rows/);
+  assert.match(channels.items.properties.page.description, /Omit for user/);
+  assert.equal(dmxProposeSchema.safeParse({ ...fixture, source: 'guess' }).success, false);
+});
+
 test('unknowns and missing bytes require review. An explicit zero is valid', () => {
   const review = proposeDmx([], { ...fixture, unknowns: ['Check model suffix'],
     modes: [{ name: 'Main', channelCount: 3, channels: [channel('r', { rest: null }), { name: 'White', does: 'w' }] }] });

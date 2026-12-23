@@ -17,6 +17,7 @@ import useReceiverScopeSync from "@/util/useReceiverScopeSync";
 import AppShell from "./shell/AppShell";
 import TopBar from "./shell/TopBar";
 import StatusBar from "./shell/StatusBar";
+import AgentReviewsButton from "./shell/AgentReviewsButton";
 import CloudAccountButton from "./shell/CloudAccountButton";
 import CloudSyncButton from "./shell/CloudSyncButton";
 
@@ -184,6 +185,7 @@ function DesktopMainNav() {
               >
                 <span className="hidden lg:inline">Report a problem</span>
               </Button>
+              {HARDWARE && <AgentReviewsButton />}
               {HARDWARE ? <CloudSyncButton /> : <CloudAccountButton session={cloudSession} />}
             </>
           }

@@ -39,6 +39,7 @@ export function inventoryStore(db) {
   };
   return {
     item: id => readItem.get(id) ?? null,
+    profile: id => db.prepare("SELECT * FROM inventoryFiringProfile WHERE inventory_id=?").get(id) ?? null,
     list: () => db.prepare("SELECT * FROM inventory ORDER BY id").iterate(),
     types,
     references: id => references(db, id),
@@ -82,7 +83,7 @@ export function inventoryStore(db) {
         return review;
       }).immediate();
     },
-    apply(kind, { before, after }) {
+    apply(kind, { before, after, shot_profile }) {
       if (kind === "dmx_propose") {
         const row = { id: after.id, manufacturer: after.manufacturer, model: after.model,
           kind: after.kind, data: JSON.stringify(after) };
@@ -100,14 +101,32 @@ export function inventoryStore(db) {
         db.prepare("UPDATE inventory SET metadata=? WHERE id=?").run(metadata, before.id);
         return before.id;
       }
-      if (kind !== "shell_pack_propose") throw new Error("This review cannot change inventory.");
-      if (before) {
+      if (kind !== "shell_pack_propose" && kind !== "piece_propose") throw new Error("This review cannot change inventory.");
+      if (before && kind === "shell_pack_propose") {
         db.prepare("UPDATE inventory SET name=?, fuse_delay=?, lift_delay=?, metadata=? WHERE id=?")
           .run(after.name, after.fuse_delay, after.lift_delay, metadata, before.id);
         return before.id;
       }
-      return db.prepare(`INSERT INTO inventory (name,type,fuse_delay,lift_delay,metadata,available_ct,source)
-        VALUES (?,'AERIAL_SHELL',?,?,?,0,'user_created')`).run(after.name, after.fuse_delay, after.lift_delay, metadata).lastInsertRowid;
+      let id = before?.id;
+      if (before) {
+        db.prepare("UPDATE inventory SET metadata=? WHERE id=?").run(metadata, id);
+      } else {
+        id = db.prepare(`INSERT INTO inventory (name,type,duration,fuse_delay,lift_delay,color,metadata,
+          youtube_link,youtube_link_start_sec,available_ct,source) VALUES (?,?,?,?,?,?,?,?,?,0,'user_created')`)
+          .run(after.name, after.type, after.duration, after.fuse_delay ?? null, after.lift_delay, after.color,
+            metadata, after.youtube_link, after.youtube_link_start_sec).lastInsertRowid;
+      }
+      if (shot_profile) {
+        const windows = JSON.stringify(shot_profile.windows_ms);
+        if (shot_profile.action === "replace") {
+          const written = db.prepare("UPDATE inventoryFiringProfile SET shot_timestamps=? WHERE inventory_id=?").run(windows, id);
+          if (!written.changes) throw new Error("The shot profile changed. Request a new proposal.");
+        } else {
+          db.prepare(`INSERT INTO inventoryFiringProfile (inventory_id,youtube_link,youtube_link_start_sec,shot_timestamps)
+            VALUES (?,?,?,?)`).run(id, after.youtube_link || "", Math.trunc(Number(after.youtube_link_start_sec) || 0), windows);
+        }
+      }
+      return id;
     },
   };
 }

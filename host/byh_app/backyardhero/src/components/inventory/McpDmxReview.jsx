@@ -148,7 +148,7 @@ export default function McpDmxReview({ before, after, onRest, busy }) {
       </div>
       {unknown > 0 && (
         <p className="text-xs text-warn-fg">
-          Check the resting values against the manual. {onRest
+          Check the resting values against the manual or your channel list. {onRest
             ? "Press Enter or leave each field to update the draft."
             : "Unknown values need confirmation before saving."}
         </p>

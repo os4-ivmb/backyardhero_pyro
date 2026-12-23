@@ -23,7 +23,8 @@ function fixture(t) {
   t.after(() => db.close());
   db.exec(`
     CREATE TABLE inventory (id INTEGER PRIMARY KEY, type TEXT, name TEXT, duration REAL,
-      available_ct INTEGER DEFAULT 0, source TEXT, metadata TEXT, fuse_delay REAL, lift_delay REAL, image TEXT);
+      available_ct INTEGER DEFAULT 0, source TEXT, metadata TEXT, fuse_delay REAL, lift_delay REAL, image TEXT,
+      color TEXT, youtube_link TEXT, youtube_link_start_sec INTEGER);
     CREATE TABLE DmxDeviceTypes (id TEXT PRIMARY KEY, manufacturer TEXT, model TEXT, kind TEXT, data TEXT, updated_at TEXT);
     CREATE TABLE Show (id INTEGER PRIMARY KEY, display_payload TEXT);
     CREATE TABLE racks (id INTEGER PRIMARY KEY, show_id INTEGER, cells TEXT);
@@ -91,6 +92,28 @@ test("manual → draft with missing rest → correction → local type, with sta
   assert.equal(type.modes[0].channels[0].rest, 0);
   assert.equal(type.revision, revision(store.types()[0]));
   assert.equal(call("change_status", { change_id: queued.change_id }).items[0].status, "applied");
+});
+
+test("pack research prompts reach the caller while the review keeps evidence separate from saved inventory", t => {
+  const { call, open, decide, store } = fixture(t);
+  const incomplete = call("shell_pack_propose", sample);
+  const guidance = incomplete.items[0].guidance.join(" ");
+  assert.match(guidance, /5 seconds.*average.*box photos.*colors.*4, 9/i);
+  assert.equal(open(incomplete).items[0].guidance, undefined);
+  decide(open(incomplete), "decline");
+  const video = { youtube_id: "abcdefghijk", start_s: 8, source: "Review-only source detail" };
+  const draft = open(call("shell_pack_propose", { ...sample, video, fuse_delay: 5, lift_delay: 1.7,
+    timing_notes: "Sample estimate. Fuse delay assumed." }));
+  assert.deepEqual(draft.items[0].video, video);
+  assert.match(draft.items[0].warnings.join(" "), /Fuse delay assumed/);
+  const id = decide(draft).items[0].record_id;
+  const row = store.item(id);
+  assert.doesNotMatch(JSON.stringify(row), /Review-only|Sample estimate/);
+  assert.deepEqual(itemDetails([row], [], [id]).items[0].video,
+    { youtube_id: video.youtube_id, start_s: 8, offset_s: 0 });
+  const update = open(call("shell_pack_propose", { operation: "update", id, video: { youtube_id: "12345678901" }, shells: [] }));
+  decide(update);
+  assert.equal(store.item(id).youtube_link, row.youtube_link);
 });
 
 test("partial pack → corrections → zero stock, independent numbered matches, preserved references", t => {

@@ -61,6 +61,14 @@ test("details return timing, effects and shells, and name missing items", () => 
   assert.deepEqual(missing, ["99"]);
 });
 
+test("agent video references expose only a video ID and timing data", () => {
+  const item = { ...inventory[0], youtube_link: "https://www.youtube.com/watch?v=abcdefghijk&private=ignored",
+    youtube_link_start_sec: 12, metadata: JSON.stringify({ simulationVideo: { videoId: "abcdefghijk", offset: 0.25 } }) };
+  const lookup = row => itemDetails([row], [], [item.id]).items[0].video;
+  assert.deepEqual(lookup(item), { youtube_id: "abcdefghijk", start_s: 12, offset_s: 0.25 });
+  assert.equal(lookup({ ...item, youtube_link: "/private/clip.mp4" }), undefined);
+});
+
 test("a draft that fits reports slots, cost and stock", () => {
   const { ok, errors, summary, resolutions } = check([cue({ multiple: 2 }), cue({ cue: 2, item_id: 2, receiver: "left" })].map((c) => ({ ...c, receiver: "left" })));
   assert.deepEqual(errors, []);

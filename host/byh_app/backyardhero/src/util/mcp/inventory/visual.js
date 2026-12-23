@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { getSegments } from "../../segments.js";
+import { COLOR_MAP, EFFECT_OPTIONS } from "../../shellLabels.js";
 import {
   BREAK_DIAMETERS, FINISHES, FOUNTAIN_TYPES, MAX_FILE_SIZE, MAX_STAGES, MAX_TIMELINE_SECONDS,
   STYLES, TAIL_EFFECTS, TIMELINE_TAILS, generateEffect, generateSectionEffect, savedEffect,
@@ -21,7 +22,7 @@ export const visualInputSchema = z.strictObject({
     .describe("Replace one block of the selected v2 timeline by zero-based index, retaining its time and ID."),
   effect: visualEffectSchema.optional(),
   description: z.string().trim().min(1).max(4096).optional()
-    .describe("Estimate an effect from this description. Omit both effect and description to use inventory data."),
+    .describe("Text-only estimate for a rough preview. For a video match, supply effect instead. Omit both to use inventory data."),
   replace_existing: z.boolean().optional().describe("Explicitly propose replacing the selected custom visual."),
 }).refine(v => !(v.shell_number && v.segment_id), "Choose a shell or a section, never both.")
   .refine(v => !(v.effect && v.description), "Choose an effect or a description, never both.");
@@ -31,15 +32,27 @@ export function visualSchema() {
     styles: STYLES, fountain_types: FOUNTAIN_TYPES, finishes: FINISHES,
     tails: TIMELINE_TAILS, tail_effects: TAIL_EFFECTS, break_diameters: BREAK_DIAMETERS,
     colors: "One to four #RRGGBB colors. Optional fadeTo is one #RRGGBB color.",
+    shell_labels: {
+      effects: EFFECT_OPTIONS, colors: COLOR_MAP,
+      usage: "Use these Quick Add tags and color names for numbered inventory rows. Preserve every supported phase and omit unknowns. Choose 3D style names from styles separately.",
+    },
     formats: {
       v1: "Single effect with version 1, style, colors, height (1–500), shots (1–500) and optional stages.",
       v2: "Timeline with version 2 and blocks ordered by at (seconds). Each block needs style and colors. " +
         "Non-breaks need height. Fountains need duration. Use unique IDs for section boundaries.",
     },
+    video_workflow: [
+      "Check the maker, product code, variant and pack or shot count. Watch the matching video, including the finale. Ask for footage if a reliable match is unavailable.",
+      "Use a version 2 timeline. Set time zero to the start of the piece, excluding video titles. The at field gives the launch offset in seconds. For a break, add liftDelay to this offset to get the burst time.",
+      "Match each shot's style, colors, fadeTo, tail, finish and movement to the footage. Use separate blocks for changes of pace or color. Give simultaneous effects the same at.",
+      "Use multiFire only for regular repeats. Its count includes the first shot and firePeriod spans the first through last in seconds. A zero period is simultaneous.",
+      "Check shot count, gaps, overlaps, last fade and per-shot colors against the demo. Disclose estimates and missing footage. Never map an unlabeled demo sequence to printed shell numbers.",
+    ],
+    shot_timing: "piece_propose derives each supported shot window from the 3D scene, in milliseconds from launch through fade with the event's main #RRGGBB color. Repeats cycle through the block palette. Use separate blocks to control individual colors. Single shots have no separate profile.",
     limits: { max_bytes: MAX_FILE_SIZE, max_stages: MAX_STAGES, max_blocks: 500,
       max_expanded_launches: 2000, max_start_seconds: MAX_TIMELINE_SECONDS },
     scope: "Omit shell_number and segment_id for the whole piece or unspecified shell. " +
-      "Section times start at zero. Existing custom visuals require replace_existing. Only preview data changes.",
+      "Section times start at zero. Existing custom visuals require replace_existing. visual_propose changes only preview data.",
     example: { version: 2, timeline: [
       { id: "blue", at: 0, style: "chrysanthemum", colors: ["#6FBDFF", "#7E7AFF"] },
       { id: "gold", at: 2.6, style: "willow", colors: ["#FFBE47"], finish: "glitter" },

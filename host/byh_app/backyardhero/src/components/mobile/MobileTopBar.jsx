@@ -1,6 +1,7 @@
 import React from "react";
 import Image from "next/image";
 import { BASE_PATH, HARDWARE } from "@/util/clientEnv";
+import AgentReviewsButton from "../shell/AgentReviewsButton";
 import CloudSyncButton from "../shell/CloudSyncButton";
 import ModeBadge from "../shell/ModeBadge";
 
@@ -30,6 +31,7 @@ export default function MobileTopBar({ mode }) {
       <div className="ml-auto">
         <ModeBadge mode={mode} size="sm" />
       </div>
+      {HARDWARE && <AgentReviewsButton />}
       {HARDWARE && <CloudSyncButton />}
     </div>
   );

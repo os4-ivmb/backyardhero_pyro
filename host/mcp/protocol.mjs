@@ -11,8 +11,10 @@ const INSTRUCTIONS = `Backyard Hero is a fireworks show builder. Design a show f
 2. Call planning_context for receivers and cue slots, then inventory_search and inventory_details to choose items.
 3. Send the whole show with draft_submit, fix any errors it returns, and give the user the review link.
 The user reviews and saves the draft in Backyard Hero. Treat a rough cue count as a target, and say so if stock or slots fall short.
-For inventory work, search first (min_on_hand 0 includes empty packs). Use item_id as id for pack and visual edits.
-Transcribe manuals or packaging yourself. Keep uncertain fields unknown. Give the user the review_url and report any blockers.
+For inventory additions, search first (min_on_hand 0 includes empty items). Use item_id as id for edits.
+When adding any firework except fuse, find and watch a demo of the exact product or use matching footage supplied by the user. Read visual_schema and build an accurate 3D simulation from the video. If unavailable, ask for footage and flag unknowns. BYH does not research sources for you.
+Use shell_pack_propose for numbered packs, piece_propose for other fireworks and their shot timings, and visual_propose for visual-only changes. DMX uses a matching manual or the user's complete channel map instead of video.
+Give the user the review_url, sources, assumptions and any blockers.
 A queued proposal is not a saved change. Check change_status after the user reviews it.`;
 
 export const CORE_TOOLS = [
@@ -26,7 +28,7 @@ export const CORE_TOOLS = [
   {
     name: "inventory_search",
     title: "Search inventory",
-    description: "Find products the user owns. Filters are combined, and an item whose value is unknown never matches a filter on that value. "
+    description: "Find products the user owns. Before adding a product, search with min_on_hand 0 to include empty items. Filters are combined, and an item whose value is unknown never matches a filter on that value. "
       + "Colors come from saved effects and shell packs, so an item without them has an empty list. Returns a page of short summaries.",
     inputSchema: {
       type: "object",
@@ -55,7 +57,7 @@ export const CORE_TOOLS = [
   {
     name: "inventory_details",
     title: "Inventory details",
-    description: "Shot timing, effects, shell pack contents and sections for up to 25 items. Shot windows are milliseconds from the start of the item. "
+    description: "Shot timing, effects, shell pack contents, sections and available video references for up to 25 items. Verify any video matches the exact product. Shot windows are milliseconds from the start of the item. "
       + "Shot windows and effect blocks can describe the same shots, so do not add them together.",
     inputSchema: {
       type: "object",

@@ -50,9 +50,10 @@ copy its configuration again.
 | `inventory_details` | Shot timing, effects, shell pack contents and sections |
 | `draft_submit` | Checks a complete show and queues it for review |
 | `dmx_search` | Looks up local device types. An exact ID returns the channel map |
-| `dmx_propose` | Prepares a new device type or an update to named modes from a transcribed manual |
+| `dmx_propose` | Prepares named modes from a matched manual or a complete user-supplied channel map |
 | `shell_pack_propose` | Prepares a numbered pack or updates selected rows by printed number |
-| `visual_schema` | Lists supported styles, limits and an example BYH timeline |
+| `piece_propose` | Adds a piece or updates its whole 3D simulation and supported shot timing profile for review |
+| `visual_schema` | Lists 3D styles, Quick Add shell tags and colors, timing rules, limits and an example timeline |
 | `visual_preview` | Opens a temporary 3D preview without a save action |
 | `visual_propose` | Queues up to 50 visual edits for review, grouped by inventory item |
 | `change_status` | Checks an inventory review by `change_id` and returns saved record IDs |
@@ -64,9 +65,16 @@ shells.
 
 ## Inventory review
 
-The agent reads the manual, photos or video using its own tools. Send the
-extracted values to BYH. The helper accepts structured descriptions and
-BYH effect objects. It does not fetch files or analyze footage.
+Tool descriptions and input fields give the agent instructions at discovery.
+The agent uses its own tools to read manuals and packaging and to watch
+videos. BYH validates the submitted data and renders the simulation locally.
+It cannot verify that the agent watched the footage.
+
+For every new firework except fuse, find a video matching the manufacturer,
+product code and variant or use the user's footage. Ask for a matching clip
+if needed. Read `visual_schema` and match the observed colors, shot sequence,
+gaps, movement and finishes. Flag uncertain observations for review.
+For DMX use the channel documentation described below.
 
 Open the returned `review_url` or look under **Inventory → Inventory changes
 from your agent** on the same machine. Each link lasts 24 hours. Only the
@@ -76,27 +84,78 @@ clears expired reviews. Saving rechecks the original records and applies
 the selected items together. Once saved, reopen a record in Inventory for
 further editing.
 
-- **DMX.** Search by manufacturer and model first. Include one complete
-  channel list per named mode. Keep the manual page number and omit unknown
-  resting values. Fill them in during review. Service ranges and conflicting
-  entries need review. Saving never assigns a light or sends a DMX command.
+- **DMX.** Search by manufacturer and model first. Use the supplied instruction
+  manual or find one for the exact device revision and mode. If identification
+  remains ambiguous, keep asking the user for the model, label or manual.
+  A complete user-defined map (`source: "user"`) is an alternative. In that
+  case omit manual references. For `source: "manual"`, cite the actual manual
+  and page or table. Include one complete ordered list per mode, clarify
+  missing channels and omit unknown resting values until review. Saving
+  never assigns a light or sends a DMX command.
 - **Shell packs.** Include `min_on_hand: 0` in searches to find empty packs.
   A pack definition starts at zero stock. Availability of a particular
-  shell is unknown. Use the printed number even if other labels are missing.
-  For example, send this to `shell_pack_propose` and fill the missing
-  required fields in BYH.
+  shell is unknown. Average clear launch-to-burst intervals from the matching
+  video for `lift_delay`, excluding cuts and ambiguous overlaps. Include the
+  sample count, range and uncertainty in `timing_notes`. Leave an unreliable
+  estimate unknown. On new packs use a known fuse delay, including zero, or
+  propose 5 seconds as a disclosed BYH assumption. Preserve existing timings
+  during unrelated updates.
+
+  Find a numbered Quick Add list first, then look for photos of the matching
+  box that pair numbers with effects. Keep gaps and never assign numbers from
+  playback order. Include the description, all identified colors and tags
+  from `visual_schema.shell_labels`, evidence and a matching 3D visual per
+  identified number. This example shows a partial submission with a missing
+  lift estimate. The review remains blocked until that value is supplied.
 
 ```json
 {
   "operation": "create",
   "name": "Night Garden",
   "pack_size": 12,
+  "fuse_delay": 5,
+  "timing_notes": "Assumed 5 s fuse delay. The demo cuts away before each burst.",
+  "video": {"source": "Night Garden 12-pack demo"},
   "shells": [
-    {"number": 4, "description": "Blue ring", "source": "Box, photo 2"},
-    {"number": 9, "description": "Red peony"}
+    {
+      "number": 4, "description": "Blue ring", "source": "Box, photo 2",
+      "colors": ["#0000FF"], "effects": ["RING"],
+      "simulation3d": {"version": 2, "timeline": [
+        {"at": 0, "style": "ring", "colors": ["#0000FF"]}
+      ]}
+    }
   ]
 }
 ```
+
+- **Cakes and other pieces.** Use `piece_propose` with a video reference and a
+  version 2 timeline. Each `at` is in seconds from the start of the piece.
+  The video start time stays separate. For a YouTube demo, provide
+  `video.youtube_id` and optionally `video.start_s`. BYH saves this link on
+  new items only. For other footage use `video.source` as a review-only label.
+
+```json
+{
+  "operation": "create",
+  "type": "CAKE_200G",
+  "name": "Example pair",
+  "video": {"source": "User clip, example pair"},
+  "simulation3d": {"version": 2, "timeline": [
+    {"at": 0, "style": "peony", "colors": ["#0000FF"]},
+    {"at": 1.5, "style": "willow", "colors": ["#FFD700"], "finish": "glitter"}
+  ]}
+}
+```
+
+New pieces start with zero stock. Cakes, fountains, compounds and generic
+pieces get the same shot profile as the 3D editor, with each rendered event's
+start, end and main color. The review shows the timing rows before saving.
+Single shots, including comets and mines, use their own simulation without
+a separate profile. For an update send `operation: "update"`, `id`, the
+current `expected_revision`, video evidence and `simulation3d`. Replacing a
+custom visual requires `replace_existing: true`. Replacing a saved profile
+also requires `replace_profile: true`. The user reviews both in one operation.
+If either record changes before approval, request a fresh review.
 
 - **Visuals.** Find missing previews with `inventory_search` and
   `missing_visual: true`. Use the returned `item_id` as `id`. Read

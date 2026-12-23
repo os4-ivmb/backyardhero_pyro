@@ -6,6 +6,7 @@ import { inventoryStore } from "../../../data/sqlite/mcpInventory.js";
 import { revision } from "./read.js";
 import { dmxProposeSchema, dmxSearchSchema, searchDmx } from "./dmx.js";
 import { shellPackSchema } from "./shellPack.js";
+import { pieceSchema } from "./piece.js";
 import { visualInputSchema, visualSchema } from "./visual.js";
 import { enqueue, reviewSummary } from "./reviews.js";
 
@@ -13,6 +14,7 @@ export const inventorySchemas = {
   dmx_search: dmxSearchSchema,
   dmx_propose: dmxProposeSchema,
   shell_pack_propose: shellPackSchema,
+  piece_propose: pieceSchema,
   visual_schema: z.strictObject({}),
   visual_preview: visualInputSchema,
   visual_propose: z.strictObject({ changes: z.array(visualInputSchema).min(1).max(50) }),
@@ -20,12 +22,20 @@ export const inventorySchemas = {
 };
 
 const descriptions = {
-  dmx_search: "Find local DMX types before transcribing a manual. Use an exact ID to read its full mode and channel maps.",
-  dmx_propose: "Propose a DMX device type from a manual. Submit complete named modes and source pages. Omit unknown resting values. No fixture assignment or output.",
-  shell_pack_propose: "Create or update a numbered pack for review. Keep printed numbers, omit unknowns and supply only changed rows. New packs start at zero stock.",
-  visual_schema: "Read the installed BYH 3D styles, file formats, limits and a valid example.",
-  visual_preview: "Inspect an existing effect or preview an alternative in BYH without saving it. Omit effect and description for the current preview.",
-  visual_propose: "Propose 3D previews for pieces, numbered shells, sections or individual blocks. Edits to a single item are reviewed together. Never changes stock or shot profiles.",
+  dmx_search: "Find local DMX types by manufacturer and model before adding a device. Use an exact ID to read all modes and channels. A channel count alone cannot identify a device.",
+  dmx_propose: "Search with dmx_search first. Use a supplied instruction manual or look up one matching the exact model, revision and mode. " +
+    "Keep asking the user for identification, a label photo or the manual while ambiguous. Alternatively accept the user's complete channel map (source=user), including custom devices. " +
+    "Submit complete modes in order. Ask about missing channels or unclear ranges, omit unknown resting values and cite real manual pages when applicable. Review only. No fixture assignment or DMX output.",
+  shell_pack_propose: "Create or update a numbered shell pack for review. Find and watch a matching product video to estimate lift_delay from the average of clear launch-to-burst intervals. " +
+    "For new packs with no known fuse_delay, propose 5 seconds and disclose the assumption. Find numbered descriptions for Quick Add first, then search for box photos pairing each number with its effects. " +
+    "Never use demo order as shell numbers. Include each verified description, colors, effects, source and matching simulation3d from visual_schema. Omit unknowns, send only changes and preserve existing timings on unrelated edits. New packs start at zero stock.",
+  piece_propose: "Add a cake, fountain, compound, single shot, comet, mine or generic piece at zero stock, or update a whole piece's 3D simulation and supported shot profile for review. " +
+    "Find and watch the exact product video first. Ask for it if unavailable. Use visual_schema to match the observed shot sequence, timing, colors, motion, effects and finishes. " +
+    "BYH derives colored shot timings from the same timeline for multishot items. Single shots use the 3D timeline directly. Use shell_pack_propose for numbered packs. Excludes fuse and DMX.",
+  visual_schema: "Read the installed 3D catalog, Quick Add shell colors and effect tags, video transcription guidance, timing rules and example timeline before creating a simulation.",
+  visual_preview: "Inspect a saved visual or compare your video-based effect with an existing item before proposing changes. Omit effect and description for the current preview. Nothing is saved.",
+  visual_propose: "Propose visual-only edits to existing pieces, numbered shells, sections or blocks. Watch the exact product video and follow visual_schema to match timings and colors. " +
+    "Use piece_propose for a new piece or to sync shot timings to the whole 3D timeline. Visual-only edits preserve stock and shot profiles.",
   change_status: "Check an inventory review by change_id. Only the user can approve it in BYH.",
 };
 
