@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useState } from "react";
 import Head from "next/head";
-import { FiBox, FiCheck, FiLayers, FiSliders } from "react-icons/fi";
+import { FiBox, FiCheck, FiLayers, FiPackage, FiSliders } from "react-icons/fi";
 import { Badge, Button, cn } from "@/design";
 import McpDmxReview from "@/components/inventory/McpDmxReview";
 import McpPackReview from "@/components/inventory/McpPackReview";
 import McpPieceReview, { PieceVideo, pieceSaveLabel } from "@/components/inventory/McpPieceReview";
+import McpStockReview from "@/components/inventory/McpStockReview";
 import McpVisualReview from "@/components/inventory/McpVisualReview";
 import { generateEffect, withEffect } from "@/util/simulation/effects";
 
@@ -19,6 +20,7 @@ const kinds = {
   dmx_propose: [FiSliders, "DMX device type", "Check each mode against the device manual or the channel list you supplied. Saving adds or updates the local type without assigning a fixture."],
   shell_pack_propose: [FiLayers, "Numbered shell pack", "Select a number to inspect its preview. Pack definitions do not change stock counts."],
   piece_propose: [FiBox, "Inventory piece", "Compare the 3D preview with the product video and check the timing and colors before saving."],
+  stock_propose: [FiPackage, "Counts and costs", "Check the case quantities and prices against your order. Unit cost is averaged with the stock you already have. Lines with a warning start unselected."],
   visual_propose: [FiBox, "3D visuals", "Check each preview before saving. Stock, shot timing profiles and shows stay unchanged."],
   visual_preview: [FiBox, "3D preview", "Explore the visual and export a copy. This preview cannot change inventory."],
 };
@@ -91,6 +93,8 @@ function nextDecision(items) {
   return pending >= 0 ? pending : items.findIndex(row => row.status === "stale");
 }
 
+const ready = row => row.status === "pending" && !row.blockers.length;
+
 function Review({ id }) {
   const [review, setReview] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -103,6 +107,11 @@ function Review({ id }) {
     request(id, null, controller.signal).then(data => {
       if (controller.signal.aborted) return;
       select(Math.max(0, nextDecision(data.items)));
+      // An order is reviewed as one table. Start with every line that has no
+      // warning, so a doubtful case quantity is never saved unseen.
+      if (data.kind === "stock_propose") {
+        setSelected(data.items.flatMap((row, i) => ready(row) && !row.warnings.length ? [i] : []));
+      }
       setReview(data);
     }).catch(err => {
       if (!controller.signal.aborted) setError(err.message);
@@ -113,9 +122,9 @@ function Review({ id }) {
   const { kind, items } = review;
   const [Icon, title, hint] = kinds[kind];
   const item = items[index];
-  const batch = items.length > 1;
+  const stock = kind === "stock_propose";
+  const batch = !stock && items.length > 1;
   const pending = item.status === "pending";
-  const ready = row => row.status === "pending" && !row.blockers.length;
   const submit = async data => {
     if (busy) return;
     setBusy(true);
@@ -131,8 +140,9 @@ function Review({ id }) {
     } catch (err) { setError(err.message); }
     finally { setBusy(false); }
   };
-  const indices = selected.length ? selected : [index];
-  const saveLabel = selected.length ? "Save selected (" + selected.length + ")" :
+  // Clearing every line of an order must not fall back to the first one.
+  const indices = selected.length || stock ? selected : [index];
+  const saveLabel = stock ? "Save changes (" + selected.length + ")" : selected.length ? "Save selected (" + selected.length + ")" :
     kind === "piece_propose" ? pieceSaveLabel(item) :
     kind === "dmx_propose" ? "Save device type" : kind === "shell_pack_propose" ? "Save pack" : "Save visual";
 
@@ -164,6 +174,7 @@ function Review({ id }) {
             ))}
           </aside>
         )}
+        {stock ? <McpStockReview items={items} selected={selected} onSelect={setSelected} busy={busy} /> :
         <article className="min-w-0 space-y-4 rounded-lg border border-border bg-surface-1 p-4 sm:p-5">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="min-w-0 flex-1 break-words text-lg font-semibold">
@@ -182,18 +193,18 @@ function Review({ id }) {
           {item.status === "applied" && <p role="status" className="text-sm text-ok-fg">Saved in inventory · ID {item.record_id}</p>}
           {item.status === "declined" && <p role="status">Declined. Inventory is unchanged.</p>}
           {item.status === "stale" && <p role="alert">The original record changed. Ask the agent for a new proposal.</p>}
-        </article>
+        </article>}
       </div>
       {error && <p role="alert" className="text-sm text-danger-fg">{error}</p>}
       <footer className="sticky bottom-0 flex flex-wrap items-center gap-2 border-t border-border-subtle bg-surface-base py-4">
         <span className="mr-auto text-xs text-fg-secondary">
           {dirty ? "Update the review to include your edits." : "Link expires " + new Date(review.expires_at).toLocaleString()}
         </span>
-        {(pending || item.status === "stale" || selected.length > 0) && <>
-          <Button disabled={busy || dirty} onClick={() => submit({ action: "decline", indices })}>
+        {(stock ? items.some(row => row.status === "pending") : pending || item.status === "stale" || selected.length > 0) && <>
+          <Button disabled={busy || dirty || !indices.length} onClick={() => submit({ action: "decline", indices })}>
             {selected.length > 0 ? "Decline selected" : "Decline"}
           </Button>
-          <Button variant="primary" leading={<FiCheck />} disabled={busy || dirty || indices.some(i => !ready(items[i]))}
+          <Button variant="primary" leading={<FiCheck />} disabled={busy || dirty || !indices.length || indices.some(i => !ready(items[i]))}
             onClick={() => submit({ action: "apply", indices })}>{saveLabel}</Button>
         </>}
       </footer>

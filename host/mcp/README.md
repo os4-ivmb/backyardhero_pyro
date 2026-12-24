@@ -146,6 +146,7 @@ or hardware tools.
 | `dmx_propose` | Prepares named modes from a matched manual or a complete user-supplied channel map, and sets how each part looks in the 3D preview |
 | `shell_pack_propose` | Prepares a numbered pack or updates selected rows by printed number |
 | `piece_propose` | Adds a piece or updates its whole 3D simulation and supported shot timing profile for review |
+| `stock_propose` | Adds an order to existing stock, or corrects a count or unit cost, for review |
 | `visual_schema` | Lists 3D styles, Quick Add shell tags and colors, timing rules, limits and an example timeline |
 | `visual_preview` | Opens a temporary 3D preview without a save action |
 | `visual_propose` | Queues up to 50 visual edits for review, grouped by inventory item |
@@ -274,6 +275,42 @@ current `expected_revision`, video evidence and `simulation3d`. Replacing a
 custom visual requires `replace_existing: true`. Replacing a saved profile
 also requires `replace_profile: true`. The user reviews both in one operation.
 If either record changes before approval, request a fresh review.
+
+- **Counts and costs.** Give your agent an invoice or order confirmation and
+  ask it to add the order. It matches each product to an item in inventory
+  and sends the ordered quantity to `stock_propose`, even if fewer shipped.
+  BYH counts individual items, including every shell, and works out the rest.
+
+  | Packing | Meaning | Items per case |
+  | --- | --- | --- |
+  | 1/4 | 1 case of 4 items | 4 |
+  | 4/24 | 1 case of 4 boxes with 24 items each, typical for shells | 96 |
+  | 4/1 | Some suppliers' notation for a case of 4 ordinary cakes | 4 |
+  | 3/1 on a compound cake | One item built from 3 sections | Not a case. Count 1 |
+
+  The agent should search for a missing case quantity, then ask you if it
+  still can't tell. The new unit cost is
+  `(on hand × saved cost + new items × new cost) / all items`, rounded to the
+  cent. Items with no saved cost take the cost from the order. Items with no
+  price on the order keep their saved cost. Shipping and tax are left out
+  unless you ask for them.
+
+  Products that aren't in inventory need `piece_propose` or
+  `shell_pack_propose` first. Once you save those, the agent can add their
+  stock. Update fuse in BYH yourself. The review lists the whole order in one
+  table. Lines with a warning start unselected. Use `operation: "set"` to correct a count or cost directly.
+
+```json
+{
+  "document": "Example supplier, order 1042",
+  "changes": [
+    {"id": 50, "operation": "receive", "quantity_ordered": 1, "ordered_as": "case",
+     "pieces_each": 96, "packing": "4/24", "packing_source": "Order confirmation", "price": 240},
+    {"id": 88, "operation": "receive", "quantity_ordered": 2, "ordered_as": "piece",
+     "packing": "3/1", "price": 210}
+  ]
+}
+```
 
 - **Visuals.** Find missing previews with `inventory_search` and
   `missing_visual: true`. Use the returned `item_id` as `id`. Read

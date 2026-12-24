@@ -87,6 +87,8 @@ export default function useAppMode() {
   const stateData = useStateAppStore((s) => s.stateData);
   const clientRxAt = useStateAppStore((s) => s.clientRxAt);
   const fw = stateData?.fw_state || {};
+  // A sync test is a blank show to the daemon. Here it is not a show at all.
+  const syncTest = !!fw.sync_test?.test;
 
   // 1s liveness tick. `wsAlive` (and therefore `mode`) is time-based:
   // it compares the client clock to the last WS receive time. If the
@@ -110,12 +112,12 @@ export default function useAppMode() {
       clientRxAt &&
       Date.now() - clientRxAt < 4500;
 
-    const showLoaded = !!fw.show_loaded || !!fw.loaded_show_id;
+    const showLoaded = !syncTest && (!!fw.show_loaded || !!fw.loaded_show_id);
     const showStaged = false; // Always derived from useAppStore at the call site.
 
     const isArmed = !!fw.device_is_armed;
     const isManualFire = !!fw.manual_fire_active;
-    const protoStatus = fw.proto_handler_status || "";
+    const protoStatus = (!syncTest && fw.proto_handler_status) || "";
     const showRunning = !!fw.show_running;
 
     const fireCheckFailures = (fw.fire_check_failures || []).length;
@@ -172,9 +174,9 @@ export default function useAppMode() {
     // `waiting_for_client_start` until both arm and start are on.
     startSwActive: !!fw.start_sw_active,
     isManualFire: !!fw.manual_fire_active,
-    isShowLoaded: !!fw.show_loaded || !!fw.loaded_show_id,
+    isShowLoaded: !syncTest && (!!fw.show_loaded || !!fw.loaded_show_id),
     isShowRunning: !!fw.show_running,
-    protoStatus: fw.proto_handler_status || null,
+    protoStatus: (!syncTest && fw.proto_handler_status) || null,
 
     // Health is a chain of three independent signals; collapsing them
     // hides real failure modes (e.g. "daemon up but dongle silent").

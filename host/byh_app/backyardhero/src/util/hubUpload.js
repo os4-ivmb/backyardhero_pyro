@@ -45,7 +45,6 @@ export function itemGaps(raw) {
   if (!hasTiming(item)) gaps.push(item.type === "AERIAL_SHELL" ? "a lift delay" : "a duration");
   if (getSegments(item).some((s) => !positive(s.duration))) gaps.push("a duration for every section");
   if (!has3d(item)) gaps.push(shellEntries(item).length ? "a 3D preview for every shell" : "a 3D preview");
-  if (!filled(item.image)) gaps.push("a photo");
   if (!/^[\w-]{11}$/.test(extractYouTubeVideoId(item.youtube_link) || "")) gaps.push("a YouTube video");
   if (!gaps.length) {
     try { publicProduct(prepared(item)); } catch (error) { gaps.push(fix(error)); }

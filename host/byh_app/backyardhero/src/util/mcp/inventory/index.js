@@ -7,6 +7,7 @@ import { inventoryStore } from "../../../data/sqlite/mcpInventory.js";
 import { revision } from "./read.js";
 import { dmxProposeSchema, dmxSearchSchema, searchDmx } from "./dmx.js";
 import { shellPackSchema } from "./shellPack.js";
+import { stockSchema } from "./stock.js";
 import { pieceSchema } from "./piece.js";
 import { YOUTUBE_FALLBACK } from "./video.js";
 import { visualInputSchema, visualSchema } from "./visual.js";
@@ -17,6 +18,7 @@ export const inventorySchemas = {
   dmx_propose: dmxProposeSchema,
   shell_pack_propose: shellPackSchema,
   piece_propose: pieceSchema,
+  stock_propose: stockSchema,
   visual_schema: z.strictObject({}),
   visual_preview: visualInputSchema,
   visual_propose: z.strictObject({ changes: z.array(visualInputSchema).min(1).max(50) }),
@@ -40,6 +42,17 @@ const descriptions = {
     "Find and watch the exact product video first. " + YOUTUBE_FALLBACK + " Ask for footage if you still cannot review a matching video. " +
     "Use visual_schema to match the observed shot sequence, timing, colors, motion, effects and finishes. " +
     "BYH derives colored shot timings from the same timeline for multishot items. Single shots use the 3D timeline directly. Use shell_pack_propose for numbered packs. Excludes fuse and DMX.",
+  stock_propose: "Update the count and unit cost of items already in inventory, for review. Use it when the user shares an invoice or order confirmation, or corrects a count or cost.\n" +
+    "Orders: send one receive line per product using the ORDERED quantity. BYH adds the items and averages the cost: (on hand × saved cost + new items × new cost) / all items. Never calculate this yourself.\n" +
+    "Match: search with inventory_search and min_on_hand 0, retrying with fewer words. Match the name, maker, size and variant. Ask if several fit. " +
+    "If a product isn't in inventory, propose it with piece_propose or shell_pack_propose, then send its stock after the user saves it.\n" +
+    "Packing: work out whether each line is cases, boxes or single pieces from its unit, packing and price columns. " +
+    "1/4 is 1 case of 4 items. 4/24 is 1 case of 4 boxes with 24 items each, 96 in all, which is typical for shells. BYH counts every shell. " +
+    "Some suppliers write 4/1 for a case of 4 ordinary cakes. " +
+    "A compound cake marked 3/1 or 1/3 is ONE item built from 3 sections, so count 1.\n" +
+    "If a line is a case but its packing is missing or unclear, search the web for the exact product or item number. " +
+    "Ask the user if you still can't tell case from piece or find the number per case. Never guess.\n" +
+    "Don't submit the same order twice. Give the user the review link and list your matches, breakdowns, warnings and any lines you left out.",
   visual_schema: "Read the installed 3D catalog, Quick Add shell colors and effect tags, video transcription guidance, timing rules and example timeline before creating a simulation.",
   visual_preview: "Inspect a saved visual or compare your video-based effect with an existing item before proposing changes. Omit effect and description for the current preview. Nothing is saved.",
   visual_propose: "Propose visual-only edits to existing pieces, numbered shells, sections or blocks. Watch the exact product video and follow visual_schema to match timings and colors. " +
@@ -70,7 +83,8 @@ export function inventoryTool(db, name, args, client = "local", scopes) {
     return result;
   }
   const review = name === "change_status" ? store.read(input.change_id) :
-    enqueue(store, client, name, name === "visual_propose" ? input.changes : [input]);
+    enqueue(store, client, name, name === "visual_propose" ? input.changes :
+      name === "stock_propose" ? input.changes.map(change => ({ ...change, document: input.document })) : [input]);
   if (!review || review.client !== client || (scopes && !permits(scopes, review.kind))) throw new Error("Review not found or expired.");
   return { ...reviewSummary(store, review), review_path: "/inventory-review/" + review.id };
 }

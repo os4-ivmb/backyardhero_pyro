@@ -5,6 +5,7 @@ import { ensureHardware } from '@/util/apiGuards';
 import { COMMAND_DIR } from '@/util/paths';
 import { writeCommandFile } from '@/util/commandFile';
 import { isHubHost } from '@/util/dongleLink';
+import { SYNC_TEST } from '@/util/syncTest';
 import { isLockPassword } from '@/util/virtualSwitches';
 import { virtualLockCommand } from '@/util/virtualSwitchLock';
 
@@ -98,6 +99,19 @@ const VALIDATORS = {
   dongle_flash_abort: ok,
 
   schedule: (b) => (Array.isArray(b.schedule) ? null : 'schedule requires array "schedule"'),
+
+  // Click track and beat flashes for setting a show's audio offset. The
+  // daemon refuses it while any receiver holds a show.
+  sync_test_start: (b) => {
+    if (!isInt(b.id)) return 'sync_test_start requires an integer "id"';
+    if (!isFiniteNumber(b.duration_s) || b.duration_s <= 0 || b.duration_s > SYNC_TEST.maxSec) {
+      return `sync_test_start "duration_s" must be more than 0 and at most ${SYNC_TEST.maxSec}`;
+    }
+    if (b.offset_ms !== undefined && !isFiniteNumber(b.offset_ms)) return 'sync_test_start "offset_ms" must be a number';
+    return null;
+  },
+  sync_test_offset: (b) => (isFiniteNumber(b.offset_ms) ? null : 'sync_test_offset requires numeric "offset_ms"'),
+  sync_test_stop: ok,
 
   load_show: (b) => (b.id !== undefined && b.id !== null ? null : 'load_show requires "id"'),
 

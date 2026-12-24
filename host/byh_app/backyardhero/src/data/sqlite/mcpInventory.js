@@ -106,6 +106,10 @@ export function inventoryStore(db) {
         db.prepare("UPDATE inventory SET metadata=? WHERE id=?").run(metadata, before.id);
         return before.id;
       }
+      if (kind === "stock_propose") {
+        db.prepare("UPDATE inventory SET available_ct=?, unit_cost=? WHERE id=?").run(after.available_ct, after.unit_cost, before.id);
+        return before.id;
+      }
       if (kind !== "shell_pack_propose" && kind !== "piece_propose") throw new Error("This review cannot change inventory.");
       if (before && kind === "shell_pack_propose") {
         db.prepare("UPDATE inventory SET name=?, fuse_delay=?, lift_delay=?, metadata=? WHERE id=?")

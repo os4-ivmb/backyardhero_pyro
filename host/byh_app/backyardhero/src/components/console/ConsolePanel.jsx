@@ -46,6 +46,8 @@ export default function ConsolePanel({ setCurrentTab }) {
   } = useAppStore();
   const stateData = useStateAppStore((s) => s.stateData);
   const { isShowLoaded } = useAppMode();
+  const syncTest = stateData.fw_state?.sync_test?.test || null;
+  const otherShowsTest = !!syncTest && syncTest.show_id !== stagedShow?.id;
 
   const [timeCursor, setTimeCursor] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -147,7 +149,9 @@ export default function ConsolePanel({ setCurrentTab }) {
   }, [stateData.fw_state?.loaded_show_id, shows, inventoryById, setStagedShow, setLoadedShow]);
 
   // -------------------------------------------------------------------------
-  // Audio start/stop tracking.
+  // Audio start/stop tracking. A sync test runs through this too, with the
+  // click track in place of the soundtrack (ShowControl), unless the test is
+  // for a show staged on another console.
   //
   // The daemon publishes `sst` (laptop wall-clock ms at which cue 0 will
   // fire) once the proto handler reaches START_CONFIRMED. We schedule
@@ -164,7 +168,7 @@ export default function ConsolePanel({ setCurrentTab }) {
     const sst = stateData.fw_state?.sst;
     // STARTED counts too: with a negative offset the music is still waiting
     // when cue 0 fires, and the status change must not cancel its timer.
-    if ((status !== "START_CONFIRMED" && status !== "STARTED") || !(sst > 0)) return;
+    if ((status !== "START_CONFIRMED" && status !== "STARTED") || !(sst > 0) || otherShowsTest) return;
     // sign convention: +offset = audio starts BEFORE sst, so the
     // wake-up time we schedule is `sst - offset`. setTimeout with a
     // non-positive delay fires immediately, which correctly handles a
@@ -178,7 +182,7 @@ export default function ConsolePanel({ setCurrentTab }) {
     // re-runs on offset change so a live nudge during the countdown
     // re-aims the timer.
     return () => clearTimeout(timer);
-  }, [stateData.fw_state?.proto_handler_status, stateData.fw_state?.sst, liveAudioOffsetMs]);
+  }, [stateData.fw_state?.proto_handler_status, stateData.fw_state?.sst, liveAudioOffsetMs, otherShowsTest]);
 
   // Fallback / stop. The scheduled timer above covers any start whose `sst`
   // is known, including a page refresh into a running show (MiniWave then
@@ -204,8 +208,9 @@ export default function ConsolePanel({ setCurrentTab }) {
     !!stagedShow?.audioFile?.url;
 
   const protoStatus = stateData.fw_state?.proto_handler_status || "";
-  const isLive = !!stateData.fw_state?.show_running || protoStatus.startsWith("START");
-  const canScrub = !isShowLoaded && !isLive && protoStatus !== "LOADING" && protoStatus !== "LOADED";
+  const isLive = !syncTest && (!!stateData.fw_state?.show_running || protoStatus.startsWith("START"));
+  const canScrub = !isShowLoaded && !isLive && protoStatus !== "LOADING" && protoStatus !== "LOADED"
+    && !syncTest;
   const manual = isManualSequenceShow(stagedShow);
   const profiles = useTimelineProfiles(manual ? null : stagedShow?.items);
   const layoutReceivers = useMemo(() => buildShowReceiverCueMap(
@@ -422,7 +427,7 @@ export default function ConsolePanel({ setCurrentTab }) {
 
       <ShowDetails
         errors={errors}
-        protoHandlerStatus={stateData.fw_state?.proto_handler_status}
+        protoHandlerStatus={syncTest ? "SYNC_TEST" : stateData.fw_state?.proto_handler_status}
         show={stagedShow}
         timeCursor={timeCursor}
         playSignal={playSignal}

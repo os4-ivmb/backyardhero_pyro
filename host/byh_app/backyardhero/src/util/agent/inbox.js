@@ -4,6 +4,7 @@ const valid = row => typeof row?.id === "string" && reviewId.test(row.id);
 export const reviewLabels = {
   shell_pack_propose: "Shell pack",
   piece_propose: "Inventory piece",
+  stock_propose: "Counts and costs",
   dmx_propose: "DMX device type",
   visual_propose: "3D visuals",
 };

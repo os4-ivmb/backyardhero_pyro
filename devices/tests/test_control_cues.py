@@ -15,6 +15,7 @@ import unittest
 DEVICES = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DEVICES.parent / "host/pythings/pc_daemon"))
 from control_compile import compile_event, load_lines  # noqa: E402
+from protocol_handler.sync_test import BLANK_CUE_MS, SHOW_ID as BLANK_SHOW_ID  # noqa: E402
 
 DONGLE = (DEVICES / "os4_dongle/os4_dongle.ino").read_text()
 RECEIVER = (DEVICES / "os4_receiver/os4_receiver.ino").read_text()
@@ -175,10 +176,9 @@ bool targetFiring[128], targetFired[128];
 uint32_t fireStartTime[128], lastAnimStep;
 enum AnimType { ANIM_NONE, ANIM_PULSING_YELLOW };
 void requestAnim(AnimType) {}
-uint8_t beatFlashCount = 0;
-void handleBeatFlash(BeatFlashMessage*) {}
 void handleClockSync(ClockSyncMessage*, uint8_t) {}
-uint64_t getSynchronizedTime() { return 1766400000000ULL + tick; }
+int64_t clock_offset = 1766400000000LL;
+uint64_t getSynchronizedTime() { return (uint64_t)tick + clock_offset; }
 uint8_t calculateBatteryLevel() { return 200; }
 struct {
   uint32_t px[64] = {};
@@ -332,12 +332,14 @@ def receiver_code(omni=False):
         *re.findall(r"^uint32_t COLOR_(?:CONT|FIR|CTRL)\w+ = .+", s, re.M),
         block(s, "uint32_t targetTimes[257];", "bool fireChanged = false;"),
         block(s, "ControlCues controlCues;", "uint32_t lastOutputWriteUs = 0;"),
+        block(s, "#define BEAT_FLASH_LEDS", "bool     beatFlashLit = false;"),
         block(s, "uint8_t lastBroadcastSeq = 0;", "uint32_t lastBroadcastMs = 0;"),
         "void resetSystem(); void refreshFiring(); void fireTarget(uint8_t);\n"
         "void handleGeneric(GenericMessage*, uint8_t); void handleShowStart(ShowStartMessage*);",
         functions(s, "zeroTargets handleManualFire handleStartLoad validPosition loadOneCue recheckLoadComplete "
                      "handleShowLoad handleShowLoadN showPosition positionCount updateControlCues "
-                     "writeControlCues handleCtrlLoad handleCtrlSet handleBroadcast handleShowStart resetSystem "
+                     "writeControlCues handleCtrlLoad handleCtrlSet handleBeatFlash beatFlashDue "
+                     "handleBroadcast handleShowStart resetSystem "
                      "fireTarget handleGeneric receiverIdleForOta currentStateFlags readInputShiftRegister "
                      "inputSnapshot buildStatus buildConfigResponse buildConfigExt runPlayLoop "
                      "inputPinToBitPosition bitPositionToInputPin displayInputStates refreshFiring"),
@@ -856,8 +858,63 @@ void testContinuityAndLeds() {
   run(50); assert(led(20) == 0x0000AF);
 }
 
+// The host's sync test: a blank show, whose one cue is 23 days out, with the
+// click track's beats. It has to flash exactly when a real show would, from
+// the same frames, and never switch an output on.
+void testSyncTest() {
+  const std::string id = std::to_string(BLANK_SHOW_ID), cue = std::to_string(BLANK_CUE_MS);
+  // A show with no cues at all never counts as loaded, so it can't start.
+  fresh();
+  assert(say("startload RX5 0 " + id) == 1 && !rx::loadComplete);
+  // [time since the start in ms] of every beat and of the first output, for a
+  // start 5 s from now while the base's clock is corrected now and then.
+  auto play = [&](const std::string& show, int cues, const std::string& load, uint64_t* firstOut) {
+    fresh();
+    const std::string n = std::to_string(cues);
+    assert(say("startload RX5 " + n + " " + show) == 1 && say("showloadn RX5 " + n + " " + load + " 2") == 1);
+    assert(rx::loadComplete);
+    int64_t offset = rx::clock_offset;
+    uint64_t at = rx::getSynchronizedTime() + 5000;
+    assert(say("showstart RX5 " + std::to_string(at) + " 0 " + show + " 1") == 1);
+    assert(say("play RX5 0 1") == 1);
+    assert(say("beatflash RX5 " + show + " 750 750 80 2") == 1);
+    std::vector<int> beats;
+    bool was = false;
+    *firstOut = 0;
+    for (int i = 0; i < 66000; i++) {
+      if (i % 7000 == 6999) rx::clock_offset += i % 2000 < 1000 ? 3 : -2;
+      step();
+      bool on = rx::beatFlashDue();
+      int64_t t = rx::getSynchronizedTime() - at;
+      if (on && !was) beats.push_back((int)t);
+      if (!allOff() && !*firstOut) *firstOut = t;
+      was = on;
+    }
+    rx::clock_offset = offset;
+    return beats;
+  };
+  uint64_t realOut, blankOut;
+  std::vector<int> real = play("7", 2, "1500 3 65000 4", &realOut),
+                   blank = play(id, 1, cue + " 3", &blankOut);
+  assert(real.size() == 80 && real == blank);
+  // The real show's cue at 1500 ms switches on with the second beat, and the
+  // blank show's never does.
+  assert(real[0] == 750 && real[1] == 1500 && realOut == 1500 && blankOut == 0);
+  // It is still running then, and a stop or an unload ends it.
+  // As the base reads the frame: 14 bits of show ID, then loaded and ready.
+  assert(rx::isPlaying && (status().showState & 0x3FFF) == BLANK_SHOW_ID);
+  assert(status().showState & (1 << 14) && status().showState & (1 << 15));
+  assert(say("reset RX5 1") == 1 && !rx::isPlaying && !rx::loadComplete && rx::currentShowId == 0 && allOff());
+  // Another show's start does nothing to a receiver that holds the blank one.
+  assert(say("startload RX5 1 " + id) == 1 && say("showloadn RX5 1 " + cue + " 3 2") == 1);
+  start();
+  assert(rx::loadComplete && !rx::startReady && !rx::isPlaying);
+  fresh();
+}
+
 int main() {
   testCapabilities();
+  testSyncTest();
   testLines();
   testQueue();
   testLoading();
@@ -894,6 +951,7 @@ class ControlCueTests(unittest.TestCase):
             f"bool sx = {int(sx)};",
             omni_base_code() if base else dongle_code(), receiver_code(receiver),
             "namespace omni {", block(omni, "struct ReceiverConfigExt {", "__attribute__((packed));"), "}",
+            f"const uint32_t BLANK_CUE_MS = {BLANK_CUE_MS}u;\nconst uint16_t BLANK_SHOW_ID = {BLANK_SHOW_ID};",
             SHOWS, TEST])
         with tempfile.TemporaryDirectory() as folder:
             source, binary = Path(folder) / "test.cpp", Path(folder) / "test"

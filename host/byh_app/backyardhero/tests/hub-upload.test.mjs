@@ -11,14 +11,14 @@ const cake = { id: 1, name: "Evening", type: "CAKE_200G", duration: 30, image: "
 const light = { id: "a/b", manufacturer: "A", model: "B", kind: "other", modes: [{ name: "4ch",
   channels: [{ name: "Red", does: "r", rest: 0, ranges: [] }], groups: [{ id: "g1", name: "Dim", type: "level", channel: 1 }] }] };
 
-test("a cake needs timing, a saved 3D preview, a photo and a video", () => {
+test("a cake needs timing, a saved 3D preview and a video, but photos are optional", () => {
   assert.deepEqual(itemGaps(cake), []);
   assert.deepEqual(itemGaps({ ...cake, metadata: JSON.stringify(cake.metadata) }), []);
   for (const duration of [null, "", 0, "x"]) assert.deepEqual(itemGaps({ ...cake, duration }), ["a duration"]);
   for (const metadata of [null, "{}", { simulation3d: { version: 2, timeline: [] } }]) {
     assert.deepEqual(itemGaps({ ...cake, metadata }), ["a 3D preview"]);
   }
-  for (const image of [null, " "]) assert.deepEqual(itemGaps({ ...cake, image }), ["a photo"]);
+  for (const image of [undefined, null, "", " "]) assert.deepEqual(itemGaps({ ...cake, image }), []);
   for (const youtube_link of [null, "https://example.com/v", "https://youtu.be/short"]) {
     assert.deepEqual(itemGaps({ ...cake, youtube_link }), ["a YouTube video"]);
   }
@@ -58,9 +58,13 @@ test("a light needs named channels and groups in every mode", () => {
 });
 
 test("the upload leaves out fuses and incomplete items, and reports the rest", async () => {
-  const plan = planHubUpload([cake, { id: 2, name: "Fast fuse", type: "FUSE" }, { ...cake, id: 3, image: "" }], [light]);
+  const plan = planHubUpload([
+    { ...cake, image: "" },
+    { id: 2, name: "Fast fuse", type: "FUSE" },
+    { ...cake, id: 3, duration: 0 },
+  ], [light]);
   assert.deepEqual(plan.ready.map(e => e.key), ["item:1", "light:a/b"]);
-  assert.deepEqual(plan.incomplete.map(e => [e.key, e.gaps]), [["item:3", ["a photo"]]]);
+  assert.deepEqual(plan.incomplete.map(e => [e.key, e.gaps]), [["item:3", ["a duration"]]]);
 
   const sent = [];
   const api = {
@@ -71,7 +75,7 @@ test("the upload leaves out fuses and incomplete items, and reports the rest", a
   const item = (id, change) => ({ key: `item:${id}`, kind: "item", name: String(id), item: { ...cake, id, ...change } });
   const entries = [...plan.ready, item(4, { name: "Again" }), item(5, { name: "Imported" }),
     // Never sent, even when a caller skips the plan.
-    item(6, { image: "" }), item(7, { type: "FUSE" })];
+    item(6, { duration: 0 }), item(7, { type: "FUSE" })];
   const result = await runHubUpload(entries, { api, pause: 0, tested: new Set(["light:a/b"]) });
   assert.deepEqual(sent, ["Evening", ["a/b", true], "Again"]);
   assert.deepEqual([result.added, result.existing, result.failed.map(f => f.key), result.left], [2, 2, ["item:6", "item:7"], 0]);

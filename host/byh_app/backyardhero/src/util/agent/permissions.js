@@ -18,7 +18,7 @@ const tools = {
   inventory: ["planning_context", "inventory_search", "inventory_details", "visual_schema", "dmx_search"],
   shows: ["show_search", "show_details"],
   drafts: ["draft_submit"],
-  changes: ["piece_propose", "shell_pack_propose", "visual_propose", "visual_preview", "change_status"],
+  changes: ["piece_propose", "shell_pack_propose", "stock_propose", "visual_propose", "visual_preview", "change_status"],
   dmx: ["dmx_propose", "change_status"],
 };
 

@@ -171,7 +171,7 @@ function MobileShowPicker() {
 // single tap-friendly card.
 function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFire, countdownSeconds }) {
   const { stagedShow, setStagedShow } = useAppStore();
-  const stateData = useStateFields(["fw_state.show_running", "fw_state.waiting_for_client_start", "fw_state.dstc", "fw_state.loaded_show_id", "fw_state.proto_handler_status", "fw_state.sst", "fw_state.receivers", "fw_state.fire_check_failures", "fw_state.proto_handler_errors"]);
+  const stateData = useStateFields(["fw_state.show_running", "fw_state.waiting_for_client_start", "fw_state.dstc", "fw_state.loaded_show_id", "fw_state.proto_handler_status", "fw_state.sst", "fw_state.receivers", "fw_state.fire_check_failures", "fw_state.proto_handler_errors", "fw_state.sync_test"]);
   const { mode, isShowLoaded, protoStatus, isArmed, startSwActive, isManualFire } = useAppMode();
   const showRcvVerification = useShowReceiverVerification();
 
@@ -210,8 +210,17 @@ function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFir
   // LOADING covers cue-send + the async wait for receivers; lets us turn
   // the hero button into "Cancel load" so a stuck load can be aborted.
   const isLoadingShow = protoStatus === "LOADING";
+  // Started from the full console. The daemon refuses a load until it ends.
+  const syncTesting = !!stateData.fw_state?.sync_test?.test;
 
   const primary = useMemo(() => {
+    if (syncTesting) return {
+      label: "Stop sync test",
+      variant: "danger",
+      onClick: () => callDaemon("sync_test_stop"),
+      icon: <FiX className="text-2xl" aria-hidden />,
+      hint: "Receivers are flashing on the click track.",
+    };
     if (isLoadingShow) return {
       label: "Cancel load",
       variant: "danger",
@@ -327,7 +336,7 @@ function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFir
   }, [
     isLive, isLoadingShow, waitingClientStart, dstc, isShowLoaded, hasErrors, isReadyToFire,
     allReceiversOnline, errors?.length, protoStatus, isArmed, startSwActive, isManualFire,
-    showRcvVerification.hasError, showRcvVerification.summary,
+    showRcvVerification.hasError, showRcvVerification.summary, syncTesting,
   ]);
 
   const statusChip = useMemo(() => {
@@ -558,8 +567,8 @@ function MobileShowDetailsCard({ errors = [], protoHandlerStatus, show, timeCurs
 
 export default function MobileConsolePanel() {
   const { stagedShow, shows, setStagedShow, setLoadedShow, inventoryById, systemConfig } = useAppStore();
-  const stateData = useStateFields(["fw_state.show_running", "fw_state.waiting_for_client_start", "fw_state.dstc", "fw_state.loaded_show_id", "fw_state.proto_handler_status", "fw_state.sst", "fw_state.receivers", "fw_state.fire_check_failures", "fw_state.proto_handler_errors", "fw_cursor"]);
-  const { isShowLoaded } = useAppMode();
+  const stateData = useStateFields(["fw_state.show_running", "fw_state.waiting_for_client_start", "fw_state.dstc", "fw_state.loaded_show_id", "fw_state.proto_handler_status", "fw_state.sst", "fw_state.receivers", "fw_state.fire_check_failures", "fw_state.proto_handler_errors", "fw_state.sync_test", "fw_cursor"]);
+  const { isShowLoaded, protoStatus: appProtoStatus } = useAppMode();
   const [countdownSeconds, setCountdownSeconds] = useState(null);
 
   // Sync UI staged/loaded show with daemon's loaded_show_id on first
@@ -644,7 +653,7 @@ export default function MobileConsolePanel() {
   // Mobile has no local preview, so "play" is the show going live (the
   // operator hit Fire and the handler entered its START* phase). Bump a
   // counter on that edge so the details card opens onto "Currently Firing".
-  const protoStatus = stateData.fw_state?.proto_handler_status || "";
+  const protoStatus = appProtoStatus || "";   // none during a sync test
   const showRunning = !!stateData.fw_state?.show_running;
   const isLive = showRunning || protoStatus.startsWith("START");
   const [playSignal, setPlaySignal] = useState(0);
@@ -674,7 +683,7 @@ export default function MobileConsolePanel() {
 
       <MobileShowDetailsCard
         errors={errors}
-        protoHandlerStatus={stateData.fw_state?.proto_handler_status}
+        protoHandlerStatus={stateData.fw_state?.sync_test?.test ? "SYNC_TEST" : stateData.fw_state?.proto_handler_status}
         show={stagedShow}
         timeCursor={liveCursor}
         playSignal={playSignal}

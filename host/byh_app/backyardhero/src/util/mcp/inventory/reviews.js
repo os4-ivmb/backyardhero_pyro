@@ -7,6 +7,7 @@ import { cakeTypesWithFiringProfiles } from "../../timelineShots.js";
 import { guessedParts, movementGaps, proposeDmx } from "./dmx.js";
 import { proposePiece } from "./piece.js";
 import { proposeShellPack } from "./shellPack.js";
+import { proposeStock } from "./stock.js";
 import { proposeVisual } from "./visual.js";
 import { describeItem, revision } from "./read.js";
 
@@ -37,6 +38,7 @@ function plan(store, kind, requests) {
     }
     return result;
   }
+  if (kind === "stock_propose") return proposeStock(before, requests);
   if (!["visual_propose", "visual_preview"].includes(kind)) throw new Error("Unsupported inventory proposal.");
   const draft = { before, after: before, warnings: [], blockers: [], targets: requests.map(target) };
   for (const request of requests) {
@@ -140,7 +142,7 @@ function inspect(store, kind, entry, local) {
   } catch {
     return { label, status: "stale" };
   }
-  const { before, after, warnings, blockers, unresolved, evidence, targets, effect, video, shot_profile } = result;
+  const { before, after, warnings, blockers, unresolved, evidence, targets, effect, video, shot_profile, stock } = result;
   const pack = kind === "shell_pack_propose";
   const project = kind === "dmx_propose" ? deviceView : itemView;
   const guidance = local ? [] : agentGuidance(kind, result, requests[0]);
@@ -151,7 +153,9 @@ function inspect(store, kind, entry, local) {
     ...(status === "preview" && { effect }),
     ...(shot_profile && { shot_profile: local ? shot_profile :
       { action: shot_profile.action, count: shot_profile.count, end_ms: shot_profile.end_ms } }),
-    ...(local && { before: project(before), after: project(after), evidence, video }),
+    ...(stock && { stock }),
+    // The stock review shows only counts and costs. Skip up to 50 visuals.
+    ...(local && !stock && { before: project(before), after: project(after), evidence, video }),
   };
 }
 

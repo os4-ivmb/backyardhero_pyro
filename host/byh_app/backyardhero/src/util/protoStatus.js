@@ -36,6 +36,11 @@ const MAP = {
     badge: "Running",
     label: "Show is running.",
   },
+  // Not one of the daemon's: shown in place of its status during a sync test.
+  SYNC_TEST: {
+    badge: "Sync test",
+    label: "Sync test. The show is not loaded.",
+  },
   STOPPED: {
     badge: "Finished",
     label: "Show finished.",

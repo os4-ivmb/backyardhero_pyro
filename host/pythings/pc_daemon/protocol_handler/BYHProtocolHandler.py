@@ -22,6 +22,7 @@ from .DongleFlashDriver import DongleFlashDriver
 from .beat_flash import beat_flash_plan
 from .cue_control import ControlError, CueControl
 from .dmx_control import DmxControl, DmxError
+from .sync_test import SyncTest
 
 # Base dirs are env-overridable (defaults reproduce the original container
 # paths so Docker/Pi are unchanged; the desktop supervisor sets them to
@@ -397,6 +398,15 @@ class BYHProtocolHandler:
             self._control = CueControl(self)
         return self._control
 
+    # Blank show with flashes and a click track, for setting the audio offset.
+    _sync_test = None
+
+    @property
+    def sync_test(self):
+        if self._sync_test is None:
+            self._sync_test = SyncTest(self)
+        return self._sync_test
+
     def _register_receiver_with_dongle(self, rcv_ident, rcv_cfg):
         """Send a no-op sync to a single nRF24 receiver so the dongle adds it
         to its poll table. Skips 433MHz-only devices that don't use the
@@ -559,6 +569,10 @@ class BYHProtocolHandler:
         self.sync_tx_clock()
 
     def sync_tx_clock(self):
+        if self.sync_test.clock_jumped():
+            self.sync_test.stop()
+            self.parent.write_error("The sync test stopped because this computer's clock was changed.")
+            return
         sync_message = "msync 0 " + str(int(time.time() * 1000)) + "\n"
         print("Syncing tx host clock:", sync_message.strip())
         self.parent.send_serial_command(sync_message)
@@ -3224,8 +3238,10 @@ class BYHProtocolHandler:
         # too late / out of order. The two are captured side-by-side so
         # they describe the same moment regardless of subsequent clock
         # adjustments.
-        self.show_start_time = round(time.time()*1000)+(SHOW_START_TIME_SECONDS*1000)
-        show_start_monotonic = time.monotonic() + SHOW_START_TIME_SECONDS
+        lead_s, abort_pre_start_s = (self.sync_test.start_times()
+                                     or (SHOW_START_TIME_SECONDS, ABORT_PRE_START_SECONDS))
+        self.show_start_time = round(time.time()*1000)+(lead_s*1000)
+        show_start_monotonic = time.monotonic() + lead_s
         print("Signaling connected async nodes to start")
         # Drop any latched startReady from a prior start attempt so the wait
         # loop below confirms THIS showstart was actually accepted, instead of
@@ -3248,13 +3264,13 @@ class BYHProtocolHandler:
             # Abort window is expressed on the monotonic clock so a
             # wall-clock step can't yank the abort threshold past "now"
             # and trigger a spurious abort.
-            if(time.monotonic() > show_start_monotonic - ABORT_PRE_START_SECONDS):
+            if(time.monotonic() > show_start_monotonic - abort_pre_start_s):
                 print("Abort time reached and nodes still not ready. Aborting")
                 self.parent.led_handler.update("error_state", ERR_STATE.DAEMON.value)
                 self.parent.led_handler.update("show_run_state", RUN_STATE.STOPPED.value)
                 self.status = START_SEQUENCE_STEPS.ABORTED
                 for shitty_node in not_ready_nodes:
-                    self.errors.append(f"Start: {shitty_node} did not signal start ready by {ABORT_PRE_START_SECONDS} before start. Aborting show.")
+                    self.errors.append(f"Start: {shitty_node} did not signal start ready by {abort_pre_start_s} before start. Aborting show.")
                 # Receivers that did accept SHOW_START are armed; disarm them.
                 self.stop_all("start not confirmed")
                 return
@@ -3375,6 +3391,9 @@ class BYHProtocolHandler:
         except (TypeError, ValueError):
             grace_seconds = 0.0
         show_end = content_end + grace_seconds
+        test_end = self.sync_test.end_seconds()
+        if test_end is not None:
+            show_end = test_end
         print(
             f"Last cue fired. Holding show live until content end "
             f"{content_end:.2f}s + grace {grace_seconds:.2f}s = {show_end:.2f}s"

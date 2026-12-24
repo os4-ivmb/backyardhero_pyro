@@ -360,7 +360,8 @@ class MockBridge:
         pf = (0x01 if r["playing"] else 0) | (0x02 if r["paused"] else 0) | (
             0x40 if ctrl and ctrl.active() else 0)
         return {
-            "i": r["ident"], "n": r["node"], "b": 100, "s": r["show_id"],
+            # 14 bits of show ID, as in the receivers' status frame.
+            "i": r["ident"], "n": r["node"], "b": 100, "s": r["show_id"] & 0x3FFF,
             "l": int(r["loaded"]), "r": int(r["ready"]),
             "t": _now_ms(), "x": 4, "sp": 100, "rt": 0, "pf": pf,
             "fw": DONGLE_FW, "bv": 11, "bt": 1, "nb": 0 if dmx else 1, "nbd": 0,

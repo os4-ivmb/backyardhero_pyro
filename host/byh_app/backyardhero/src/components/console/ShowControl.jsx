@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import {
   FaPlay, FaPause, FaCheck, FaClock, FaRocket, FaTriangleExclamation, FaCircleCheck,
@@ -22,6 +22,8 @@ import FixtureCheck from "@/components/dmx/FixtureCheck";
 import ControlCheck from "@/components/common/ControlCheck";
 import useHostAudioPlayerMissing, { missingPlayerText } from "@/util/useHostAudioPlayerMissing";
 import { asyncPrompt, asyncAlert } from "@/components/common/AsyncPrompt";
+import { CLICK_TRACKS, formatOffset as fmt } from "@/util/syncTest";
+import { SyncTestDialog, useSyncTest } from "./SyncTest";
 
 // Per-press magnitude of the live audio sync scrubber.
 const SYNC_NUDGE_MS = 50;
@@ -50,6 +52,7 @@ function playWave(ws) {
 //
 //   Live (proto handler running)        → Primary: "Abort"            (only)
 //   No show staged                      → (component not rendered)
+//   Sync test running                   → Primary: "Stop sync test"
 //   Staged, not loaded, ARM off         → Primary: "Awaiting ARM"     (warn, disabled)
 //   Staged, not loaded, start sw on     → Primary: "Start switch ON"  (danger, disabled)
 //   Staged, not loaded                  → Primary: "Load"             Secondary: Unstage / Preview
@@ -531,11 +534,6 @@ function SyncOffsetCluster({
   onSave,
   beatFlash,
 }) {
-  const fmt = (ms) => {
-    const v = Math.round(ms);
-    if (v === 0) return "0 ms";
-    return `${v > 0 ? "+" : "−"}${Math.abs(v)} ms`;
-  };
   const dirty = liveOffsetMs !== savedOffsetMs;
   return (
     <div
@@ -698,7 +696,6 @@ export default function ShowControl({
   // (audioIsPlaying false) so the operator can rehearse. audioIsPlaying is the
   // sst-driven live flag from ConsolePanel.
   const hostAudioActive = !!systemConfig?.system?.hostAudio?.enabled;
-  const liveMuted = hostAudioActive && !!audioIsPlaying;
   // Host audio is on but this box can't play it (no ffplay/ffmpeg, T24):
   // say so before the show instead of firing it silently.
   const hostPlayer = useHostAudioPlayerMissing(
@@ -708,6 +705,7 @@ export default function ShowControl({
 
   const nudgeSync = (deltaMs) => {
     onLiveAudioOffsetMsChange?.(workingOffsetMs + deltaMs);
+    if (syncTest.ours) syncTest.nudge(workingOffsetMs + deltaMs);
   };
 
   const saveSyncOffset = async () => {
@@ -739,11 +737,26 @@ export default function ShowControl({
       await axios.post("/api/system/cmd_daemon", { type, ...body }, {
         headers: { "Content-Type": "application/json" },
       });
+      return true;
     } catch (e) {
       const detail = e?.response?.data?.error || e?.message || String(e);
       setCmdError(`Command "${type}" failed: ${detail}`);
+      return false;
     }
   };
+
+  // Click track and receiver flashes for setting the offset before the load.
+  const [syncDialogOpen, setSyncDialogOpen] = useState(false);
+  const syncTest = useSyncTest({
+    showId: stagedShow?.id,
+    offsetMs: workingOffsetMs,
+    savedOffsetMs: savedAudioOffsetMs,
+    setOffsetMs: onLiveAudioOffsetMsChange,
+    saveOffset: (ms) => saveConsoleSettings(stagedShow.id, { audioOffsetMs: ms }),
+    callDaemon,
+    onError: setCmdError,
+  });
+  const liveMuted = hostAudioActive && !!audioIsPlaying;
 
   const handleLoad = async () => {
     if (!stagedShow?.id) return;
@@ -765,6 +778,7 @@ export default function ShowControl({
   const handleStop = () => callDaemon("stop_show");
   const handleAbortLoad = () => callDaemon("abort_show_load");
   const handleUnstage = () => setStagedShow({});
+  const closeSyncDialog = useCallback(() => setSyncDialogOpen(false), []);
 
   // A load is in flight when the proto handler reports LOADING — covers
   // both the cue-send phase and the async wait for receivers to confirm
@@ -774,6 +788,13 @@ export default function ShowControl({
 
   // Primary action descriptor: { label, variant, onClick, icon, hint, disabled }
   const primary = useMemo(() => {
+    if (syncTest.active) return {
+      label: "Stop sync test",
+      variant: "danger",
+      onClick: syncTest.stop,
+      icon: <FiX className="text-xl" aria-hidden />,
+      hint: syncTest.hint,
+    };
     // A load in progress turns the hero button into "Cancel load" so a
     // hanging load (receiver never confirms) can be aborted without
     // digging through menus. Checked first: during LOADING the show is
@@ -939,7 +960,8 @@ export default function ShowControl({
       // W5/stale-closure: the primary action's onClick (handleLoad) closes
       // over the staged show's id + auth code; recompute when those change
       // so a click never acts on a previous staging.
-      stagedShow?.id, stagedShow?.authorization_code]);
+      stagedShow?.id, stagedShow?.authorization_code,
+      syncTest.active, syncTest.hint]);
 
   // Status chip describing show pre-checks (calm wording, single source).
   // Note: the T-N countdown is *not* rendered here -- during
@@ -950,12 +972,13 @@ export default function ShowControl({
       if (protoStatus === "STARTED") return { tone: "live", label: protoStatusBadge("STARTED") };
       if (protoStatus === "START_PENDING") return { tone: "armed", label: protoStatusBadge("START_PENDING") };
     }
+    if (syncTest.active) return { tone: "accent", label: "Sync test" };
     if (isLoadingShow) return { tone: "armed", label: "Loading" };
     if (!isShowLoaded) return { tone: "neutral", label: "Not loaded" };
     if (hasErrors) return { tone: "danger", label: "Checks failed" };
     if (isReadyToFire) return { tone: "ok", label: "Ready" };
     return { tone: "neutral", label: "Loaded" };
-  }, [isLive, protoStatus, isShowLoaded, hasErrors, isReadyToFire, isLoadingShow]);
+  }, [isLive, protoStatus, isShowLoaded, hasErrors, isReadyToFire, isLoadingShow, syncTest.active]);
 
   // Are we in the seconds-to-start countdown? Only true once the proto
   // handler is confirmed; pre-start hasn't picked a start time yet.
@@ -994,7 +1017,7 @@ export default function ShowControl({
           {isShowLoaded && !isLive ? (
             <Button size="sm" variant="outline" onClick={handleUnload}>Unload</Button>
           ) : null}
-          {!isShowLoaded && !isLive ? (
+          {!isShowLoaded && !isLive && !syncTest.active ? (
             <Button size="sm" variant="ghost" onClick={handleUnstage}>Unstage</Button>
           ) : null}
         </div>
@@ -1050,6 +1073,21 @@ export default function ShowControl({
         </div>
       ) : null}
 
+      {syncTest.savedNote && !syncTest.active ? (
+        <div className="flex items-center gap-2 rounded-sm border border-ok/40 bg-ok-bg/60 px-3 py-2 text-xs text-ok-fg" role="status">
+          <FaCircleCheck className="shrink-0" aria-hidden />
+          {syncTest.savedNote}
+        </div>
+      ) : null}
+
+      <SyncTestDialog
+        isOpen={syncDialogOpen}
+        onClose={closeSyncDialog}
+        state={syncTest.state}
+        onStart={syncTest.start}
+        onUnload={() => callDaemon("unload_show")}
+      />
+
       {/* Primary action row: ONE button, hero size. */}
       <div className="flex items-center gap-4 flex-wrap">
         <Button
@@ -1062,6 +1100,18 @@ export default function ShowControl({
         >
           {primary.label}
         </Button>
+
+        {hasAnyAudio && !isShowLoaded && !isLive && !isLoadingShow && !syncTest.active ? (
+          <Button
+            size="xl"
+            variant="outline"
+            disabled={syncTest.starting}
+            onClick={() => { setIsPlaying(false); setSyncDialogOpen(true); }}
+            title="Check the audio offset against the receivers before loading the show"
+          >
+            {syncTest.starting ? "Starting…" : "Run sync test"}
+          </Button>
+        ) : null}
 
         {primary.hint ? (
           <div className="flex flex-col">
@@ -1079,7 +1129,8 @@ export default function ShowControl({
         {/* Preview cluster: subdued, right-justified. */}
         <div className="ml-auto flex items-center gap-2">
           <MiniWave
-            audioTracks={audioTracks}
+            key={syncTest.ours ? "sync-test" : "show"}
+            audioTracks={syncTest.ours ? CLICK_TRACKS : audioTracks}
             previewPlaying={isPlaying}
             liveAudio={audioIsPlaying}
             liveStartMs={stateData.fw_state?.sst > 0 ? stateData.fw_state.sst : null}
@@ -1095,7 +1146,7 @@ export default function ShowControl({
             <SyncOffsetCluster
               liveOffsetMs={workingOffsetMs}
               savedOffsetMs={savedAudioOffsetMs}
-              isPlaying={isPlaying || audioIsPlaying}
+              isPlaying={isPlaying || audioIsPlaying || syncTest.ours}
               onNudge={nudgeSync}
               onSave={saveSyncOffset}
               beatFlash={stateData.fw_state?.beat_flash || null}

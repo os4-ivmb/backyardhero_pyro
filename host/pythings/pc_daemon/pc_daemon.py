@@ -24,6 +24,7 @@ from protocol_handler.CommandWindow import CommandWindow
 from protocol_handler.DongleFlashDriver import DongleFlashDriver
 from protocol_handler import rf_key
 from protocol_handler.rf_stage import RfStage, RfStageError
+from protocol_handler.sync_test import SyncTestError
 from control_compile import ControlError, show_controls
 from dmx_show import show_dmx
 from virtual_switches import VirtualSwitches, VirtualSwitchError
@@ -43,12 +44,14 @@ LED_FILE_PATH_WEB = os.path.join(_DATA_DIR, "webactstate")
 COMMAND_DIR = os.path.join(_RUN_DIR, "d_cmd")
 COMMAND_POLL_INTERVAL_S = 0.05
 COMMAND_MAX_AGE_S = 5.0
-AGE_EXEMPT_COMMANDS = {"control_all_off", "stop_show", "stop_schedule", "abort_show_load", "ota_flash_abort", "dongle_flash_abort", "receiver_usb_abort"}
+AGE_EXEMPT_COMMANDS = {"control_all_off", "stop_show", "stop_schedule", "abort_show_load", "sync_test_stop", "ota_flash_abort", "dongle_flash_abort", "receiver_usb_abort"}
 # Command types that can run for seconds (cue sends, DB reloads, flash
 # staging). They run one at a time on the slow lane so stop, abort and
 # manual fire are never queued behind them (T16).
 SLOW_LANE_COMMANDS = {
     'load_show', 'unload_show', 'reload_receivers',
+    # Never at the same time as a load, so each sees whether the other runs.
+    'sync_test_start',
     'ota_flash_start', 'dongle_flash_start', 'receiver_usb_start',
 }
 CURSOR_FILE = os.path.join(_RUN_DIR, "fw_cursor")
@@ -1076,6 +1079,8 @@ class FireworkDaemon:
         thread and the show thread is daemonized, so a bounded signal is enough
         and avoids stalling serial RX."""
         old = getattr(self, 'protocol_handler', None)
+        if hasattr(old, 'sync_test'):
+            old.sync_test.stop()
         # running_show is only set at T-0. A show still in its countdown must
         # stop too, or the orphaned thread would send its 433 cues with no
         # way for Abort to reach it.
@@ -1811,7 +1816,9 @@ class FireworkDaemon:
             self.protocol_handler.handle_manual_fire(zone, target, kind=kind)
 
     def _manual_block(self):
-        """Which switch keeps cues from being fired or controlled by hand."""
+        """What keeps cues from being fired or controlled by hand."""
+        if self._sync_test_active():
+            return "a sync test is running"
         if gpio_handler.read_key(ARMING_GPIO_KEY) != LOW:
             return "arming switch is not on"
         if self.last_switch_state != LOW or gpio_handler.read_key(SWITCH_GPIO_KEY) != LOW:
@@ -1847,6 +1854,29 @@ class FireworkDaemon:
             verb = "on" if command.get('on') else "off"
             raise ValueError(
                 f"Cannot turn {verb} cue {command.get('zone')}:{command.get('target')}: {e}.") from None
+        finally:
+            self.mark_state_dirty()
+
+    def _sync_test_active(self):
+        sync_test = getattr(self.protocol_handler, 'sync_test', None)
+        return sync_test is not None and sync_test.active() is True
+
+    def handle_sync_test(self, command):
+        """Blank show with a click track and beat flashes, for setting the
+        audio offset. Needs no keys: it has nothing to fire."""
+        sync_test = getattr(self.protocol_handler, 'sync_test', None)
+        try:
+            if command['type'] == 'sync_test_stop':
+                if sync_test is not None:
+                    sync_test.stop()
+            elif sync_test is None:
+                raise SyncTestError("the base is not connected")
+            elif command['type'] == 'sync_test_offset':
+                sync_test.set_offset(command.get('offset_ms'))
+            else:
+                sync_test.start(command.get('id'), command.get('duration_s', 60), command.get('offset_ms', 0))
+        except SyncTestError as e:
+            self.write_error(f"Cannot run the sync test: {e}.")
         finally:
             self.mark_state_dirty()
 
@@ -1941,6 +1971,8 @@ class FireworkDaemon:
                     print("Invalid load_show command: Missing 'id'.")
             elif command['type'] == 'unload_show':
                 self.unload_show()
+            elif command['type'] in ('sync_test_start', 'sync_test_offset', 'sync_test_stop'):
+                self.handle_sync_test(command)
             elif command['type'] == 'abort_show_load':
                 # Operator-initiated cancel of an in-progress load. The
                 # synchronous cue-send phase briefly blocks this command
@@ -2391,6 +2423,8 @@ class FireworkDaemon:
         print("Unloading show")
         self.led_handler.update("show_load_state",RUN_STATE.OFF.value)
         if(self.protocol_handler):
+            if self._sync_test_active():
+                self.protocol_handler.sync_test.stop(wait_s=5)
             self.protocol_handler.unload_show()
         state = RUN_STATE.MANUAL_FIRE if self.man_fire_enabled else RUN_STATE.OFF
         self.led_handler.update("show_run_state", state.value)
@@ -2528,6 +2562,13 @@ class FireworkDaemon:
         # blocked the command thread. Loads now run on the slow lane.)
         if(not self.protocol_handler):
             self.write_error("Cannot load a show as there is no available protocol to run")
+            self.led_handler.update("show_load_state", LOAD_STATE.LOAD_ERROR.value)
+            return
+
+        if self._sync_test_active() and self.protocol_handler.sync_test.snapshot()["test"]["stopping"]:
+            self.protocol_handler.sync_test.stop(wait_s=5)
+        if self._sync_test_active():
+            self.write_error("Cannot load a show during a sync test. Stop the test first.")
             self.led_handler.update("show_load_state", LOAD_STATE.LOAD_ERROR.value)
             return
 
@@ -2683,6 +2724,10 @@ class FireworkDaemon:
 
         self.refresh_check_errors()
 
+        if self._sync_test_active():
+            self.write_error("Cannot start a show during a sync test. Stop the test, then load the show.")
+            return
+
         if not self.protocol_handler.show_loaded:
             self.write_error("No show is loaded. Cannot start.")
             return
@@ -2738,6 +2783,8 @@ class FireworkDaemon:
 
     def pause_schedule(self, from_delegate=False):
         """Pause all running schedules."""
+        if self._sync_test_active():
+            return
         print("Pausing schedule...")
         if(self.delegate_start_to_client):
             self.led_handler.update("show_run_state", RUN_STATE.DELEGATE_WAIT.value)
@@ -2766,6 +2813,8 @@ class FireworkDaemon:
         recently."""
         print("Stopping all schedules...")
         if(self.protocol_handler):
+            if hasattr(self.protocol_handler, 'sync_test'):
+                self.protocol_handler.sync_test.stop()
             self.protocol_handler.schedule_stop_event.set()  # Signal all schedules to stop
             try:
                 self.protocol_handler.stop_all(reason)
@@ -2941,6 +2990,9 @@ class FireworkDaemon:
             "dmx": self.protocol_handler.dmx.snapshot() if hasattr(self.protocol_handler, "dmx") else None,
             "control": (self.protocol_handler.control.snapshot()
                         if hasattr(self.protocol_handler, "control") else None),
+            # Sync test: the one running, or what stands in the way of one.
+            "sync_test": (self.protocol_handler.sync_test.snapshot()
+                          if hasattr(self.protocol_handler, "sync_test") else None),
             "waiting_for_client_start": self.waiting_for_client_start,
             # OTA flash mode state (None when no job has ever run).
             # Mirrors the OtaState snapshot from OtaFlashDriver so the

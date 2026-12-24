@@ -35,6 +35,7 @@ play instant to launch ffplay, to hide the player's own startup latency
 
 import asyncio
 import json
+import math
 import os
 import shutil
 from contextlib import closing
@@ -227,6 +228,21 @@ def load_manifest(show_id):
     return {"tracks": tracks, "audioOffsetMs": offset}
 
 
+# The console's sync test plays this in place of the show's soundtrack. Same
+# file as the console; see byh_app/backyardhero/scripts/make-sync-click.py.
+CLICK_TRACK = {"url": f"{APP_URL}/sync-test/click-80bpm.mp3", "durationSec": 61.5}
+
+
+def sync_test_start(test, device_latency_ms, now_ms):
+    """The `sst` to play a sync test's click track against. After the audio
+    was moved mid-test that is a whole number of beats later, so the file
+    plays from its head on the beat, as at the start of a show, instead of
+    from a seek. None when the test is over by then."""
+    late = now_ms - (test["sst"] - test["offset_ms"] - device_latency_ms)
+    beats = max(0, math.ceil(late / test["interval_ms"]))
+    return test["sst"] + beats * test["interval_ms"] if beats < test["count"] else None
+
+
 # --- Playback ---------------------------------------------------------------
 class AudioPlayer:
     def __init__(self):
@@ -234,6 +250,7 @@ class AudioPlayer:
         self._proc = None            # current ffplay subprocess
         self._scheduled_sst = None   # sst we've already armed a run for
         self._stop = asyncio.Event()
+        self._sync_test = None       # (sst, offset ms) of the click track armed
 
     def is_active(self):
         return self._task is not None and not self._task.done()
@@ -256,6 +273,36 @@ class AudioPlayer:
             self._run(sst, manifest, cfg["deviceLatencyMs"], cfg["deviceId"])
         )
 
+    async def arm_sync_test(self, test):
+        """Play the click track as a show's soundtrack, again after each
+        offset change. A failed or finished playback is not retried."""
+        key = (test["sst"], test["offset_ms"])
+        if self._sync_test == key:
+            return
+        moved = self._sync_test is not None
+        proc = self._proc
+        await self.stop()
+        self._sync_test = key
+        cfg = read_host_audio_config()
+        if not cfg["enabled"]:
+            return
+        if proc and proc.returncode is None:
+            # An ALSA device stays busy until the last player has let go.
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+        sst = test["sst"]
+        if moved:
+            sst = sync_test_start(test, cfg["deviceLatencyMs"], time.time() * 1000)
+            if sst is None:
+                return
+        self._scheduled_sst = sst
+        self._stop.clear()
+        self._task = asyncio.create_task(self._run(
+            sst, {"tracks": [CLICK_TRACK], "audioOffsetMs": test["offset_ms"]},
+            cfg["deviceLatencyMs"], cfg["deviceId"]))
+
     async def start_now(self, show_id):
         """Last-resort fallback: we joined a show already in STARTED but have
         no usable `sst` to seek against. Play from the head immediately,
@@ -276,6 +323,7 @@ class AudioPlayer:
 
     async def stop(self):
         self._scheduled_sst = None
+        self._sync_test = None
         self._stop.set()
         if self._proc and self._proc.returncode is None:
             try:
@@ -441,6 +489,16 @@ async def consume(player):
             status = fw.get("proto_handler_status")
             sst = fw.get("sst")
             show_id = fw.get("loaded_show_id")
+
+            # A sync test runs as a show the database doesn't have.
+            test = (fw.get("sync_test") or {}).get("test")
+            if test:
+                if test["sst"] and not test["stopping"]:
+                    await player.arm_sync_test(test)
+                elif player.is_active():
+                    await player.stop()
+                prev_status = status
+                continue
 
             sst_ok = isinstance(sst, (int, float)) and sst > 0
             if status == "START_CONFIRMED" and sst_ok and show_id is not None:
