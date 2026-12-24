@@ -76,7 +76,7 @@ const TABS = [
   },
   {
     key: "show", label: "Show config", icon: <MdOutlineRocketLaunch />, Panel: ShowTab,
-    description: "Audio output for this device, and pre-fire safety checks.",
+    description: "Audio output, 3D previews, pre-fire safety checks and default show location.",
   },
 ];
 

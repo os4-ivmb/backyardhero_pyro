@@ -2,9 +2,9 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import axios from 'axios';
-import { audioFieldFromShow, parseAudioField } from '@/utils/audioTracks';
-import { parseShowConfig } from '@/util/showConfig';
-import { applySegmentToCue } from "@/util/segments";
+import { audioFieldFromShow, parseAudioField } from '../utils/audioTracks.js';
+import { parseShowConfig } from '../util/showConfig.js';
+import { applySegmentToCue } from '../util/segments.js';
 
 const receiverRowToStoreEntry = (row) => ({
   label: row.label,
@@ -140,7 +140,7 @@ const hydrateItems = (payload, inventoryById) => JSON.parse(payload || '[]')
   .map((pi) => applySegmentToCue({ ...inventoryById[pi.itemId], ...pi }, inventoryById[pi.itemId]));
 
 const useAppStore = create(persist((set, get) => ({
-  simulationDefault: false,
+  simulationDefault: true,
   setSimulationDefault: (simulationDefault) => set({ simulationDefault }),
 
   // Shows state
@@ -807,6 +807,10 @@ const useAppStore = create(persist((set, get) => ({
   },
 }), {
   name: 'byh-app-store',
+  version: 1,
+  // Version 0 saved "off" even when nobody touched the checkbox. Enable
+  // previews once on upgrade, then respect subsequent browser choices.
+  migrate: (state, version) => version === 0 ? { ...state, simulationDefault: true } : state,
   storage: createJSONStorage(() => (typeof window !== 'undefined' ? window.localStorage : undefined)),
   // Persist the show ID and browser preference. Everything else is server-owned
   // (shows, inventory, system config, receivers) and gets re-fetched on

@@ -177,8 +177,10 @@ videos. BYH validates the submitted data and renders the simulation locally.
 It cannot verify that the agent watched the footage.
 
 For every new firework except fuse, find a video matching the manufacturer,
-product code and variant or use the user's footage. Ask for a matching clip
-if needed. Read `visual_schema` and match the observed colors, shot sequence,
+product code and variant or use the user's footage. If you cannot download a
+YouTube demo or analyze it locally, play it in a browser and evaluate the
+footage there. Ask for a matching clip if you still cannot review the demo.
+Read `visual_schema` and match the observed colors, shot sequence,
 gaps, movement and finishes. Flag uncertain observations for review.
 For DMX use the channel documentation described below.
 

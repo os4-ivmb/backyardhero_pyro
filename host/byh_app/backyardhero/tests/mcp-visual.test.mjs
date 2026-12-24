@@ -53,6 +53,7 @@ test("visual_schema describes a renderable example and exposes a strict MCP inpu
   const { example, styles, shell_labels, video_workflow, shot_timing } = visualSchema();
   assert.ok(shell_labels.effects.includes("BROCADE_CROWN"));
   assert.equal(shell_labels.colors["sky blue"], "#87CEEB");
+  assert.match(video_workflow.join(" "), /cannot download.*YouTube.*browser.*evaluate.*ask for footage/i);
   assert.match(video_workflow.join(" "), /launch offset.*liftDelay.*firePeriod/i);
   assert.match(shot_timing, /main #RRGGBB color/);
   assert.ok(styles.includes("willow"));

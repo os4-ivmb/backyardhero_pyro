@@ -2,7 +2,7 @@
 
 ## Try a show
 
-1. In **Settings → Show config**, enable **3D previews in this browser**. It starts off. A timeline show's **Show Details → 3D simulation** can also override this default. Save the show to share that choice.
+1. 3D previews are on by default. To turn them off in this browser, uncheck **Enable 3D previews in this browser** under **Settings → Show config**. To override the browser setting for one timeline show, choose **On for this show** or **Off for this show** under **Show Details → 3D simulation** and save the show.
 2. Open **Inventory**, edit an item and expand **3D simulation**. For a pack, select a numbered shell or the default for cues without a shell number. Use the player to check the animation. The dashed line marks its visual height.
 3. Open **Show Layout** to check the placement of receivers. The preview uses the relative positions of assigned map pins. Amber markers indicate estimated positions for missing coordinates. Moving the map viewport doesn't move the effects. Choose **Place audience** and drag the green dot to where people will watch from.
 4. In the editor, open **3D Preview** or right-click a cue and choose **Preview in 3D**. Play, pause, rewind or scrub the shared timeline. Drag the sky to orbit, use the zoom buttons or reset the camera. The console also shows the preview before a show is loaded. Manual sequences have no fixed timeline and don't use this view.

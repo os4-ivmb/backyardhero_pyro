@@ -8,6 +8,7 @@ import { revision } from "./read.js";
 import { dmxProposeSchema, dmxSearchSchema, searchDmx } from "./dmx.js";
 import { shellPackSchema } from "./shellPack.js";
 import { pieceSchema } from "./piece.js";
+import { YOUTUBE_FALLBACK } from "./video.js";
 import { visualInputSchema, visualSchema } from "./visual.js";
 import { enqueue, reviewSummary } from "./reviews.js";
 
@@ -32,14 +33,17 @@ const descriptions = {
     "Where a light stands, how it is mounted and which pan and tilt are zero belong to each light in a show. The user sets those in the show editor under Position in the 3D preview. " +
     "Review only. No fixture assignment or DMX output.",
   shell_pack_propose: "Create or update a numbered shell pack for review. Find and watch a matching product video to estimate lift_delay from the average of clear launch-to-burst intervals. " +
+    YOUTUBE_FALLBACK + " " +
     "For new packs with no known fuse_delay, propose 5 seconds and disclose the assumption. Find numbered descriptions for Quick Add first, then search for box photos pairing each number with its effects. " +
     "Never use demo order as shell numbers. Include each verified description, colors, effects, source and matching simulation3d from visual_schema. Omit unknowns, send only changes and preserve existing timings on unrelated edits. New packs start at zero stock.",
   piece_propose: "Add a cake, fountain, compound, single shot, comet, mine or generic piece at zero stock, or update a whole piece's 3D simulation and supported shot profile for review. " +
-    "Find and watch the exact product video first. Ask for it if unavailable. Use visual_schema to match the observed shot sequence, timing, colors, motion, effects and finishes. " +
+    "Find and watch the exact product video first. " + YOUTUBE_FALLBACK + " Ask for footage if you still cannot review a matching video. " +
+    "Use visual_schema to match the observed shot sequence, timing, colors, motion, effects and finishes. " +
     "BYH derives colored shot timings from the same timeline for multishot items. Single shots use the 3D timeline directly. Use shell_pack_propose for numbered packs. Excludes fuse and DMX.",
   visual_schema: "Read the installed 3D catalog, Quick Add shell colors and effect tags, video transcription guidance, timing rules and example timeline before creating a simulation.",
   visual_preview: "Inspect a saved visual or compare your video-based effect with an existing item before proposing changes. Omit effect and description for the current preview. Nothing is saved.",
   visual_propose: "Propose visual-only edits to existing pieces, numbered shells, sections or blocks. Watch the exact product video and follow visual_schema to match timings and colors. " +
+    YOUTUBE_FALLBACK + " " +
     "Use piece_propose for a new piece or to sync shot timings to the whole 3D timeline. Visual-only edits preserve stock and shot profiles.",
   change_status: "Check an inventory review by change_id. Only the user can approve it in BYH.",
 };

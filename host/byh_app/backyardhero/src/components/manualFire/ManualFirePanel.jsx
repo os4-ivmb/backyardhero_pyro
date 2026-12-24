@@ -806,6 +806,13 @@ export default function ManualFirePanel() {
           />
         </div>}
 
+        {/* Cue buttons use onClick, which runs on release. */}
+        {!blocker && !controlMode && activeKind !== RECEIVER_KIND_DMX ? (
+          <p className="text-sm text-fg-secondary">
+            Cues fire when you let go of the button, not when you press it. To cancel, slide off the button before letting go.
+          </p>
+        ) : null}
+
         {activeKind === RECEIVER_KIND_DMX && !controlMode ? (
           <ManualDmxPanel live={fw.receivers} linkDown={!wsAlive || !daemonActive} />
         ) : blocker ? (

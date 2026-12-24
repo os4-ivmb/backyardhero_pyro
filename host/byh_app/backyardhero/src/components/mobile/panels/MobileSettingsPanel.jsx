@@ -93,7 +93,7 @@ const SECTIONS = [
   {
     key: "show",
     label: "Show config",
-    description: "Pre-fire safety + default location.",
+    description: "3D previews, pre-fire safety and default location.",
     icon: <MdOutlineRocketLaunch />,
     visible: () => true,
   },

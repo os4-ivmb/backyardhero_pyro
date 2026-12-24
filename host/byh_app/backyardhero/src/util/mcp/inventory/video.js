@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const YOUTUBE_FALLBACK = "If you cannot download a YouTube video or analyze it locally, play it in a browser and evaluate the footage there.";
+
 // Agents inspect the footage. BYH never fetches arbitrary URLs or reads paths
 // supplied by the caller. Only a canonical YouTube link can reach inventory.
 export const productVideo = z.strictObject({

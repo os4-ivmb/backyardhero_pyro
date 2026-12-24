@@ -143,6 +143,11 @@ test("new clients discover the product research, shot timing and manual workflow
   assert.match(init.body.result.instructions, /except fuse.*watch.*exact product/i);
   const list = await request(rpc("tools/list"));
   const byName = Object.fromEntries(list.body.result.tools.map(t => [t.name, t]));
+  const fallback = /cannot download.*YouTube.*analyze.*browser.*evaluate/i;
+  assert.match(init.body.result.instructions, fallback);
+  for (const name of ["shell_pack_propose", "piece_propose", "visual_propose"]) {
+    assert.match(byName[name].description, fallback, name);
+  }
   assert.match(byName.shell_pack_propose.description, /video.*average.*5 seconds.*numbered descriptions.*box photos/i);
   assert.match(byName.dmx_propose.description, /manual.*asking.*complete channel map/i);
   assert.match(byName.dmx_propose.description, /preview_parts.*wash, spot, beam or glow.*without channels.*show editor/i);

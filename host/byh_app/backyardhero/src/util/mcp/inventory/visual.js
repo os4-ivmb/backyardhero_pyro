@@ -7,6 +7,7 @@ import {
   sectionChunks, validateEffect, withEffect, withSectionEffect, withSectionStarts,
 } from "../../simulation/effects.js";
 import { timelineEntries } from "../../simulation/scene.js";
+import { YOUTUBE_FALLBACK } from "./video.js";
 
 // Let BYH's own versioned validator check the effect. This keeps older visuals
 // readable and lets the caller see which fields an editor round trip would drop.
@@ -42,7 +43,8 @@ export function visualSchema() {
         "Non-breaks need height. Fountains need duration. Use unique IDs for section boundaries.",
     },
     video_workflow: [
-      "Check the maker, product code, variant and pack or shot count. Watch the matching video, including the finale. Ask for footage if a reliable match is unavailable.",
+      "Check the maker, product code, variant and pack or shot count. Watch the matching video, including the finale.",
+      YOUTUBE_FALLBACK + " Pause and replay shots as needed to check timing, colors and effects. Ask for footage if you still cannot review a reliable match.",
       "Use a version 2 timeline. Set time zero to the start of the piece, excluding video titles. The at field gives the launch offset in seconds. For a break, add liftDelay to this offset to get the burst time.",
       "Match each shot's style, colors, fadeTo, tail, finish and movement to the footage. Use separate blocks for changes of pace or color. Give simultaneous effects the same at.",
       "Use multiFire only for regular repeats. Its count includes the first shot and firePeriod spans the first through last in seconds. A zero period is simultaneous.",
