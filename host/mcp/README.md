@@ -24,6 +24,11 @@ Backyard Hero checks the draft and lets you review it before saving.
      installation instructions or a switch to Claude Desktop.
    - **Claude Desktop** — BYH adds the local server to Claude Desktop’s
      settings file. Quit Claude Desktop fully and reopen it.
+   - **Gemini (Antigravity)** — BYH adds the local server to
+     `.gemini/config/mcp_config.json` in your home folder. The Antigravity app,
+     IDE and CLI share that file. Quit Antigravity and reopen it. The Gemini
+     chat app can’t use local servers. If you still use Gemini CLI, run
+     `gemini mcp add --scope user` with the values under **Manual setup**.
 5. Open a new agent session or chat. Ask the agent to
    summarize inventory or list saved shows. The dialog confirms the first
    authenticated request. You can close it and check last use later.
@@ -97,10 +102,10 @@ manual connection, remove its Codex server and delete that variable.
 or revoke a connection. Changes apply to new requests immediately. Reconnect
 to refresh a cached tool list. After replacing a manual key, update it in
 the client. After revoking a connection, remove the old server entry in the
-client. BYH does this for Claude Desktop. Turning off the master switch blocks all requests and retains the keys.
+client. BYH does this for Claude Desktop and Antigravity. Turning off the master switch blocks all requests and retains the keys.
 
 With **Require authentication** off, expand **Connect without a key** for
-the URL, CLI commands or Claude Desktop JSON. Any local process can omit
+the URL, CLI commands or JSON for Claude Desktop and Antigravity. Any local process can omit
 credentials and use every MCP tool, including when a named connection is
 paused or revoked. Clients that send keys must still use valid keys and
 retain their assigned permissions. Re-enable authentication to block

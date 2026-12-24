@@ -8,7 +8,8 @@ export const permissions = {
 };
 
 export const clients = {
-  codex: "Codex", claudeCode: "Claude Code", claudeDesktop: "Claude Desktop", other: "Other MCP client",
+  codex: "Codex", claudeCode: "Claude Code", claudeDesktop: "Claude Desktop",
+  gemini: "Gemini (Antigravity)", other: "Other MCP client",
 };
 
 // Draft validation and inventory previews reveal stock, receiver or item data.

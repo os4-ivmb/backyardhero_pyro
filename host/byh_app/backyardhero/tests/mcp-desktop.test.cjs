@@ -182,6 +182,47 @@ test('Claude Desktop setup edits every settings file in use and keeps the rest o
   assert.ok((await again()).error, 'the key is gone');
 });
 
+test('Gemini setup edits the Antigravity file, creates it if needed and cleans up on revoke', async t => {
+  const { base, id, options, result } = fixture(t);
+  const gemini = path.join(base, '.gemini');
+  const file = path.join(gemini, 'config', 'mcp_config.json');
+  const read = () => JSON.parse(fs.readFileSync(file));
+  Object.assign(options, { register: install, env: {} });
+  result.connections[0].client = 'gemini';
+  const { token, ...state } = result;
+  const again = () => configure(state, { action: 'register', id }, options);
+
+  // Gemini CLI alone also has a .gemini folder.
+  fs.mkdirSync(gemini);
+  fs.writeFileSync(path.join(gemini, 'settings.json'), '{}');
+  const missing = await configure(result, { action: 'create' }, options);
+  assert.ok(missing.missing && missing.setup.json && !missing.installed);
+  await configure({ connections: [] }, { action: 'revoke', id: randomUUID() }, options);
+  assert.deepEqual(fs.readdirSync(gemini), ['settings.json']);
+
+  fs.mkdirSync(path.join(gemini, 'antigravity-cli'));
+  assert.ok((await again()).installed);
+  for (const platform of ['darwin', 'win32']) {
+    options.platform = platform;
+    assert.ok((await again()).installed);
+    const { server, launch } = registration('gemini', id, options, platform);
+    assert.deepEqual(read(), { mcpServers: { [server]: launch } });
+  }
+  assert.ok(!fs.readFileSync(file, 'utf8').includes(token));
+
+  const other = { serverUrl: 'https://example.com/mcp' };
+  fs.writeFileSync(file, JSON.stringify({ mcpServers: { other } }));
+  assert.ok((await again()).installed);
+  assert.equal(Object.keys(read().mcpServers).length, 2);
+  await configure({ connections: [] }, { action: 'revoke', id }, options);
+  assert.deepEqual(read(), { mcpServers: { other } });
+
+  await configure(result, { action: 'create' }, options);
+  fs.writeFileSync(file, '{invalid');
+  assert.match((await again()).warning, /Antigravity’s settings unchanged.*isn’t valid JSON/);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{invalid');
+});
+
 test('a missing CLI is reported as missing, and trying again finds a new install', async t => {
   const { base, id, options, result } = fixture(t);
   result.connections[0].client = 'claudeCode';

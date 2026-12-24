@@ -43,6 +43,7 @@ export function CopyValue({ value, label, name, prominent = false }) {
 }
 
 const configSteps = "In Claude Desktop, go to Settings → Desktop app → Extensions and open the configuration file.";
+const geminiSteps = "Open .gemini/config/mcp_config.json in your home folder, or create it if it’s missing.";
 const codexMenu = "Settings → Plugins → + → Add MCP server";
 
 function DesktopJson({ info, authenticated = false }) {
@@ -59,6 +60,17 @@ function DesktopJson({ info, authenticated = false }) {
         {!info.json && " Install Node.js 20 or newer and replace the example path with the helper’s absolute path on the host."}
         {authenticated && " Replace <access-key> with your agent key."} Save the file, then quit and reopen Claude Desktop.</p>
       <CopyValue value={JSON.stringify(config, null, 2)} name="Claude Desktop configuration" label="JSON" />
+    </div>
+  );
+}
+
+function GeminiJson({ info, authenticated = false }) {
+  const server = { serverUrl: info.url, ...(authenticated && { headers: { Authorization: "Bearer <access-key>" } }) };
+  return (
+    <div className="space-y-2">
+      <p>{geminiSteps} Merge this entry into mcpServers.
+        {authenticated && " Replace <access-key> with your agent key."} Save the file, then quit and reopen Antigravity.</p>
+      <CopyValue value={JSON.stringify({ mcpServers: { "backyard-hero": server } }, null, 2)} name="Antigravity configuration" label="JSON" />
     </div>
   );
 }
@@ -81,6 +93,7 @@ export function OpenSetup({ info }) {
       </details>
       <CopyValue name="Claude Code command" label="Claude Code command" value={info.claudeCode} />
       <details className="space-y-2"><summary className="cursor-pointer">Claude Desktop setup</summary><DesktopJson info={info} /></details>
+      <details className="space-y-2"><summary className="cursor-pointer">Gemini (Antigravity) setup</summary><GeminiJson info={info} /></details>
     </details>
   );
 }
@@ -129,6 +142,9 @@ function CodexFields({ server, launch }) {
   );
 }
 
+// Clients set up through a JSON settings file.
+const apps = { claudeDesktop: "Claude Desktop", gemini: "Antigravity" };
+
 function Instructions({ setup, info, token, client }) {
   if (setup?.codex) return (
     <>
@@ -146,8 +162,8 @@ function Instructions({ setup, info, token, client }) {
   );
   if (setup?.json) return (
     <>
-      <p>{configSteps} Merge the server into mcpServers, save the file, then quit and reopen Claude Desktop.</p>
-      <CopyValue name="Claude Desktop configuration" label="JSON" value={setup.json} />
+      <p>{client === "gemini" ? geminiSteps : configSteps} Merge the server into mcpServers, save the file, then quit and reopen {apps[client]}.</p>
+      <CopyValue name={apps[client] + " configuration"} label="JSON" value={setup.json} />
     </>
   );
   if (!token) return null;
@@ -155,7 +171,8 @@ function Instructions({ setup, info, token, client }) {
     <>
       <p>Save this key now. It appears only once. Keep it out of agent chats and shared files.</p>
       <CopyValue value={token} name="Access key" label="key" />
-      {client === "claudeDesktop" ? <DesktopJson info={info} authenticated /> : (
+      {client === "claudeDesktop" ? <DesktopJson info={info} authenticated /> :
+        client === "gemini" ? <GeminiJson info={info} authenticated /> : (
         <>
           <p>{client === "codex" ? <CodexHttpSteps /> :
             "Use Streamable HTTP with this URL and set the bearer token to the key above."}</p>
@@ -179,18 +196,18 @@ function Instructions({ setup, info, token, client }) {
   );
 }
 
-function DownloadClaude({ children }) {
-  return <a className="text-accent underline" href="https://claude.com/download" target="_blank" rel="noreferrer">{children}</a>;
-}
+const downloads = { claudeDesktop: "https://claude.com/download", gemini: "https://antigravity.google/download" };
 
 function MissingClient({ client, setup, busy, onRetry, onClaudeDesktop }) {
   const retry = <Button size="sm" loading={busy} onClick={onRetry}>Try again</Button>;
-  if (client === "claudeDesktop") return (
+  const app = apps[client];
+  if (app) return (
     <>
-      <p className="font-medium text-warn-fg">Backyard Hero couldn’t find Claude Desktop</p>
-      <p><DownloadClaude>Download Claude Desktop</DownloadClaude>, open it once and sign in. Then try again.</p>
+      <p className="font-medium text-warn-fg">Backyard Hero couldn’t find {app}</p>
+      {client === "gemini" && <p>Antigravity is Google’s app for using Gemini with tools on your computer. The Gemini chat app can’t connect to Backyard Hero.</p>}
+      <p><a className="text-accent underline" href={downloads[client]} target="_blank" rel="noreferrer">Download {app}</a>, open it once and sign in. Then try again.</p>
       {retry}
-      <details className="space-y-2"><summary className="cursor-pointer">Manual setup</summary><Instructions setup={setup} /></details>
+      <details className="space-y-2"><summary className="cursor-pointer">Manual setup</summary><Instructions {...{ setup, client }} /></details>
     </>
   );
   const { windows } = setup;
@@ -238,13 +255,16 @@ export function AgentSetup({ connection, result, info, busy, onRetry, onClaudeDe
       )}
       {installed || rotated ? (
         <>
-          <p className="font-medium text-ok-fg">{rotated ? "Access key replaced" : client === "claudeDesktop" ? "Added to Claude Desktop" : "Backyard Hero registered"}</p>
+          <p className="font-medium text-ok-fg">{rotated ? "Access key replaced" : apps[client] ? "Added to " + apps[client] : "Backyard Hero registered"}</p>
           {client === "codex" ? (
             <p>Keep Backyard Hero open. Quit and reopen Codex, then start a new chat and ask
               {connection.scopes.includes("inventory") ? " “Use Backyard Hero to list my inventory.”" : " “Use Backyard Hero to list my saved shows.”"}</p>
           ) : client === "claudeDesktop" ? (
             <p>Quit Claude Desktop and open it again. Closing its window isn’t enough, so on Windows right-click the Claude icon near the clock and choose Quit. Keep Backyard Hero open, then start a new chat and ask
               {connection.scopes.includes("inventory") ? " “What fireworks do I have in stock?”" : " “What shows have I saved?”"}</p>
+          ) : client === "gemini" ? (
+            <p>Quit Antigravity and open it again. Keep Backyard Hero open, then start a new conversation and ask
+              {connection.scopes.includes("inventory") ? " “Use Backyard Hero to list my inventory.”" : " “Use Backyard Hero to list my saved shows.”"}</p>
           ) : <p>Start a new agent session. Keep Backyard Hero open and ask the agent to use a Backyard Hero tool.</p>}
           <details className="space-y-2"><summary className="cursor-pointer">Manual setup</summary>{manual}</details>
         </>

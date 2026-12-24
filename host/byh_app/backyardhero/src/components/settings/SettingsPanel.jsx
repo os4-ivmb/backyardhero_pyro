@@ -67,7 +67,7 @@ const TABS = [
   },
   {
     key: "agents", label: "AI agents", icon: <MdOutlineSmartToy />, Panel: AgentsTab,
-    description: "Let Claude or Codex search inventory, propose changes and draft shows for review.",
+    description: "Let Claude, Codex or Gemini search inventory, propose changes and draft shows for review.",
     visible: (_, caps) => caps?.hardware === true,
   },
   {

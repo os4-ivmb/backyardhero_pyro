@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import axios from "axios";
-import { MdAdd, MdChevronRight, MdOutlineSmartToy } from "react-icons/md";
+import { MdAdd, MdChevronRight } from "react-icons/md";
 import useAppStore from "@/store/useAppStore";
 import { Button, Field, Modal, Toggle, inputClass } from "@/design";
 import { withAgentAccess } from "@/util/agent/access";
 import { clients, needsInventory, permissions } from "@/util/agent/permissions";
+import { AgentIcon } from "./AgentIcon";
 import { AgentSetup, CopyValue, OpenSetup } from "./AgentSetup";
 
 // Keep the host unlock in memory while navigating between local tabs. Never
@@ -202,7 +203,7 @@ export default function AgentSettings() {
         {enabled && !connections.length && <p className="text-sm text-fg-muted">No agents paired yet. Connect one to choose what it can read and propose.</p>}
         {connections.map(c => (
           <div className="flex items-center gap-3 rounded-md border border-border p-3" key={c.id}>
-            <MdOutlineSmartToy className="size-5 shrink-0" />
+            <AgentIcon client={c.client} />
             <div className="min-w-0 flex-1">
               <p className="truncate font-medium text-fg-primary">{c.name}</p>
               <p className="text-xs text-fg-muted">{status(c)} · {c.scopes.length} {c.scopes.length === 1 ? "permission" : "permissions"}</p>
@@ -214,9 +215,9 @@ export default function AgentSettings() {
       <Modal isOpen={!!dialog} title={confirm?.[0] || titles[step]} size="lg" layer={1} onClose={close}
         dismissOnBackdrop={!busy && step !== "setup"} dismissOnEscape={!busy}>
         {step === "choose" && <div className="space-y-2">{Object.entries(clients).map(([client, label]) => (
-          <button key={client} type="button" className="flex w-full items-center justify-between rounded-md border border-border p-3 text-fg-primary hover:bg-surface-3"
+          <button key={client} type="button" className="flex w-full items-center gap-3 rounded-md border border-border p-3 text-left text-fg-primary hover:bg-surface-3"
             onClick={() => show("edit", null, { draft: { client, name: label, scopes: ["inventory", "shows", "drafts", "changes", "dmx"] } })}>
-            {label}<MdChevronRight className="size-5" />
+            <AgentIcon client={client} /><span className="min-w-0 flex-1">{label}</span><MdChevronRight aria-hidden className="size-5 shrink-0" />
           </button>
         ))}</div>}
         {step === "edit" && row && <Editor row={row} saving={busy} desktop={desktop}

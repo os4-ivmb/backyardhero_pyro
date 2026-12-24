@@ -44,9 +44,9 @@ function registration(client, id, { exe, base, helper }, platform = process.plat
   const launch = windows
     ? { command: exe, args: [helper, id, base], env: { ELECTRON_RUN_AS_NODE: '1' } }
     : { command: exe, args: ['--byh-mcp', id] };
-  if (client === 'claudeDesktop') {
+  if (Object.hasOwn(jsonClients, client)) {
     const json = JSON.stringify({ mcpServers: { [server]: launch } }, null, 2);
-    return { server, launch, json };
+    return { client, server, launch, json };
   }
   const codex = client === 'codex' ? { server, launch } : undefined;
   if (codex && windows) return { codex, windows };
@@ -67,7 +67,8 @@ const plain = obj => obj && typeof obj === 'object' && !Array.isArray(obj);
 // Claude Desktop creates this file when it first starts. On Windows its place
 // depends on the installer and version, and a Store style install ignores the
 // usual one, so look everywhere it has been.
-function claudeConfigs(appData, env = process.env, platform = process.platform) {
+function claudeConfigs(app, env, platform) {
+  const appData = app.getPath('appData');
   const local = env.LOCALAPPDATA;
   const packages = ['Claude_pzs8sxrjxfjjc', 'AnthropicPBC.Claude_fnn82j28hfe8t'];
   return [
@@ -80,14 +81,31 @@ function claudeConfigs(appData, env = process.env, platform = process.platform) 
   ].map(dir => path.join(dir, 'claude_desktop_config.json')).filter(file => fs.existsSync(file));
 }
 
+// Antigravity is Google's local Gemini agent. Its app, IDE and CLI share one
+// file, which may not exist until the first server is added. Gemini CLI keeps
+// other things in ~/.gemini, so that folder alone doesn't mean it's installed.
+function antigravityConfigs(app) {
+  const dir = path.join(app.getPath('home'), '.gemini');
+  const used = ['config', 'antigravity', 'antigravity-ide', 'antigravity-cli'];
+  return used.some(name => fs.existsSync(path.join(dir, name))) ? [path.join(dir, 'config', 'mcp_config.json')] : [];
+}
+
+// Clients set up by editing a JSON settings file.
+const jsonClients = {
+  claudeDesktop: { name: 'Claude Desktop', configs: claudeConfigs },
+  gemini: { name: 'Antigravity', configs: antigravityConfigs },
+};
+
 // Add or replace one server, or remove it when launch is missing. Everything
 // else in the file stays as it was.
-function editClaudeConfig(file, server, launch) {
+function editJsonConfig(name, file, server, launch) {
   const refuse = problem => {
-    throw Object.assign(new Error(problem), { reason: `Backyard Hero left Claude Desktop’s settings unchanged because ${problem}. The file is ${file}.` });
+    throw Object.assign(new Error(problem), { reason: `Backyard Hero left ${name}’s settings unchanged because ${problem}. The file is ${file}.` });
   };
-  if (!fs.lstatSync(file).isFile()) refuse('the settings file is a link');
-  const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat && !launch) return;
+  if (stat && !stat.isFile()) refuse('the settings file is a link');
+  const text = stat ? fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '') : '';
   let config;
   try { config = text.trim() ? JSON.parse(text) : {}; } catch { refuse('the settings file isn’t valid JSON'); }
   if (!plain(config) || !plain(config.mcpServers ?? {})) refuse('the settings file has an unexpected format');
@@ -96,6 +114,7 @@ function editClaudeConfig(file, server, launch) {
   if (launch) servers[server] = launch;
   else delete servers[server];
   try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     atomicWrite(file, JSON.stringify({ ...config, mcpServers: servers }, null, 2) + '\n');
   } catch (err) {
     refuse(`the change was blocked (${err.code})`);
@@ -154,12 +173,13 @@ async function installCodex({ server, launch }, home, resources, env, execute) {
 
 async function install(setup, { app, again, resources, platform }, env = process.env, execute = promisify(execFile)) {
   if (setup.json) {
-    const files = claudeConfigs(app.getPath('appData'), env, platform);
+    const { name, configs } = jsonClients[setup.client];
+    const files = configs(app, env, platform);
     if (!files.length) throw missing();
     // An old install can leave a damaged file behind, so try them all first.
     let failed;
     for (const file of files) {
-      try { editClaudeConfig(file, setup.server, setup.launch); } catch (err) { failed ??= err; }
+      try { editJsonConfig(name, file, setup.server, setup.launch); } catch (err) { failed ??= err; }
     }
     if (failed) throw failed;
     return;
@@ -192,8 +212,10 @@ async function configure(result, operation, { app, storage, base, helper, resour
   if (action === 'revoke') {
     fs.rmSync(keyFile(base, operation.id), { force: true });
     // The key is already useless, so a file we can't change is no problem.
-    for (const file of claudeConfigs(app.getPath('appData'), env, platform)) {
-      try { editClaudeConfig(file, serverName(operation.id)); } catch {}
+    for (const { name, configs } of Object.values(jsonClients)) {
+      for (const file of configs(app, env, platform)) {
+        try { editJsonConfig(name, file, serverName(operation.id)); } catch {}
+      }
     }
   }
   const again = action === 'register';
