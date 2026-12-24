@@ -7,7 +7,6 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
-const { zip } = require('./zip');
 const { cleanPythonEnv } = require('./pyenv');
 
 function keyFile(base, id) {
@@ -35,17 +34,19 @@ function readKey(base, id, storage) {
   return storage.decryptString(fs.readFileSync(keyFile(base, id)));
 }
 
+const serverName = id => 'backyard-hero-' + id.slice(0, 8);
+
 // `host` holds this installation's paths: { exe, base, helper }.
 function registration(client, id, { exe, base, helper }, platform = process.platform) {
   const windows = platform === 'win32';
-  const server = 'backyard-hero-' + id.slice(0, 8);
+  const server = serverName(id);
   // See mcp/byh-desktop.mjs for why Windows needs plain Node mode.
   const launch = windows
     ? { command: exe, args: [helper, id, base], env: { ELECTRON_RUN_AS_NODE: '1' } }
     : { command: exe, args: ['--byh-mcp', id] };
   if (client === 'claudeDesktop') {
     const json = JSON.stringify({ mcpServers: { [server]: launch } }, null, 2);
-    return { server, launch, json, extension: extensionFile(base, id) };
+    return { server, launch, json };
   }
   const codex = client === 'codex' ? { server, launch } : undefined;
   if (codex && windows) return { codex, windows };
@@ -61,34 +62,44 @@ function registration(client, id, { exe, base, helper }, platform = process.plat
     command: [cli, ...args].map(quote).join(' ') };
 }
 
-function extensionFile(base, id) {
-  keyFile(base, id); // rejects anything but a connection id
-  return path.join(base, 'agent-extensions', 'backyard-hero-' + id.slice(0, 8) + '.mcpb');
+const plain = obj => obj && typeof obj === 'object' && !Array.isArray(obj);
+
+// Claude Desktop creates this file when it first starts. On Windows its place
+// depends on the installer and version, and a Store style install ignores the
+// usual one, so look everywhere it has been.
+function claudeConfigs(appData, env = process.env, platform = process.platform) {
+  const local = env.LOCALAPPDATA;
+  const packages = ['Claude_pzs8sxrjxfjjc', 'AnthropicPBC.Claude_fnn82j28hfe8t'];
+  return [
+    ...(platform === 'win32' && local ? [
+      ...packages.map(name => path.join(local, 'Claude-Data', name.toLowerCase())),
+      ...packages.map(name => path.join(local, 'Packages', name, 'LocalCache', 'Roaming', 'Claude')),
+      path.join(local, 'Claude-Data'),
+    ] : []),
+    path.join(appData, 'Claude'),
+  ].map(dir => path.join(dir, 'claude_desktop_config.json')).filter(file => fs.existsSync(file));
 }
 
-// Claude Desktop installs a .mcpb file with one click. Its config file is not
-// an option: Microsoft Store style installs on Windows read a private copy
-// and ignore the usual one. The extension only names this app and connection.
-// It never contains the key.
-function writeExtension({ server, launch, extension }, name, platform = process.platform) {
-  const manifest = {
-    manifest_version: '0.3',
-    name: server,
-    display_name: 'Backyard Hero' + (name && name !== 'Claude Desktop' ? ` (${name})` : ''),
-    version: '1.0.0',
-    description: 'Read your fireworks inventory and saved shows, and propose changes for you to review.',
-    author: { name: 'Backyard Hero' },
-    icon: 'icon.png',
-    server: { type: 'binary', entry_point: 'about.txt', mcp_config: launch },
-    tools_generated: true,
-    compatibility: { platforms: [platform] },
+// Add or replace one server, or remove it when launch is missing. Everything
+// else in the file stays as it was.
+function editClaudeConfig(file, server, launch) {
+  const refuse = problem => {
+    throw Object.assign(new Error(problem), { reason: `Backyard Hero left Claude Desktop’s settings unchanged because ${problem}. The file is ${file}.` });
   };
-  fs.mkdirSync(path.dirname(extension), { recursive: true, mode: 0o700 });
-  atomicWrite(extension, zip({
-    'manifest.json': JSON.stringify(manifest, null, 2),
-    'icon.png': fs.readFileSync(path.join(__dirname, 'agent-icon.png')),
-    'about.txt': 'This extension starts the Backyard Hero app installed on this computer.\n',
-  }));
+  if (!fs.lstatSync(file).isFile()) refuse('the settings file is a link');
+  const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+  let config;
+  try { config = text.trim() ? JSON.parse(text) : {}; } catch { refuse('the settings file isn’t valid JSON'); }
+  if (!plain(config) || !plain(config.mcpServers ?? {})) refuse('the settings file has an unexpected format');
+  const servers = { ...config.mcpServers };
+  if (!launch && !Object.hasOwn(servers, server)) return;
+  if (launch) servers[server] = launch;
+  else delete servers[server];
+  try {
+    atomicWrite(file, JSON.stringify({ ...config, mcpServers: servers }, null, 2) + '\n');
+  } catch (err) {
+    refuse(`the change was blocked (${err.code})`);
+  }
 }
 
 const missing = () => Object.assign(new Error('Client not found'), { missing: true });
@@ -141,10 +152,16 @@ async function installCodex({ server, launch }, home, resources, env, execute) {
   }
 }
 
-async function install(setup, { app, shell, name, again, resources }, env = process.env, execute = promisify(execFile)) {
-  if (setup.extension) {
-    writeExtension(setup, name);
-    if (await shell.openPath(setup.extension)) throw missing();
+async function install(setup, { app, again, resources, platform }, env = process.env, execute = promisify(execFile)) {
+  if (setup.json) {
+    const files = claudeConfigs(app.getPath('appData'), env, platform);
+    if (!files.length) throw missing();
+    // An old install can leave a damaged file behind, so try them all first.
+    let failed;
+    for (const file of files) {
+      try { editClaudeConfig(file, setup.server, setup.launch); } catch (err) { failed ??= err; }
+    }
+    if (failed) throw failed;
     return;
   }
   // Never invoke a shell, run a script from the working directory or pass a
@@ -168,21 +185,26 @@ function failure(err) {
   return text && `The error was: ${text.length > 300 ? text.slice(0, 300) + '…' : text}`;
 }
 
-async function configure(result, operation, { app, shell, storage, base, helper, resources,
-  platform = process.platform, exe = process.execPath, register = install }) {
+async function configure(result, operation, { app, storage, base, helper, resources,
+  env = process.env, platform = process.platform, exe = process.execPath, register = install }) {
   if (result.error) return result;
   const { action } = operation;
   if (action === 'revoke') {
     fs.rmSync(keyFile(base, operation.id), { force: true });
-    fs.rmSync(extensionFile(base, operation.id), { force: true });
+    // The key is already useless, so a file we can't change is no problem.
+    for (const file of claudeConfigs(app.getPath('appData'), env, platform)) {
+      try { editClaudeConfig(file, serverName(operation.id)); } catch {}
+    }
   }
-  const again = action === 'register' || action === 'reveal';
+  const again = action === 'register';
   if (!result.token && !again) return result;
+  // 0.43.4 set up Claude Desktop with an extension file kept here.
+  fs.rmSync(path.join(base, 'agent-extensions'), { recursive: true, force: true });
   const { token, ...state } = result;
   if (again) state.id = operation.id;
   const row = state.connections.find(c => c.id === state.id);
   if (!row) return { error: 'Connection no longer exists.' };
-  const { client, name } = row;
+  const { client } = row;
   if (client === 'other') return result;
   if (!app.isPackaged || process.env.APPIMAGE || /^\/Volumes\/Backyard Hero|\/AppTranslocation\//.test(exe)) {
     return { ...result, warning: 'Automatic setup requires a permanent desktop installation.' };
@@ -201,12 +223,7 @@ async function configure(result, operation, { app, shell, storage, base, helper,
     { command: setup.command, windows: setup.windows, codex: setup.codex };
   if (action === 'rotate') return { ...state, setup: manual, rotated: true };
   try {
-    if (action === 'reveal') {
-      writeExtension(setup, name);
-      shell.showItemInFolder(setup.extension);
-    } else {
-      await register(setup, { app, shell, name, again, resources });
-    }
+    await register(setup, { app, again, resources, platform }, env);
     return { ...state, setup: manual, installed: true };
   } catch (err) {
     if (err.missing) return { ...state, setup: manual, missing: true };
@@ -221,4 +238,4 @@ function trustedWindow(event, window, origin) {
     event.senderFrame.url.split(/[?#]/, 1)[0] === origin);
 }
 
-module.exports = { configure, registration, install, findCli, writeExtension, readKey, trustedWindow };
+module.exports = { configure, registration, install, findCli, readKey, trustedWindow };

@@ -785,9 +785,9 @@ async function main() {
       throw new Error('Use the main Backyard Hero window.');
     }
     if (!await uiAnswers()) throw new Error('Backyard Hero is not ready.');
-    // Setting up again and showing the extension file happen only here. The
-    // server just supplies the current connections.
-    const local = ['register', 'reveal'].includes(operation?.action);
+    // Setting up again happens only here. The server just supplies the
+    // current connections.
+    const local = operation?.action === 'register';
     const response = await fetch(UI_URL + 'api/agent/connections', {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + AGENT_ADMIN_TOKEN },
@@ -796,7 +796,7 @@ async function main() {
     const result = await response.json();
     if (!response.ok) return { error: result.error || 'Could not update agent access.' };
     return agentSetup.configure(result, operation, {
-      app, shell, storage: require('electron').safeStorage, base: dirs.base, resources, helper: resources.mcpDesktopHelper,
+      app, storage: require('electron').safeStorage, base: dirs.base, resources, helper: resources.mcpDesktopHelper,
     });
   });
 

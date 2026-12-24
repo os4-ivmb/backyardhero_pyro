@@ -6,7 +6,6 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const zlib = require('node:zlib');
 const {
   configure, findCli, install, readKey, registration, trustedWindow,
 } = require('../../../desktop/src/agentSetup');
@@ -21,13 +20,11 @@ function fixture(t) {
     decryptString: b => b.reverse().toString(),
   };
   const calls = [];
-  const opened = [];
-  const shell = { openPath: async file => { opened.push(file); return ''; }, showItemInFolder: file => opened.push('show ' + file) };
-  const options = { base, app: { isPackaged: true, getPath: () => base }, shell, storage,
+  const options = { base, app: { isPackaged: true, getPath: () => base }, storage,
     helper: '/Apps/mcp/byh-desktop.mjs', exe: "/Apps/Bob's Backyard Hero",
     register: async definition => calls.push(definition) };
   const result = { id, token: 'test-only', connections: [{ id, client: 'codex' }] };
-  return { base, id, storage, calls, opened, options, result };
+  return { base, id, storage, calls, options, result };
 }
 
 test('desktop stores an OS-encrypted key, rotates in place and deletes on revoke', async t => {
@@ -140,50 +137,49 @@ test('Windows Codex registers without a CLI and preserves existing settings on r
   assert.equal(readKey(base, id, options.storage), result.token);
 });
 
-// Reads the stored entries back through the central directory, as unzip does.
-function unzip(file) {
-  const buf = fs.readFileSync(file);
-  const end = buf.length - 22;
-  assert.equal(buf.readUInt32LE(end), 0x06054b50);
-  const files = {};
-  let at = buf.readUInt32LE(end + 16);
-  for (let i = 0; i < buf.readUInt16LE(end + 10); i++) {
-    assert.equal(buf.readUInt32LE(at), 0x02014b50);
-    const [crc, size, nameLength, start] = [buf.readUInt32LE(at + 16), buf.readUInt32LE(at + 24), buf.readUInt16LE(at + 28), buf.readUInt32LE(at + 42)];
-    const name = buf.toString('utf8', at + 46, at + 46 + nameLength);
-    assert.equal(buf.readUInt32LE(start), 0x04034b50);
-    const data = buf.subarray(start + 30 + nameLength, start + 30 + nameLength + size);
-    assert.equal(zlib.crc32(data), crc);
-    files[name] = data;
-    at += 46 + nameLength;
-  }
-  return files;
-}
-
-test('Claude Desktop gets an extension without the key, which can be reopened, shown and revoked', async t => {
-  const { base, id, opened, options, result } = fixture(t);
-  options.register = install;
+test('Claude Desktop setup edits every settings file in use and keeps the rest of it', async t => {
+  const { base, id, options, result } = fixture(t);
+  const local = path.join(base, 'Local');
+  const store = path.join(local, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming', 'Claude');
+  const moved = path.join(local, 'Claude-Data', 'claude_pzs8sxrjxfjjc');
+  const roaming = path.join(base, 'Claude');
+  const file = dir => path.join(dir, 'claude_desktop_config.json');
+  const read = dir => JSON.parse(fs.readFileSync(file(dir)));
+  for (const dir of [store, moved, roaming]) fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(path.join(base, 'agent-extensions'));
+  Object.assign(options, { register: install, platform: 'win32', env: { LOCALAPPDATA: local } });
   result.connections[0].client = 'claudeDesktop';
-  const complete = await configure(result, { action: 'create' }, options);
-  assert.ok(complete.installed);
-  const [file] = opened;
-  const files = unzip(file);
-  const manifest = JSON.parse(files['manifest.json']);
-  const { launch } = registration('claudeDesktop', id, options);
-  assert.deepEqual(manifest.server.mcp_config, launch);
-  assert.ok(files[manifest.icon].length && files[manifest.server.entry_point].length);
-  assert.ok(!fs.readFileSync(file).includes(result.token));
   const { token, ...state } = result;
-  assert.ok((await configure(state, { action: 'register', id }, options)).installed);
-  await configure(state, { action: 'reveal', id }, options);
-  assert.deepEqual(opened, [file, file, 'show ' + file]);
-  options.shell.openPath = async () => 'no application';
-  const missing = await configure(state, { action: 'register', id }, options);
-  assert.ok(missing.missing && !missing.installed);
+
+  const missing = await configure(result, { action: 'create' }, options);
+  assert.ok(missing.missing && !missing.installed, 'folders without a settings file are not in use');
+  assert.ok(!fs.existsSync(file(roaming)));
+  assert.ok(!fs.existsSync(path.join(base, 'agent-extensions')));
+
+  const other = { command: 'keep' };
+  fs.writeFileSync(file(store), '\uFEFF' + JSON.stringify({ theme: 'dark', mcpServers: { other } }));
+  fs.writeFileSync(file(moved), '');
+  const again = () => configure(state, { action: 'register', id }, options);
+  assert.ok((await again()).installed);
+  const { server, launch } = registration('claudeDesktop', id, options, 'win32');
+  assert.deepEqual(read(store), { theme: 'dark', mcpServers: { other, [server]: launch } });
+  assert.deepEqual(read(moved), { mcpServers: { [server]: launch } });
+  assert.ok((await again()).installed, 'setting up twice replaces our own entry');
+  assert.ok(!fs.readFileSync(file(store), 'utf8').includes(token));
+
+  fs.writeFileSync(file(moved), '{invalid');
+  fs.writeFileSync(file(store), JSON.stringify({ theme: 'dark', mcpServers: { other } }));
+  const failed = await again();
+  assert.match(failed.warning, /isn’t valid JSON/);
+  assert.ok(failed.warning.includes(file(moved)) && failed.setup.json);
+  assert.equal(fs.readFileSync(file(moved), 'utf8'), '{invalid');
+  assert.deepEqual(read(store).mcpServers[server], launch, 'a damaged leftover does not block the others');
+
   await configure({ connections: [] }, { action: 'revoke', id }, options);
-  assert.ok(!fs.existsSync(file));
+  assert.deepEqual(read(store), { theme: 'dark', mcpServers: { other } });
+  assert.equal(fs.readFileSync(file(moved), 'utf8'), '{invalid');
   assert.ok((await configure({ connections: [] }, { action: 'register', id }, options)).error);
-  assert.ok((await configure(state, { action: 'register', id }, options)).error, 'the key is gone');
+  assert.ok((await again()).error, 'the key is gone');
 });
 
 test('a missing CLI is reported as missing, and trying again finds a new install', async t => {
@@ -239,6 +235,7 @@ test('the Windows helper answers over stdio and rereads the key only after a cha
   // No app owns this folder, so the reply is an error. It must still arrive.
   const out = execFileSync(process.execPath, [helper, id, base], { input: '{"jsonrpc":"2.0","id":7,"method":"ping"}\n', encoding: 'utf8' });
   assert.equal(JSON.parse(out).id, 7);
+  assert.match(JSON.parse(out).error.message, /not open/);
   const { keyReader } = await import(pathToFileURL(helper).href);
   const file = path.join(base, 'agent-keys', id);
   fs.mkdirSync(path.dirname(file));
@@ -250,4 +247,36 @@ test('the Windows helper answers over stdio and rereads the key only after a cha
   assert.equal(await read(), 'key 2');
   fs.rmSync(file);
   await assert.rejects(read());
+});
+
+test('the desktop helper names the step that failed and never prints the key', async t => {
+  const { base, id } = fixture(t);
+  const http = require('node:http');
+  const { spawn } = require('node:child_process');
+  let instance = 'other';
+  const server = http.createServer((req, res) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ instance })); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  fs.mkdirSync(path.join(base, 'run'));
+  fs.writeFileSync(path.join(base, 'run', 'agent-instance'), 'mine');
+  const helper = pathToFileURL(path.join(__dirname, '../../../mcp/byh-desktop.mjs')).href;
+  const key = 'byh_' + 'k'.repeat(43);
+  const ask = async failing => {
+    const script = `import { serveDesktop, keyReader } from ${JSON.stringify(helper)};
+      serveDesktop(${JSON.stringify(base)}, ${failing}, 'http://127.0.0.1:${server.address().port}');`;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script]);
+    let out = '', err = '';
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    child.stdin.end('{"jsonrpc":"2.0","id":1,"method":"ping"}\n');
+    await new Promise(resolve => child.on('close', resolve));
+    return { message: JSON.parse(out).error.message, err };
+  };
+  assert.match((await ask('null')).message, /Another copy/);
+  instance = 'mine';
+  assert.match((await ask(`keyReader(${JSON.stringify(base)}, ${JSON.stringify(id)})`)).message, /was removed/);
+  const failed = await ask(`async () => { throw Object.assign(new Error('app stopped'), { code: 1, stdout: '${key}' }); }`);
+  assert.match(failed.message, /could not read the key/);
+  assert.match(failed.err, /app stopped.*exit 1/);
+  assert.ok(!failed.err.includes(key));
 });

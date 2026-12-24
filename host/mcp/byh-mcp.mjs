@@ -43,7 +43,12 @@ async function relay(message, origin, getToken = () => process.env.BYH_MCP_TOKEN
     if (response.status === 401 || response.status === 403) return failure(body.error);
     if (body?.jsonrpc !== "2.0") return failure("Backyard Hero could not process this request.");
     return body;
-  } catch {
+  } catch (err) {
+    // The agent shows the reason. Its log also gets the detail from stderr.
+    if (err.reason) {
+      console.error(err.reason, err.detail || "");
+      return failure(err.reason);
+    }
     return failure("Backyard Hero is not running or the connection is unavailable. Check Settings → AI agents.");
   }
 }

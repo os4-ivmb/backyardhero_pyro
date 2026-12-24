@@ -44,7 +44,7 @@ permissions and click **Connect**. Windows users can pair the Codex desktop
 app without installing the CLI or opening PowerShell. Keep BYH open and
 restart Codex. For an unfinished connection, choose **Manage → Set up again**.
 BYH uses the CLI for Codex on other platforms and for Claude Code, and
-opens an extension for Claude Desktop to install. No separate Node.js
+adds itself to Claude Desktop's settings file. No separate Node.js
 installation is needed. Other clients can use the local HTTP endpoint
 `http://127.0.0.1:1776/api/mcp` with a generated bearer token.
 

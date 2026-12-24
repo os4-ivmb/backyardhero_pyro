@@ -52,7 +52,7 @@ function Editor({ row, onSave, saving, desktop, back }) {
         <p className="text-xs text-fg-muted">Proposals require inventory access. You review changes in Backyard Hero. MCP cannot arm or fire devices.</p>
       </fieldset>
       {!row.id && desktop && row.client !== "other" && <p className="text-xs text-fg-secondary">
-        {row.client === "claudeDesktop" ? "Claude Desktop will open and ask you to install the Backyard Hero extension." :
+        {row.client === "claudeDesktop" ? "Backyard Hero will add itself to Claude Desktop’s settings on this computer. Claude can then start a small Backyard Hero helper, which only has the permissions above." :
           row.client === "codex" ? "Backyard Hero will add a local server to your Codex settings. Your access key stays in Backyard Hero." :
           "Backyard Hero will run the client’s MCP setup command for your user account."}
       </p>}
@@ -215,7 +215,7 @@ export default function AgentSettings() {
         dismissOnBackdrop={!busy && step !== "setup"} dismissOnEscape={!busy}>
         {step === "choose" && <div className="space-y-2">{Object.entries(clients).map(([client, label]) => (
           <button key={client} type="button" className="flex w-full items-center justify-between rounded-md border border-border p-3 text-fg-primary hover:bg-surface-3"
-            onClick={() => show("edit", null, { draft: { client, name: label, scopes: ["inventory", "shows", "drafts"] } })}>
+            onClick={() => show("edit", null, { draft: { client, name: label, scopes: ["inventory", "shows", "drafts", "changes", "dmx"] } })}>
             {label}<MdChevronRight className="size-5" />
           </button>
         ))}</div>}
@@ -245,7 +245,7 @@ export default function AgentSettings() {
         {step === "setup" && !row && <p role="status">This connection was revoked.</p>}
         {step === "setup" && row && <>
           <AgentSetup connection={row} result={dialog.result} info={info} busy={busy} onRetry={setUp}
-            onReveal={() => run({ action: "reveal", id: row.id })} onClaudeDesktop={useClaudeDesktop} />
+            onClaudeDesktop={useClaudeDesktop} />
           <div className="mt-4 flex justify-end"><Button variant="primary" onClick={close}>Done</Button></div>
         </>}
         {dialog && alert}

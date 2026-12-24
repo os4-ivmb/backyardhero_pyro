@@ -12,8 +12,8 @@ Backyard Hero checks the draft and lets you review it before saving.
    **Require authentication** starts on. If you used an older version, pair
    your agents again or explicitly choose keyless access.
 3. Select **Connect an agent**, choose your client, name the connection and
-   review its permissions. The default grants inventory and receiver reads,
-   saved shows and show proposals. Inventory and DMX proposals are optional.
+   review its permissions. All of them are on by default: inventory and
+   receiver reads, saved shows, and show, inventory and DMX proposals.
    Proposals require inventory access. You still decide which changes to save.
 4. Click **Connect** and keep BYH open.
    - **Codex on Windows** — BYH adds the local server to your Codex settings.
@@ -22,7 +22,8 @@ Backyard Hero checks the draft and lets you review it before saving.
      You can also finish in the desktop app using the fields in the dialog.
    - **Claude Code** — BYH uses the CLI. If it’s missing, the dialog offers
      installation instructions or a switch to Claude Desktop.
-   - **Claude Desktop** — BYH opens an extension. Click **Install** in Claude Desktop.
+   - **Claude Desktop** — BYH adds the local server to Claude Desktop’s
+     settings file. Quit Claude Desktop fully and reopen it.
 5. Open a new agent session or chat. Ask the agent to
    summarize inventory or list saved shows. The dialog confirms the first
    authenticated request. You can close it and check last use later.
@@ -35,7 +36,9 @@ automatically on each request.
 
 If a connection has never been used, **Manage → Set up again** repeats the
 setup. On Windows, use it for connections made with 0.43.3 or earlier. Their
-helper closed as soon as an agent started it.
+helper closed as soon as an agent started it. Version 0.43.4 set up Claude
+Desktop with an extension. Remove that one in Claude Desktop under
+**Settings → Desktop app → Extensions**, then use **Set up again**.
 
 ### Codex on Windows
 
@@ -94,7 +97,7 @@ manual connection, remove its Codex server and delete that variable.
 or revoke a connection. Changes apply to new requests immediately. Reconnect
 to refresh a cached tool list. After replacing a manual key, update it in
 the client. After revoking a connection, remove the old server entry in the
-client. Turning off the master switch blocks all requests and retains the keys.
+client. BYH does this for Claude Desktop. Turning off the master switch blocks all requests and retains the keys.
 
 With **Require authentication** off, expand **Connect without a key** for
 the URL, CLI commands or Claude Desktop JSON. Any local process can omit
