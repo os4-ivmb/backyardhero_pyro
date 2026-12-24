@@ -25,11 +25,12 @@ const {
   app, BrowserWindow, Tray, Menu, shell, nativeImage, ipcMain, dialog, powerMonitor, Notification,
 } = require('electron');
 
-if (process.argv.includes('--byh-mcp')) {
-  const id = process.argv[process.argv.indexOf('--byh-mcp') + 1];
-  require('./agentHelper').run(id).then(() => app.exit(0), () => {
-    console.error('Could not open the Backyard Hero agent connection.');
-    app.exit(1);
+const agentMode = ['--byh-mcp', '--byh-mcp-key'].find(flag => process.argv.includes(flag));
+if (agentMode) {
+  const id = process.argv[process.argv.indexOf(agentMode) + 1];
+  const helper = require('./agentHelper');
+  (agentMode === '--byh-mcp-key' ? helper.printKey(id) : helper.run(id)).then(() => app.exit(0), () => {
+    process.stderr.write('Could not open the Backyard Hero agent connection.\n', () => app.exit(1));
   });
   return;
 }
@@ -784,15 +785,18 @@ async function main() {
       throw new Error('Use the main Backyard Hero window.');
     }
     if (!await uiAnswers()) throw new Error('Backyard Hero is not ready.');
+    // Setting up again and showing the extension file happen only here. The
+    // server just supplies the current connections.
+    const local = ['register', 'reveal'].includes(operation?.action);
     const response = await fetch(UI_URL + 'api/agent/connections', {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + AGENT_ADMIN_TOKEN },
-      body: JSON.stringify(operation),
+      body: JSON.stringify(local ? { action: 'list' } : operation),
     });
     const result = await response.json();
     if (!response.ok) return { error: result.error || 'Could not update agent access.' };
     return agentSetup.configure(result, operation, {
-      app, storage: require('electron').safeStorage, base: dirs.base,
+      app, shell, storage: require('electron').safeStorage, base: dirs.base, resources, helper: resources.mcpDesktopHelper,
     });
   });
 

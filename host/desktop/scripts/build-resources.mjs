@@ -34,6 +34,7 @@ import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { findTimestampBytecode, prunePython } from './slim-python.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_DIR = path.resolve(__dirname, '..');
@@ -249,6 +250,14 @@ async function crossInstall(hostPy, reqFiles) {
   await rm(wheels, { recursive: true, force: true });
 }
 
+const AUDIO_CHECK = `
+import numpy as np, librosa, soundfile, yt_dlp, scipy.ndimage, scipy.signal
+y = np.zeros(22050, dtype='float32')
+librosa.feature.rms(y=y)
+librosa.stft(y)
+librosa.onset.onset_strength(y=y, sr=22050)
+`;
+
 // Returns an interpreter that runs on this machine, for compileBytecode().
 async function buildPython() {
   const pyOut = path.join(RES, 'python');
@@ -269,6 +278,13 @@ async function buildPython() {
     : [path.join(DESKTOP_DIR, 'requirements-core.txt')];
   if (isCross) await crossInstall(hostPy, reqFiles);
   else run(hostPy, ['-m', 'pip', 'install', ...reqFiles.flatMap((f) => ['-r', f])]);
+  log(`Removed ${await prunePython(pyOut)} Python files the app does not use`);
+  if (INCLUDE_AUDIO && !isCross) {
+    // after-pack.cjs covers the services; this covers the firing-profile
+    // scripts (pythings/fp_gen). librosa loads its modules on first use, so
+    // importing it alone would not notice a missing one.
+    run(hostPy, ['-c', AUDIO_CHECK], { env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+  }
   log('Python -> resources/python');
   return hostPy;
 }
@@ -349,15 +365,20 @@ async function writeRuntimeConfig() {
 // the NSIS uninstaller would not know about). Ship the bytecode instead, so
 // the first start is not slowed by compiling every module. unchecked-hash
 // .pyc files stay valid even though packaging changes the source mtimes.
-function compileBytecode(pyBin) {
+// -f is required: pip has already compiled its packages with timestamps, and
+// compileall otherwise skips those.
+async function compileBytecode(pyBin) {
   const targets = [path.join(RES, 'python'), path.join(RES, 'pythings'), path.join(RES, 'bridge'), path.join(RES, 'launcher'), path.join(RES, 'devices', 'utils')];
-  const args = ['-m', 'compileall', '-q', '-j', '0', '--invalidation-mode', 'unchecked-hash', ...targets];
+  const args = ['-m', 'compileall', '-f', '-q', '-j', '0', '--invalidation-mode', 'unchecked-hash', ...targets];
   log('$', pyBin, args.join(' '));
-  const r = spawnSync(pyBin, args, { stdio: 'inherit' });
+  // The variable only stops Python from caching its own imports meanwhile.
+  const r = spawnSync(pyBin, args, { stdio: 'inherit', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
   // Some third-party packages ship files that do not compile (templates,
   // py2-only tests). That is harmless: those files are never imported.
   if (r.error || r.status !== 0) log(`compileall finished with status ${r.status ?? r.error?.message}; continuing`);
   else log('Bytecode precompiled');
+  const stale = await findTimestampBytecode(targets);
+  if (stale.length) throw new Error(`${stale.length} .pyc files depend on timestamps, e.g. ${stale[0]}`);
 }
 
 async function main() {
@@ -366,7 +387,7 @@ async function main() {
   await buildNext();
   const hostPy = await buildPython();
   await copySources();
-  compileBytecode(hostPy);
+  await compileBytecode(hostPy);
   await writeRuntimeConfig();
   log('Done. Now run: npx electron-builder');
 }

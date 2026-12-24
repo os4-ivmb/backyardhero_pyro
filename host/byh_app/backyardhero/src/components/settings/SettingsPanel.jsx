@@ -33,6 +33,7 @@ import AccessPointSettings from "./AccessPointSettings";
 import UpdateSettings from "./UpdateSettings";
 import DataSettings from "./DataSettings";
 import CloudSyncPanel from "./CloudSyncPanel";
+import HubUpload from "./HubUpload";
 import AgentSettings from "./AgentSettings";
 import VersionFooter from "./VersionFooter";
 
@@ -62,7 +63,7 @@ const TABS = [
   },
   {
     key: "cloud", label: "Cloud", icon: <MdOutlineCloudSync />, Panel: CloudTab,
-    description: "Push inventory, receivers, and shows to your cloud editor.",
+    description: "Push to your cloud editor, or share your inventory with the contributor hub.",
   },
   {
     key: "agents", label: "AI agents", icon: <MdOutlineSmartToy />, Panel: AgentsTab,
@@ -245,6 +246,9 @@ function CloudTab() {
     <div className="grid grid-cols-1 gap-4">
       <SettingCard title="Cloud sync" eyebrow="Push to cloud editor">
         <CloudSyncPanel />
+      </SettingCard>
+      <SettingCard title="Contributor hub" eyebrow="Share with everyone">
+        <HubUpload />
       </SettingCard>
     </div>
   );

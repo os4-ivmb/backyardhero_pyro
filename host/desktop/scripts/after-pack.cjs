@@ -11,6 +11,7 @@
 //   4. Lists the packaged files for the installed app to check (bundlecheck.js),
 //      then runs that check in the packaged Electron, as the app will. Plain
 //      Node reads app.asar differently, so passing there proves nothing.
+//   5. Sends a request to the paired agent helper in the packaged Electron.
 
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -36,12 +37,26 @@ function checkPackagesExist(root) {
   if (missing.length) throw new Error(`Packaged Python is missing: ${missing.join(', ')}`);
 }
 
+/**
+ * Answer one agent request through the packaged Electron. The app is not
+ * running, so the reply is an error, but it proves stdin and stdout work.
+ */
+function checkAgentHelper(exe, root) {
+  const out = execFileSync(exe, [path.join(root, 'mcp', 'byh-desktop.mjs'), 'none', os.tmpdir()], {
+    input: '{"jsonrpc":"2.0","id":1,"method":"ping"}\n',
+    encoding: 'utf8', timeout: 60000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  });
+  if (!out.trim() || JSON.parse(out).id !== 1) throw new Error('Packaged agent helper does not answer requests');
+  console.log('[after-pack] agent helper answers in Electron');
+}
+
 /** Run the app's own install check in the packaged Electron. */
 function checkInElectron(context, root) {
   const name = context.packager.appInfo.productFilename;
   const exe = context.electronPlatformName === 'darwin'
     ? path.join(context.appOutDir, `${name}.app`, 'Contents', 'MacOS', name)
     : path.join(context.appOutDir, `${name}.exe`);
+  checkAgentHelper(exe, root);
   const script = 'const { checkBundle } = require(process.argv[1]);'
     + 'checkBundle(process.argv[2]).then((r) => console.log(JSON.stringify(r)));';
   const out = execFileSync(exe, ['-e', script, path.join(__dirname, '..', 'src', 'bundlecheck.js'), root], {
@@ -76,6 +91,20 @@ exports.default = async (context) => {
     try {
       const r = await backupDatabase(py, path.join(dir, 'a.db'), path.join(dir, 'b.db'));
       if (!r.ok) throw new Error(`Packaged Python cannot back up a database: ${r.error}`);
+      if (process.platform === 'win32') {
+        // Verify the packaged registration script and tomllib with no Codex install.
+        const { registration, install } = require('../src/agentSetup');
+        const setup = registration('codex', require('node:crypto').randomUUID(), {
+          exe: path.join(context.appOutDir, context.packager.appInfo.productFilename + '.exe'),
+          helper: path.join(root, 'mcp', 'byh-desktop.mjs'), base: dir,
+        });
+        const profile = path.join(dir, 'Codex profile');
+        await install(setup, { app: { getPath: () => dir }, resources: { root, python: py } },
+          { ...process.env, CODEX_HOME: profile });
+        if (!fs.readFileSync(path.join(profile, 'config.toml'), 'utf8').includes(setup.codex.server)) {
+          throw new Error('Packaged Codex setup did not register the helper');
+        }
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

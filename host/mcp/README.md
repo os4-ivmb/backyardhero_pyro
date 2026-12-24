@@ -15,11 +15,15 @@ Backyard Hero checks the draft and lets you review it before saving.
    review its permissions. The default grants inventory and receiver reads,
    saved shows and show proposals. Inventory and DMX proposals are optional.
    Proposals require inventory access. You still decide which changes to save.
-4. Click **Connect**. In a permanent desktop installation, BYH uses the
-   installed Codex or Claude Code CLI to register a local helper. For Claude
-   Desktop it adds an entry to the local MCP configuration. If this fails,
-   use the manual command or JSON shown in the dialog. Keep BYH open.
-5. Open a new agent session or restart Claude Desktop. Ask the agent to
+4. Click **Connect** and keep BYH open.
+   - **Codex on Windows** — BYH adds the local server to your Codex settings.
+     Quit and reopen Codex. You can leave authentication on and skip PowerShell.
+   - **Codex on other platforms** — BYH uses the Codex CLI if available.
+     You can also finish in the desktop app using the fields in the dialog.
+   - **Claude Code** — BYH uses the CLI. If it’s missing, the dialog offers
+     installation instructions or a switch to Claude Desktop.
+   - **Claude Desktop** — BYH opens an extension. Click **Install** in Claude Desktop.
+5. Open a new agent session or chat. Ask the agent to
    summarize inventory or list saved shows. The dialog confirms the first
    authenticated request. You can close it and check last use later.
 
@@ -28,6 +32,61 @@ the dialog. Configure the key as a bearer token. The desktop URL is
 `http://127.0.0.1:1776/api/mcp`. The key appears once. Never put it in a
 prompt, URL, shell history or shared configuration. Clients send credentials
 automatically on each request.
+
+If a connection has never been used, **Manage → Set up again** repeats the
+setup. On Windows, use it for connections made with 0.43.3 or earlier. Their
+helper closed as soon as an agent started it.
+
+### Codex on Windows
+
+Use the Windows-native agent on the same computer as BYH. If PowerShell
+previously said it couldn't find `codex`, use **Manage → Set up again** in
+BYH. This keeps the existing key and permissions. After restarting Codex,
+try “Use Backyard Hero to list my inventory” in a new chat if you granted
+inventory access. The first authenticated request confirms the connection.
+
+If automatic setup fails, open **Settings → Plugins** in Codex. Click **+**
+and choose **Add MCP server**. If this Backyard Hero server is already listed,
+open its settings and check the fields against the values in BYH.
+
+| Codex field | What to enter |
+| --- | --- |
+| Name | Copy the server name from BYH, including the suffix. |
+| Type | Select **STDIO**. |
+| Command to launch | Copy the path to the Backyard Hero executable from BYH. |
+| Arguments | Paste argument 1 into the first row. Click **+ Add argument** for argument 2, then again for argument 3. Keep them in order. |
+| Environment variables | In the same row, enter `ELECTRON_RUN_AS_NODE` under **Key** and `1` under **Value**. |
+| Environment variable passthrough | Leave blank. |
+| Working directory | Leave blank. |
+
+Click **Save**. Keep BYH open, restart Codex and start a new chat.
+
+BYH uses the [Codex user configuration](https://developers.openai.com/codex/mcp/)
+at `%USERPROFILE%\.codex\config.toml`, or `config.toml` in `CODEX_HOME` if set.
+The entry includes the helper paths and connection ID. The key stays encrypted
+in BYH. Setup preserves other settings and leaves conflicting entries unchanged.
+A WSL agent has its own environment and may use a different file.
+
+#### Workaround for version 0.43.3
+
+If your copy of BYH still asks you to run `codex` in PowerShell, you can use
+the local HTTP connection. Keep **Require authentication** on.
+
+1. In BYH choose **Connect an agent → Other MCP client**. Give it a distinct
+   name, choose permissions and click **Connect**. Leave the key visible.
+2. Open the Windows Start menu and search for **Edit environment variables
+   for your account**. Under **User variables**, choose **New**. Set the
+   name to `BYH_MCP_TOKEN` and paste the BYH access key into the value.
+   Save and fully quit and reopen Codex.
+3. In Codex open **Settings → Plugins**, click **+** and choose **Add MCP
+   server**. Enter `backyard-hero` for **Name**, select **Streamable HTTP**
+   for **Type** and paste the URL from BYH, normally
+   `http://127.0.0.1:1776/api/mcp`. For the bearer token environment variable,
+   enter the name `BYH_MCP_TOKEN`. Click **Save** and restart Codex.
+
+Other applications running under your Windows account can read user
+environment variables. When you switch to the built-in setup, revoke the
+manual connection, remove its Codex server and delete that variable.
 
 ### Manage access
 

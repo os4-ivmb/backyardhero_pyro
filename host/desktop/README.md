@@ -40,9 +40,12 @@ These same env vars default to `/data`, `/config`, `/tmp` when unset, so the
 
 In the main desktop window, open **Settings → AI agents**, turn on
 **Allow agents to connect (MCP)** and choose **Connect an agent**. Choose
-permissions and start a new client session. BYH registers its bundled stdio
-helper with Codex, Claude Code or Claude Desktop when possible. No separate
-Node.js installation is needed. Other clients can use the local HTTP endpoint
+permissions and click **Connect**. Windows users can pair the Codex desktop
+app without installing the CLI or opening PowerShell. Keep BYH open and
+restart Codex. For an unfinished connection, choose **Manage → Set up again**.
+BYH uses the CLI for Codex on other platforms and for Claude Code, and
+opens an extension for Claude Desktop to install. No separate Node.js
+installation is needed. Other clients can use the local HTTP endpoint
 `http://127.0.0.1:1776/api/mcp` with a generated bearer token.
 
 Authentication is required by default. Turning it off grants any program on
@@ -76,8 +79,10 @@ Outputs land in `host/desktop/dist/` (`.dmg` on macOS, `.exe` on Windows).
 1. `scripts/build-resources.mjs` — builds the Next standalone app (rebuilding
    `better-sqlite3` for Electron's ABI), downloads
    [python-build-standalone](https://github.com/astral-sh/python-build-standalone),
-   `pip install`s the Python requirements into it, and copies the service
-   sources + a default `systemcfg.json` into `resources/`.
+   `pip install`s the Python requirements into it, removes the parts the app
+   never uses (`scripts/slim-python.mjs`: tests, pip, Tk, C sources; every file
+   slows the Windows installer), and copies the service sources + a default
+   `systemcfg.json` into `resources/`.
 2. `electron-builder` — packages `resources/` + the Electron glue into the
    platform installer.
 

@@ -12,9 +12,11 @@ async function request(query, options) {
   const data = await response.json().catch(() => null);
   if (response.status === 401) {
     checkCloudAuth(response);
-    throw new Error(HARDWARE ? "Sign in under Settings → Cloud to import or share lights." : "Sign in to the cloud again.");
+    throw Object.assign(new Error(HARDWARE ? "Sign in under Settings → Cloud to import or share lights." : "Sign in to the cloud again."), { status: 401 });
   }
-  if (!response.ok || !data) throw new Error(data?.error || "The DMX Library is unavailable.");
+  if (!response.ok || !data) {
+    throw Object.assign(new Error(data?.error || "The DMX Library is unavailable."), { status: response.ok ? 502 : response.status });
+  }
   return data;
 }
 

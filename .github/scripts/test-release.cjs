@@ -140,12 +140,27 @@ function testDesktop() {
   checkHost(latest, pub);
   const { updatePage } = require('./update-installer-wiki.cjs');
   const page = 'Intro\n<!-- desktop-installers:start -->\nold links\n<!-- desktop-installers:end -->\nNotes';
-  const sync = (text, record = latest, sha = commit, v = version) =>
-    updatePage(text, record, v, sha, 'https://backyard-hero.com/download/desktop', pub);
+  const first = new Date('2026-12-17T23:45:51Z');
+  const windowsTime = new Date('2026-12-18T04:05:00Z');
+  const macTime = new Date('2026-12-18T06:30:00Z');
+  const sync = (text, record = latest, sha = commit, v = version, now = first) =>
+    updatePage(text, record, v, sha, 'https://backyard-hero.com/download/desktop', pub, now);
+  const win = 'win-x64', mac = 'mac-arm64';
+  function checkWiki(text, record, macStamp, winStamp) {
+    const checksums = [];
+    for (const [platform, stamp] of [[mac, macStamp], [win, winStamp]]) {
+      const { link, file } = record.platforms[platform];
+      assert.ok(text.includes('](' + link + ') | ' + stamp + ' |'));
+      // Each fixture's bytes are its filename. Only the two linked files belong here.
+      checksums.push(crypto.createHash('sha512').update(file).digest('hex'));
+    }
+    assert.deepEqual(text.match(/^[a-f0-9]{128}$/gm), checksums);
+  }
   const updated = sync(page);
-  for (const { link } of Object.values(latest.platforms)) assert.ok(updated.includes('](' + link + ')'));
+  assert.ok(updated.includes('Released (UTC)') && updated.includes('SHA-512'));
+  checkWiki(updated, latest, '2026-12-17 23:45', '2026-12-17 23:45');
   assert.ok(updated.startsWith('Intro\n') && updated.endsWith('\nNotes') && !updated.includes('old links'));
-  assert.equal(sync(updated), updated);
+  assert.equal(sync(updated, latest, commit, version, windowsTime), updated);
   assert.throws(() => sync('unmarked'), /installer block/);
   assert.throws(() => sync(page + page), /installer block/);
   assert.throws(() => sync(page, latest, 'd'.repeat(40)), /does not match/);
@@ -178,7 +193,12 @@ function testDesktop() {
     delete entry.commit;
   }
   const legacy = sign(old);
-  const win = 'win-x64', mac = 'mac-arm64';
+  const badHash = JSON.parse(latest.payload);
+  badHash.updates[win].files[0].sha512 = 'invalid';
+  assert.throws(() => sync(page, sign(badHash)), /installer checksum/);
+  const missingDmg = JSON.parse(latest.payload);
+  missingDmg.updates[mac].files = missingDmg.updates[mac].files.filter(f => f.url.endsWith('.zip'));
+  assert.throws(() => sync(page, sign(missingDmg)), /installer checksum/);
   const next = '1.2.4', sha = 'a'.repeat(40), image = 'os4ivmb/backyardhero@sha256:' + '2'.repeat(64);
   const promote = (stage, current, v = next, revision = sha, digest = image) =>
     desktop(tmp, v, revision, digest, key, pub, stage, current);
@@ -200,8 +220,11 @@ function testDesktop() {
   assert.equal(checkUpdate(mixed, info(mixed, win), win, pub), mixed.platforms[win].link);
   assert.throws(() => checkUpdate(mixed, { ...info(legacy, mac), version: next }, mac, pub));
   assert.throws(() => checkUpdate(mixed, info(legacy, win), win, pub));
-  const mixedPage = sync(page, mixed, sha, next);
+  const mixedPage = sync(updated, mixed, sha, next, windowsTime);
   assert.ok(mixedPage.includes(version + ' for Mac') && mixedPage.includes('Setup ' + next));
+  checkWiki(mixedPage, mixed, '2026-12-17 23:45', '2026-12-18 04:05');
+  // A carried-over Mac build may predate timestamped wiki entries.
+  checkWiki(sync(page, mixed, sha, next, windowsTime), mixed, '—', '2026-12-18 04:05');
   checkPi(mixed, tmp);
   assert.deepEqual(promote('windows', mixed).latest, mixed);
   assert.throws(() => promote('windows', { ...legacy, signature: 'invalid' }), /signature/);
@@ -239,7 +262,9 @@ function testDesktop() {
   assert.equal(current.platforms[mac].commit, sha);
   assert.equal(checkUpdate(current, info(current, mac), mac, pub), current.platforms[mac].link);
   assert.throws(() => checkUpdate(current, info(legacy, mac), mac, pub));
-  assert.ok(sync(mixedPage, current, sha, next).includes(next + ' for Mac'));
+  const currentPage = sync(mixedPage, current, sha, next, macTime);
+  assert.ok(currentPage.includes(next + ' for Mac'));
+  checkWiki(currentPage, current, '2026-12-18 06:30', '2026-12-18 04:05');
   assert.deepEqual(promote('macos', current).latest, current);
   checkPi(current, tmp);
 }

@@ -52,7 +52,8 @@ function Editor({ row, onSave, saving, desktop, back }) {
         <p className="text-xs text-fg-muted">Proposals require inventory access. You review changes in Backyard Hero. MCP cannot arm or fire devices.</p>
       </fieldset>
       {!row.id && desktop && row.client !== "other" && <p className="text-xs text-fg-secondary">
-        {row.client === "claudeDesktop" ? "Backyard Hero will add a server to your Claude Desktop configuration." :
+        {row.client === "claudeDesktop" ? "Claude Desktop will open and ask you to install the Backyard Hero extension." :
+          row.client === "codex" ? "Backyard Hero will add a local server to your Codex settings. Your access key stays in Backyard Hero." :
           "Backyard Hero will run the client’s MCP setup command for your user account."}
       </p>}
       <div className="flex justify-end gap-2">
@@ -164,6 +165,17 @@ export default function AgentSettings() {
     const result = await request(op);
     if (result) show(result.id ? "setup" : null, result.id, { result });
   };
+  const setUp = () => run({ action: "register", id: row.id });
+  // Add the replacement first, so a failure leaves the current connection.
+  const useClaudeDesktop = async () => {
+    const taken = new Set(state.connections.map(c => c.name.toLowerCase()));
+    let name = clients.claudeDesktop;
+    for (let n = 2; taken.has(name.toLowerCase()); n++) name = clients.claudeDesktop + " " + n;
+    const result = await request({ action: "create", client: "claudeDesktop", name, scopes: row.scopes });
+    if (!result) return;
+    show("setup", result.id, { result });
+    await request({ action: "revoke", id: row.id });
+  };
   const confirm = confirmations[step];
   const titles = { choose: "Connect an agent", edit: row?.id ? "Edit permissions" : row?.client === "other" ? "Connect an MCP client" : "Connect " + clients[row?.client],
     manage: row?.name, setup: row?.last_used ? "Connection verified" : "Set up " + row?.name };
@@ -214,6 +226,8 @@ export default function AgentSettings() {
           <p>{clients[row.client]} · {status(row)}</p>
           <ul className="list-disc space-y-1 pl-5">{row.scopes.map(scope => <li key={scope}>{permissions[scope]}</li>)}</ul>
           <div className="flex flex-wrap gap-2">
+            {desktop && row.client !== "other" && !row.last_used &&
+              <Button size="sm" variant="primary" disabled={busy || row.paused || !enabled} onClick={setUp}>Set up again</Button>}
             <Button size="sm" disabled={busy} onClick={() => show("edit", row.id)}>Edit permissions</Button>
             <Button size="sm" disabled={busy} onClick={() => run({ action: "pause", id: row.id, paused: !row.paused })}>{row.paused ? "Resume" : "Pause"}</Button>
             <Button size="sm" disabled={busy || row.paused || !enabled} onClick={() => show("rotate", row.id)}>Replace key</Button>
@@ -230,7 +244,8 @@ export default function AgentSettings() {
         </div>}
         {step === "setup" && !row && <p role="status">This connection was revoked.</p>}
         {step === "setup" && row && <>
-          <AgentSetup connection={row} result={dialog.result} info={info} />
+          <AgentSetup connection={row} result={dialog.result} info={info} busy={busy} onRetry={setUp}
+            onReveal={() => run({ action: "reveal", id: row.id })} onClaudeDesktop={useClaudeDesktop} />
           <div className="mt-4 flex justify-end"><Button variant="primary" onClick={close}>Done</Button></div>
         </>}
         {dialog && alert}

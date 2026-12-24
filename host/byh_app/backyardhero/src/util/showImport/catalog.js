@@ -5,6 +5,7 @@ import { checkCloudAuth } from "../../store/useCloudSyncStore.js";
 import { catalogUrl, libraryItemUrl, PROFILE } from "../clientEnv.js";
 import { libraryId, readLibraryIndex, libraryFeedback } from "../pyroLibrary.js";
 import { parseMetadata, getSegments } from "../segments.js";
+import { extractYouTubeVideoId } from "../youtube.js";
 import { normalizeItemName } from "./itemMatch.js";
 
 export { catalogRecordToInventoryPayload };
@@ -14,9 +15,11 @@ async function request(path, options) {
   const data = await response.json().catch(() => null);
   if (response.status === 401) {
     checkCloudAuth(response);
-    throw new Error(PROFILE === "local" ? "Sign in under Settings → Cloud to import or share items." : "Sign in to the cloud again.");
+    throw Object.assign(new Error(PROFILE === "local" ? "Sign in under Settings → Cloud to import or share items." : "Sign in to the cloud again."), { status: 401 });
   }
-  if (!response.ok || !data) throw new Error(data?.error || "The Pyro Library is unavailable.");
+  if (!response.ok || !data) {
+    throw Object.assign(new Error(data?.error || "The Pyro Library is unavailable."), { status: response.ok ? 502 : response.status });
+  }
   return data;
 }
 
@@ -67,8 +70,9 @@ export function publicProduct(item) {
     fw_name: item.name, type: item.type, brand: meta.manufacturer || "",
     duration: Number(item.duration || 0), yt_url: item.youtube_link || null,
     ...(lift_delay != null && { lift_delay }),
+    // The library and YouTube links take whole seconds. A cake can have 12.5.
     youtube_link_start_sec: item.youtube_link && item.youtube_link_start_sec != null && item.youtube_link_start_sec !== ""
-      ? Number(item.youtube_link_start_sec) : undefined,
+      ? Math.floor(Number(item.youtube_link_start_sec)) : undefined,
     simulation3d: visual(meta),
     segments: sections.length ? sections.map(s => ({
       id: s.id, name: s.name || "", duration: Number(s.duration || 0), color: s.color || undefined,
@@ -85,6 +89,22 @@ export function shareLibraryItem(item) {
   return request(libraryItemUrl(), {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(publicProduct(item)),
   });
+}
+
+/** Whether an item imported from the library still matches its entry. */
+export async function isLibraryCopy(item) {
+  const { pyroLibraryId: id } = parseMetadata(item.metadata);
+  if (typeof id !== "string" || !libraryId.test(id)) return false;
+  let entry;
+  try { entry = await request(libraryItemUrl() + "?id=" + id); }
+  catch (error) {
+    // Sending a copy back would undo an admin's removal.
+    if (error.status === 404) error.message = "The library entry this was imported from is gone. Share it from the item itself if it belongs there.";
+    throw error;
+  }
+  // The saved link can be a different form of the same video.
+  const facts = (part) => JSON.stringify({ ...publicProduct(part), yt_url: extractYouTubeVideoId(part.youtube_link) });
+  return facts(catalogRecordToInventoryPayload(entry)) === facts(item);
 }
 
 // normalizedName -> [catalog records], for suggesting an import per cue label.

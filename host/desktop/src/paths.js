@@ -65,6 +65,8 @@ const resources = {
   // MCP helper a local agent starts on this app's own Electron binary. The
   // Settings screen shows its path. In `npm start` dev it is the source copy.
   mcpHelper: path.join(isPackaged ? path.join(resourcesRoot, 'mcp') : path.join(__dirname, '..', '..', 'mcp'), 'byh-mcp.mjs'),
+  // The same for an agent paired with a key (byh-desktop.mjs says why).
+  mcpDesktopHelper: path.join(isPackaged ? path.join(resourcesRoot, 'mcp') : path.join(__dirname, '..', '..', 'mcp'), 'byh-desktop.mjs'),
   // ffmpeg is optional (only the firing-profile audio feature needs it).
   ffmpeg: path.join(resourcesRoot, 'ffmpeg', isWin ? 'ffmpeg.exe' : 'ffmpeg'),
 };
