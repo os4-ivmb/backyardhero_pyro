@@ -263,6 +263,11 @@
 //   pink while running. State flag 0x40 while one runs. The config response
 //   now carries byh_omni's 8-byte extension (reserved[3] bit 7); byte 6 of it
 //   has bit 1 set for control cues. Shows without control cues are unchanged.
+// v41: 2026-12-25 - Cue outputs are enabled only while a cue is energised (OE
+//   off at idle, set after each latch), so a cue board hot-plugged into an
+//   idle receiver no longer fires its random 595 power-up state. Every write
+//   clocks zeros through the full physical chain, so boards added after boot
+//   are cleared too. Port of byh_omni v46, with its later 12-board chain.
 #include "firmware_version.h"
 
 // Board type (product family), reported in RECEIVER_CONFIG_RESPONSE
@@ -354,6 +359,9 @@ bool noBoardsDetected = false;
 #define SHIFT_OUT_LATCH 9
 #define SHIFT_OUT_OE 13
 #define SHIFT_OUT_DATA 7
+// Boards that can physically be on the output chain. Only the first 8 are
+// addressable; the rest are always written as zeros.
+#define CUE_CHAIN_PHYSICAL_MAX 12
 
 #define SHIFT_IN_CLOCK 6
 #define SHIFT_IN_LATCH 5
@@ -2640,26 +2648,43 @@ void myShiftOut(uint8_t dataPin, uint8_t clockPin, uint8_t bitOrder, uint8_t val
   }
 }
 
+// v41: drive the cue chain's shared output enable. v8+ boards invert it
+// through an NPN (GPIO high pulls the 595s' /OE low = outputs on, 10k
+// pull-up = off); earlier boards wire the GPIO straight to /OE.
+void setCueOutputsEnabled(bool enabled) {
+  bool level = (boardVersion >= 8) ? enabled : !enabled;
+  digitalWrite(SHIFT_OUT_OE, level ? HIGH : LOW);
+}
+
+// v41: outputs are enabled only while a cue is energised. A 74HC595 has no
+// power-on reset, so a cue board plugged into a running receiver wakes with
+// random bits in its output latch; with OE held on (as before v41) those
+// drove the fire stage the moment it got power. The cue board pulls its /OE
+// up (R825), so with OE off a hot-plugged board stays dark until the next
+// write, which shifts and latches the whole chain before OE turns on. OE is
+// left as-is during the shift: if it is off, nothing is driven; if it is on,
+// another cue is firing and must not blink.
 void writeOutputShiftRegister(uint8_t targets[], size_t numTargets) {
-  uint8_t numBytes = NUM_BOARDS;
-  uint8_t shiftData[numBytes];
-  memset(shiftData, 0, numBytes);
+  // Always the full physical chain: a shorter frame would leave a board added
+  // after boot uncleared, or push the previous frame's bits into it.
+  uint8_t shiftData[CUE_CHAIN_PHYSICAL_MAX];
+  memset(shiftData, 0, sizeof(shiftData));
+  bool anyOn = false;
 
   for (size_t i = 0; i < numTargets; i++) {
     uint8_t index = targets[i];
-    uint8_t boardIndex = index / 8;
-    uint8_t position = index % 8;
-    if (boardIndex >= NUM_BOARDS) continue;
-    shiftData[boardIndex] |= (1 << position);
+    if (!validPosition(index)) continue;
+    shiftData[index / 8] |= (1 << (index % 8));
+    anyOn = true;
   }
 
-  if (boardVersion >= 8) digitalWrite(SHIFT_OUT_OE, HIGH);
-  else                    digitalWrite(SHIFT_OUT_OE, LOW);
   digitalWrite(SHIFT_OUT_LATCH, LOW);
-  for (int i = NUM_BOARDS - 1; i >= 0; i--) {
+  for (int i = CUE_CHAIN_PHYSICAL_MAX - 1; i >= 0; i--) {
     myShiftOut(SHIFT_OUT_DATA, SHIFT_OUT_CLOCK, MSBFIRST, shiftData[i]);
   }
   digitalWrite(SHIFT_OUT_LATCH, HIGH);
+
+  setCueOutputsEnabled(anyOn);
 }
 
 // Continuity shift-in timing (T24). Was 20us per clock phase and 30us per
@@ -2770,19 +2795,14 @@ void setup() {
   loadBoardVersionFromNVS();
 
   pinMode(SHIFT_OUT_OE, OUTPUT);
-  if (boardVersion >= 8) digitalWrite(SHIFT_OUT_OE, LOW);
-  else                    digitalWrite(SHIFT_OUT_OE, HIGH);
+  setCueOutputsEnabled(false);
 
   pinMode(SHIFT_OUT_CLOCK, OUTPUT);
   pinMode(SHIFT_OUT_LATCH, OUTPUT);
   pinMode(SHIFT_OUT_DATA, OUTPUT);
 
-  digitalWrite(SHIFT_OUT_LATCH, LOW);
-  for (int i = 7; i >= 0; i--) myShiftOut(SHIFT_OUT_DATA, SHIFT_OUT_CLOCK, MSBFIRST, 0);
-  digitalWrite(SHIFT_OUT_LATCH, HIGH);
-
-  if (boardVersion >= 8) digitalWrite(SHIFT_OUT_OE, HIGH);
-  else                    digitalWrite(SHIFT_OUT_OE, LOW);
+  // Clear the chain. Outputs stay disabled until a cue fires.
+  writeOutputShiftRegister(nullptr, 0);
 
   // CDC's timeout bounds lock acquisition only. Keep verbose logging
   // disabled in production even when a host is connected.
