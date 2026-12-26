@@ -147,6 +147,8 @@ or hardware tools.
 | `show_search` | Finds saved and archived shows by name, newest first |
 | `show_details` | Summarizes receivers, pacing and recurring items, with a page of display cues |
 | `draft_submit` | Checks a complete show and queues it for review |
+| `show_edit_context` | Lists a saved show's cues, free outputs, racks, fuse lines and available fuses, ready for editing |
+| `show_edit_propose` | Changes a saved show in place, for review: swap receivers, replace items, move or edit cues in bulk, and build, load and fuse racks |
 | `dmx_search` | Looks up local device types. An exact ID returns the channel map |
 | `dmx_propose` | Prepares named modes from a matched manual or a complete user-supplied channel map, and sets how each part looks in the 3D preview |
 | `shell_pack_propose` | Prepares a numbered pack or updates selected rows by printed number |
@@ -161,6 +163,15 @@ The first five only read. `draft_submit` checks item stock, receiver cue ranges
 and cue slots used twice, then returns either a list of errors or a review link.
 It uses the same stock count as archiving a show, which leaves out aerial
 shells.
+
+`show_edit_propose` takes a list of steps, such as "replace this shell with that
+one" or "move these cues 2.5 seconds later", and checks the result for cue and
+receiver conflicts. The review lists every cue and rack that would change.
+Nothing is saved until you choose **Save show**. An open Editor then loads the
+new version. **Undo** on the same page restores the show and its racks as long
+as nothing else has changed it and the review link hasn't expired. Unload a show
+before saving or undoing edits. Connections made before this tool existed need
+**Propose changes to saved shows** turned on in Settings.
 
 ## Pending decisions
 

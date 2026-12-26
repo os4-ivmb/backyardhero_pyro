@@ -4,7 +4,7 @@
 // base class auto-detects the delimiter, so we just consume rows here.
 //
 // Column layout (0-based) we care about:
-//   1  Event Time   "HH:MM:SS.mmm" — show-relative fire time (00:00:01 = 1s)
+//   1  Event Time   "HH:MM:SS.mmm" — show-relative ignition time (00:00:01 = 1s)
 //   4  Duration     seconds (float)
 //   6  Description  human label, needs cleanup (see parseDescription)
 //   12 Rail Address the imported receiver key (e.g. "A", "B")
@@ -14,7 +14,7 @@
 // just means several tubes fire off one pin; we keep it as one cue pinned to
 // that pin number.
 
-import { BaseShowConverter } from "./BaseShowConverter";
+import { BaseShowConverter } from "./BaseShowConverter.js";
 
 const COL = {
   EVENT_TIME: 1,
@@ -57,7 +57,7 @@ export class Finale3DBrpCsvConverter extends BaseShowConverter {
         row[COL.DESCRIPTION],
       );
 
-      cues.push({ startTime, duration, target, label, receiverKey });
+      cues.push({ startTime, startIsIgnition: true, duration, target, label, receiverKey });
 
       let rec = receiverMap.get(receiverKey);
       if (!rec) {

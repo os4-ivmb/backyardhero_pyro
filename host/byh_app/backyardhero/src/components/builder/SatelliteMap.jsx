@@ -5,10 +5,12 @@ import {
   Marker,
   Circle,
   Polyline,
+  ScaleControl,
   useMap,
 } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
+import { metersPerDegree } from "@/util/simulation/audience";
 
 // Real-world satellite map for show layout. Uses Esri's "World_Imagery"
 // tile service (free, no API key, no auth) layered with the OSM
@@ -94,6 +96,32 @@ function ZoomTracker({ onZoom }) {
     return () => map.off("zoomend", fn);
   }, [map, onZoom]);
   return null;
+}
+
+// Grid lines in feet for a show without a location, drawn as the map's own
+// background so they follow every pan and zoom without a render.
+const GRID_FEET = [5, 10, 25, 50, 100, 250, 500, 1000, 5000, 25000, 100000];
+function BlankGrid() {
+  const map = useMap();
+  useEffect(() => {
+    const el = map.getContainer();
+    const line = "rgb(var(--border-subtle) / 0.55) 1px, transparent 1px";
+    // Inline, because leaflet.css sets a light one.
+    el.style.backgroundColor = "rgb(var(--surface-inset))";
+    el.style.backgroundImage = `linear-gradient(${line}), linear-gradient(90deg, ${line})`;
+    const draw = () => {
+      const pxPerDegree = map.project([0, 1]).x - map.project([0, 0]).x;
+      const pxPerFoot = pxPerDegree / metersPerDegree * 0.3048;
+      const size = pxPerFoot * (GRID_FEET.find((ft) => ft * pxPerFoot >= 20) ?? GRID_FEET.at(-1));
+      const { x, y } = map.latLngToContainerPoint([0, 0]);
+      el.style.backgroundSize = `${size}px ${size}px`;
+      el.style.backgroundPosition = `${x}px ${y}px`;
+    };
+    draw();
+    map.on("move zoom resize", draw);
+    return () => map.off("move zoom resize", draw);
+  }, [map]);
+  return <ScaleControl position="bottomright" metric={false} />;
 }
 
 // Hand the live L.Map instance back up to the parent so it can run
@@ -363,6 +391,9 @@ export default function SatelliteMap({
   // Shape: `{ a: {lat,lng}, b: {lat,lng}, label?: string }`. Passing
   // null/undefined hides the overlay.
   highlight = null,
+  // Show a grid in feet instead of satellite imagery, for a show without a
+  // location. Read once, so give the map a new `key` when it changes.
+  blank = false,
   height = "28rem",
   className,
 }) {
@@ -401,13 +432,19 @@ export default function SatelliteMap({
         zoom={zoom}
         style={{ height: "100%", width: "100%" }}
         scrollWheelZoom
-        worldCopyJump
+        worldCopyJump={!blank}
+        // The grid can't follow an animated zoom.
+        zoomAnimation={!blank}
+        minZoom={blank ? 14 : undefined}
+        maxZoom={blank ? 22 : undefined}
       >
-        <TileLayer
-          url={ESRI_WORLD_IMAGERY}
-          attribution={ESRI_ATTRIBUTION}
-          maxZoom={20}
-        />
+        {blank ? <BlankGrid /> : (
+          <TileLayer
+            url={ESRI_WORLD_IMAGERY}
+            attribution={ESRI_ATTRIBUTION}
+            maxZoom={20}
+          />
+        )}
         <MapView center={center} zoom={zoom} />
         <MapEvents onMoveEnd={onMoveEnd} />
         <ZoomTracker onZoom={setCurrentZoom} />

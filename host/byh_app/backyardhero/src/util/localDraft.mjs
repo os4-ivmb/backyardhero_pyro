@@ -11,6 +11,7 @@ export function rememberDraft(show, fingerprint) {
   try {
     const draft = JSON.parse(fingerprint);
     delete draft.authorization_code;
+    draft.version = show.version;
     const value = JSON.stringify(draft);
     sessionStorage.setItem(id, value);
     return { id, value };
@@ -26,6 +27,12 @@ export function forgetDraft(token) {
   } catch { /* storage disabled */ }
 }
 
+// The saved show was replaced on purpose, so an older draft must not return.
+export function discardDraft(show) {
+  const id = key(show);
+  try { if (id) sessionStorage.removeItem(id); } catch { /* storage disabled */ }
+}
+
 export function recoverDraft(show) {
   const id = key(show);
   if (!id) return;
@@ -34,7 +41,12 @@ export function recoverDraft(show) {
     if (!value) return;
     const draft = JSON.parse(value);
     if (!Array.isArray(draft.items)) return;
-    if (!window.confirm('Restore unsaved edits for “' + show.name + '” from this tab? Cancel discards the draft and opens the saved copy.')) {
+    // The save this draft was waiting for adds one. More means the show was
+    // changed somewhere else, such as by an approved agent edit.
+    const newer = parseInt(show.version, 10) - parseInt(draft.version, 10) > 1;
+    if (!window.confirm('Restore unsaved edits for “' + show.name + '” from this tab? ' +
+      (newer ? 'The show was changed after these edits, and restoring them replaces those changes. ' : '') +
+      'Cancel discards the draft and opens the saved copy.')) {
       forgetDraft({ id, value });
       return;
     }

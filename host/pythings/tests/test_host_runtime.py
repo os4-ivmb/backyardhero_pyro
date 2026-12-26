@@ -89,6 +89,7 @@ def _bare_handler(module, parent):
     h.running_show = False
     h.time_cursor = -1
     h.status = None
+    h.soundtrack_end_s = 0.0
     h.schedule_stop_event = threading.Event()
     h.schedule_pause_event = threading.Event()
     return h

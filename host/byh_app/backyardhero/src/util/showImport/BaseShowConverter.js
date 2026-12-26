@@ -15,7 +15,17 @@
 //     receivers: [{ key, maxTarget, neededCues, items: [{ target, label }] }],
 //   }
 //
-//   - startTime / duration are seconds (floats ok).
+//   - startTime / duration are seconds (floats ok). startTime is when the
+//     effect is SEEN; the cue fires `delay` before it, as in the builder.
+//   - delay (optional) is the lead the source itself gives, in seconds from
+//     ignition to startTime. It replaces the inventory item's delays, so the
+//     cue fires exactly when the source says.
+//   - startIsIgnition (optional) marks a source that only has fire times. The
+//     cue fires AT startTime, and its effect is drawn later by the inventory
+//     item's delays.
+//   - track (optional, on the result) is the soundtrack the cues were timed to:
+//     { name, source, lengths_s, exported }, see Finale3DFinConverter.
+//   - warnings (optional, on the result) are sentences to show before saving.
 //   - receiverKey is the *imported* receiver identifier (e.g. a Finale3D
 //     Rail Address like "A"). It is matched against the operator's real
 //     receivers in the resolve step; it is NOT a DB receiver id.
@@ -226,6 +236,12 @@ export class BaseShowConverter {
         throw new Error(`"${c.label}" is no longer in your inventory.`);
       }
 
+      // Known fire times stay put: without metaDelaySec the delay is a fixed
+      // total, which later inventory edits don't touch (showInventoryTiming).
+      const fixedFireTime = c.startIsIgnition || Number.isFinite(c.delay);
+      const delay = Number.isFinite(c.delay) ? c.delay : inv ? inventoryDelay(inv) : 0;
+      const effectTime = c.startIsIgnition ? startTime + delay : startTime;
+
       if (inv) {
         // A single shot without an explicit duration gets one second on the timeline.
         const invDuration = inv.duration != null && inv.duration !== "" ? Number(inv.duration) : NaN;
@@ -239,9 +255,9 @@ export class BaseShowConverter {
           itemId: inv.id,
           name: c.label || inv.name || "Imported cue",
           duration,
-          startTime,
-          metaDelaySec: 0,
-          delay: inventoryDelay(inv),
+          startTime: effectTime,
+          ...(fixedFireTime ? {} : { metaDelaySec: 0 }),
+          delay,
           zone,
           target: c.target,
           ...(c.multiple > 1 ? { multiple: c.multiple } : {}),
@@ -255,8 +271,8 @@ export class BaseShowConverter {
         type: "GENERIC",
         name: c.label || "Imported cue",
         duration: Number.isFinite(c.duration) ? c.duration : 0,
-        startTime,
-        delay: 0,
+        startTime: effectTime,
+        delay,
         zone,
         target: c.target,
         importSource,

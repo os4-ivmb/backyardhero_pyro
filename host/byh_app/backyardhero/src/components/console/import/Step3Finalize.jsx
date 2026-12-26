@@ -42,8 +42,14 @@ export default function Step3Finalize({
   const protocolKeys = protocols || [];
   // The cues were timed to one recording. Another edit of the song would play
   // out of step with them.
-  const audioMismatch = track?.duration_s && audio?.durationSec
-    && Math.abs(track.duration_s - audio.durationSec) > 1;
+  const lengths = track?.lengths_s ?? (track?.duration_s ? [track.duration_s] : []);
+  const audioMismatch = lengths.length > 0 && audio?.durationSec
+    && lengths.every((s) => Math.abs(s - audio.durationSec) > 1);
+  const timedTo = track?.source ?? "draft";
+  const trackHint = !track ? "Optional. You can also add it later in the Editor."
+    : track.exported
+      ? `Use the soundtrack exported from Finale (${fmtDuration(lengths[0])}). This show moves or crops ${track.name}, so the original won't line up.`
+      : `This ${timedTo} was timed to ${track.name}${lengths.length ? ` (${fmtDuration(lengths[0])})` : ""}.`;
 
   return (
     <div className="flex flex-col gap-4">
@@ -52,6 +58,12 @@ export default function Step3Finalize({
         <SummaryCell label="Receivers" value={summary.receivers} />
         <SummaryCell label="Duration" value={fmtDuration(summary.duration)} />
       </div>
+
+      {conversion?.warnings?.length ? (
+        <div role="alert" className="flex flex-col gap-1 rounded-sm border border-warn/40 bg-warn-bg/60 px-3 py-2 text-xs text-warn-fg">
+          {conversion.warnings.map((w) => <p key={w}>{w}</p>)}
+        </div>
+      ) : null}
 
       <Field label="Show name">
         <input
@@ -102,9 +114,9 @@ export default function Step3Finalize({
       <Field
         label="Audio"
         htmlFor="import-audio"
-        hint={track ? `This draft was timed to ${track.name}${track.duration_s ? ` (${fmtDuration(track.duration_s)})` : ""}.` : "Optional. You can also add it later in the Editor."}
+        hint={trackHint}
         error={audioMismatch
-          ? `This file is ${fmtDuration(audio.durationSec)} long, but the draft was timed to a ${fmtDuration(track.duration_s)} track.`
+          ? `This file is ${fmtDuration(audio.durationSec)} long, but the ${timedTo} was timed to a ${fmtDuration(lengths[0])} track.`
           : null}
       >
         <div className="flex items-center gap-3 min-w-0">

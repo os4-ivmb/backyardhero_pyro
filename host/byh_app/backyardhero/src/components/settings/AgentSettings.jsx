@@ -216,7 +216,7 @@ export default function AgentSettings() {
         dismissOnBackdrop={!busy && step !== "setup"} dismissOnEscape={!busy}>
         {step === "choose" && <div className="space-y-2">{Object.entries(clients).map(([client, label]) => (
           <button key={client} type="button" className="flex w-full items-center gap-3 rounded-md border border-border p-3 text-left text-fg-primary hover:bg-surface-3"
-            onClick={() => show("edit", null, { draft: { client, name: label, scopes: ["inventory", "shows", "drafts", "changes", "dmx"] } })}>
+            onClick={() => show("edit", null, { draft: { client, name: label, scopes: ["inventory", "shows", "drafts", "showEdits", "changes", "dmx"] } })}>
             <AgentIcon client={client} /><span className="min-w-0 flex-1">{label}</span><MdChevronRight aria-hidden className="size-5 shrink-0" />
           </button>
         ))}</div>}

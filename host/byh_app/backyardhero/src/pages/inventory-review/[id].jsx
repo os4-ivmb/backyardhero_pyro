@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from "react";
 import Head from "next/head";
-import { FiBox, FiCheck, FiLayers, FiPackage, FiSliders } from "react-icons/fi";
+import { FiBox, FiCheck, FiLayers, FiPackage, FiSliders, FiZap } from "react-icons/fi";
 import { Badge, Button, cn } from "@/design";
 import McpDmxReview from "@/components/inventory/McpDmxReview";
 import McpPackReview from "@/components/inventory/McpPackReview";
+import McpShowEditReview from "@/components/inventory/McpShowEditReview";
 import McpPieceReview, { PieceVideo, pieceSaveLabel } from "@/components/inventory/McpPieceReview";
 import McpStockReview from "@/components/inventory/McpStockReview";
 import McpVisualReview from "@/components/inventory/McpVisualReview";
@@ -22,6 +23,7 @@ const kinds = {
   piece_propose: [FiBox, "Inventory piece", "Compare the 3D preview with the product video and check the timing and colors before saving."],
   stock_propose: [FiPackage, "Counts and costs", "Check the case quantities and prices against your order. Unit cost is averaged with the stock you already have. Lines with a warning start unselected."],
   visual_propose: [FiBox, "3D visuals", "Check each preview before saving. Stock, shot timing profiles and shows stay unchanged."],
+  show_edit_propose: [FiZap, "Show changes", "Check every cue and rack below. Nothing changes until you save. Audio, lights and map positions of other receivers stay as they are."],
   visual_preview: [FiBox, "3D preview", "Explore the visual and export a copy. This preview cannot change inventory."],
 };
 
@@ -144,14 +146,15 @@ function Review({ id }) {
   const indices = selected.length || stock ? selected : [index];
   const saveLabel = stock ? "Save changes (" + selected.length + ")" : selected.length ? "Save selected (" + selected.length + ")" :
     kind === "piece_propose" ? pieceSaveLabel(item) :
-    kind === "dmx_propose" ? "Save device type" : kind === "shell_pack_propose" ? "Save pack" : "Save visual";
+    kind === "dmx_propose" ? "Save device type" : kind === "shell_pack_propose" ? "Save pack" : kind === "show_edit_propose" ? "Save show" : "Save visual";
+  const show = kind === "show_edit_propose";
 
   return (
     <main className="mx-auto max-w-6xl space-y-5 px-4 py-6 sm:px-7 sm:py-10">
       <header className="flex items-start gap-4">
         <span className="hidden rounded-lg border border-border bg-surface-2 p-3 text-accent sm:block"><Icon size={24} /></span>
         <div>
-          <p className="text-xs font-semibold uppercase tracking-widest text-fg-secondary">Backyard Hero · Inventory review</p>
+          <p className="text-xs font-semibold uppercase tracking-widest text-fg-secondary">Backyard Hero · {show ? "Show" : "Inventory"} review</p>
           <h1 className="mt-1 text-2xl font-semibold">{title}</h1>
           <p className="mt-1 text-sm text-fg-secondary">{hint}</p>
         </div>
@@ -190,8 +193,11 @@ function Review({ id }) {
             kind === "shell_pack_propose" ? <Pack {...{ item, busy, submit }} onDirtyChange={setDirty} /> :
             kind === "piece_propose" ? <McpPieceReview key={index} {...item} /> :
             <McpVisualReview key={index} {...item} />)}
-          {item.status === "applied" && <p role="status" className="text-sm text-ok-fg">Saved in inventory · ID {item.record_id}</p>}
-          {item.status === "declined" && <p role="status">Declined. Inventory is unchanged.</p>}
+          {item.show_edit && <McpShowEditReview show_edit={item.show_edit} />}
+          {item.status === "applied" && <p role="status" className="text-sm text-ok-fg">{show ? "Saved to the show." : "Saved in inventory · ID " + item.record_id}</p>}
+          {item.can_undo && <Button disabled={busy} onClick={() => submit({ action: "undo", indices: [index] })}>Undo</Button>}
+          {item.status === "undone" && <p role="status">Undone. The show is back to how it was.</p>}
+          {item.status === "declined" && <p role="status">Declined. {show ? "The show" : "Inventory"} is unchanged.</p>}
           {item.status === "stale" && <p role="alert">The original record changed. Ask the agent for a new proposal.</p>}
         </article>}
       </div>

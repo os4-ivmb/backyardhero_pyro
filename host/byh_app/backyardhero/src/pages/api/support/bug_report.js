@@ -5,7 +5,8 @@ import { collectDiagnostics } from '@/util/diagnostics';
 
 // In-app support ticket intake.
 //
-// The browser modal POSTs the operator-entered fields (+ the staged show id).
+// The browser modal POSTs the operator-entered fields (+ the staged show id
+// and the settings that only live in the browser).
 // This route gathers the full local diagnostics snapshot, signs the payload
 // with the shared secret baked into the installer (BYH_BUGREPORT_SECRET), and
 // forwards it to the cloud gateway's public /api/app-reports endpoint. The
@@ -56,7 +57,7 @@ export default async function handler(req, res) {
 
   let collected;
   try {
-    collected = await collectDiagnostics({ stagedShowId, req });
+    collected = await collectDiagnostics({ stagedShowId, browserSettings: body.browser_settings, req });
   } catch (err) {
     console.error('[support] diagnostics collection failed:', err);
     // Still let the report through with an error marker rather than blocking

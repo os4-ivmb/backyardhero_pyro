@@ -6,6 +6,7 @@
 // All methods are async to match the repository contract (the Supabase
 // adapter is genuinely async); they just resolve the synchronous result.
 
+import { editedVersions } from "@/data/sqlite/showEdits";
 import { isManualSequenceShow } from '@/util/showConfig';
 import { computeShowStats } from '@/util/showStats';
 import { inventoryUsageRows } from '@/util/showInventoryUsage';
@@ -47,12 +48,13 @@ export function createSqliteRepo(/* ctx */) {
         const db = getDb();
         const inventory = Object.fromEntries(db.prepare('SELECT id,type FROM inventory').all()
           .map(row => [row.id, row]));
-        const rows = db.prepare(`SELECT id,name,duration,created_at,archived_at,show_config,
+        const edited = editedVersions(db);
+        const rows = db.prepare(`SELECT id,name,duration,version,created_at,archived_at,show_config,
           audio_file IS NOT NULL AS hasAudio,display_payload FROM Show`).iterate();
         return Array.from(rows, row => {
           const stats = computeShowStats(row, inventory);
           const { display_payload, show_config, ...summary } = row;
-          return { ...summary, stats, summary: true,
+          return { ...summary, stats, summary: true, ...(edited.has(row.id) && { edited_version: edited.get(row.id) }),
             manual: isManualSequenceShow(row), imported: display_payload.includes('"importSource":') };
         });
       },

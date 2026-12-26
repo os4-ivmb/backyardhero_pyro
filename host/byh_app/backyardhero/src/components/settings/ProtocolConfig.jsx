@@ -103,7 +103,7 @@ export default function ProtocolConfig() {
       <Field
         label="Show end grace period"
         htmlFor="show-end-grace"
-        hint="Extra time the show is held as running after the last cue's duration ends. Keeps audio playback and the timeline alive through song tails and finale effects. Receivers still finish on their own. Default 5s."
+        hint="Extra time the show is held as running after the last cue's duration ends, for finale effects. A show always runs until its music ends, even if that is later. Receivers still finish on their own. Default 5s."
       >
         <div className="relative w-32">
           <input

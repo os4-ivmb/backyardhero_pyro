@@ -25,6 +25,7 @@ import {
 import { getHostInfo } from '@/util/host';
 import { getRepo } from '@/data';
 import { readMergedSystemConfigSync } from '@/util/systemcfg';
+import { buildSettingsSnapshot, redactShow, redactSystemConfig } from '@/util/settingsSnapshot';
 
 // Supervisor service logs (see desktop/src/supervisor.js) + the daemon error
 // log written by pc_daemon.py. We grab the tail of each one.
@@ -156,15 +157,39 @@ function buildReceivers(dbReceivers, stateReceivers, receiverTimeoutMs) {
   return Array.from(byId.values());
 }
 
+// Everything in the Settings menu that is safe to send. Each source is read on
+// its own, so one that fails leaves its section empty instead of losing the rest.
+async function collectSettings({ systemConfig, daemonState, receivers, browser }) {
+  const attempt = async (read) => {
+    try { return await read(); } catch { return null; }
+  };
+  const accessPoint = readJsonSafe(path.join(DATA_DIR, 'byh_ap_current.json'));
+  const preferences = readJsonSafe(path.join(DATA_DIR, 'host_preferences.json'));
+  return buildSettingsSnapshot({
+    systemConfig,
+    daemonState,
+    receivers,
+    browser,
+    preferences: preferences.value?.settings,
+    accessPoint: accessPoint.value,
+    cloudAccount: await attempt(async () => (await import('@/util/cloudSync/state')).getAccount()),
+    agents: await attempt(async () => {
+      const { accessEnabled, registry } = await import('@/util/agent/registry');
+      return accessEnabled() ? registry().manage({ action: 'list' }) : null;
+    }),
+  });
+}
+
 /**
  * Assemble the full diagnostics + logs payload for a support ticket.
  *
  * @param {object} opts
  * @param {number|string|null} opts.stagedShowId  Show id the operator currently
  *        has staged in the UI (from useAppStore). Its full DB row is dumped.
+ * @param {object} opts.browserSettings  Settings kept in the reporter's browser.
  * @param {object} req  The API request (passed through to getRepo).
  */
-export async function collectDiagnostics({ stagedShowId = null, req } = {}) {
+export async function collectDiagnostics({ stagedShowId = null, browserSettings = null, req } = {}) {
   const host = (() => {
     try { return getHostInfo(); } catch { return {}; }
   })();
@@ -195,12 +220,7 @@ export async function collectDiagnostics({ stagedShowId = null, req } = {}) {
   const findShow = (id) => {
     if (id == null) return null;
     const row = showList.find((s) => String(s.id) === String(id)) || null;
-    if (!row) return null;
-    // authorization_code is the show's launch code -- a plaintext password.
-    // Never ship it in a diagnostics dump.
-    return row.authorization_code !== undefined
-      ? { ...row, authorization_code: 'REDACTED' }
-      : row;
+    return row ? redactShow(row) : null;
   };
   const stagedShow = findShow(stagedShowId);
   const loadedShowId = daemonState?.loaded_show_id ?? null;
@@ -209,6 +229,14 @@ export async function collectDiagnostics({ stagedShowId = null, req } = {}) {
   // --- system config (merged base + user overrides) ------------------------
   let systemConfig = null;
   try { systemConfig = readMergedSystemConfigSync(); } catch (e) { systemConfig = { error: e?.message }; }
+
+  // --- settings menu --------------------------------------------------------
+  let settings;
+  try {
+    settings = await collectSettings({
+      systemConfig, daemonState, receivers: dbReceivers, browser: browserSettings,
+    });
+  } catch (e) { settings = { error: e?.message }; }
 
   // --- other state files ---------------------------------------------------
   const showStateMarker = readTextSafe(path.join(DATA_DIR, 'byh_show_state'));
@@ -256,6 +284,7 @@ export async function collectDiagnostics({ stagedShowId = null, req } = {}) {
       device_is_armed: daemonState?.device_is_armed ?? null,
       active_protocol: daemonState?.active_protocol ?? null,
     },
+    settings,
     receivers,
     show: {
       staged_show_id: stagedShowId ?? null,
@@ -275,7 +304,7 @@ export async function collectDiagnostics({ stagedShowId = null, req } = {}) {
       fw_firing: fwFiring.ok ? fwFiring.value : (fwFiring.missing ? null : { error: fwFiring.error }),
       pending_daemon_commands: pendingCommands,
     },
-    system_config: systemConfig,
+    system_config: redactSystemConfig(systemConfig),
   };
 
   return {

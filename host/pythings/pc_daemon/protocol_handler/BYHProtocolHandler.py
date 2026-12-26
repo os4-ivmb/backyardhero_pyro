@@ -20,6 +20,7 @@ from .CommandWindow import (
 from .firmware_confirmation import report
 from .DongleFlashDriver import DongleFlashDriver
 from .beat_flash import beat_flash_plan
+from .soundtrack import soundtrack_end_s
 from .cue_control import ControlError, CueControl
 from .dmx_control import DmxControl, DmxError
 from .sync_test import SyncTest
@@ -325,6 +326,8 @@ class BYHProtocolHandler:
         # Beat sync flash schedule for the loaded show (beat_flash_plan), or
         # None. Sent alongside every SHOW_START.
         self.beat_flash = None
+        # Show time at which the loaded show's music is over, 0 = no music.
+        self.soundtrack_end_s = 0.0
         # stop_all() bookkeeping. _stop_generation is bumped by every
         # stop_all() and by anything that must cancel pending repeat passes
         # (a new load or show start), so a stale repeat thread exits instead
@@ -2837,6 +2840,7 @@ class BYHProtocolHandler:
         self.async_load_targets = {}
         self.show_id=0
         self.beat_flash = None
+        self.soundtrack_end_s = 0.0
         self.load_waiting = False
         self.show_loaded = False
         self.dmx.clear_show()
@@ -3129,6 +3133,15 @@ class BYHProtocolHandler:
                   f"{self.beat_flash['first_ms']}ms, every {self.beat_flash['interval_ms']}ms")
         return self.beat_flash
 
+    def set_soundtrack(self, audio_file_raw):
+        """Note when the loaded show's music ends (0 = no music)."""
+        try:
+            self.soundtrack_end_s = soundtrack_end_s(audio_file_raw)
+        except Exception as e:
+            # Never let the music's length block a show load.
+            print(f"Soundtrack: could not read the show's audio: {e}")
+            self.soundtrack_end_s = 0.0
+
     def beat_flash_supported(self):
         caps = int(getattr(self.parent, 'dongle_caps', 0) or 0)
         return bool(caps & DONGLE_CAP_BEAT_FLASH)
@@ -3390,13 +3403,16 @@ class BYHProtocolHandler:
             grace_seconds = max(0.0, float(self.config.get('show_end_grace_seconds', 0) or 0))
         except (TypeError, ValueError):
             grace_seconds = 0.0
-        show_end = content_end + grace_seconds
+        # The music counts too, or it is cut off when it outlasts the cues.
+        # A pause moves this end along with the cues; the music itself plays on.
+        show_end = max(content_end + grace_seconds, self.soundtrack_end_s)
         test_end = self.sync_test.end_seconds()
         if test_end is not None:
             show_end = test_end
         print(
             f"Last cue fired. Holding show live until content end "
-            f"{content_end:.2f}s + grace {grace_seconds:.2f}s = {show_end:.2f}s"
+            f"{content_end:.2f}s + grace {grace_seconds:.2f}s, "
+            f"music end {self.soundtrack_end_s:.2f}s: {show_end:.2f}s"
         )
 
         while (time.monotonic() - start_time_monotonic) < (show_end + pause_offset):

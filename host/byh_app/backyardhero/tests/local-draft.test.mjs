@@ -21,6 +21,13 @@ test('local drafts exclude codes and survive completion of an older save', () =>
   assert.equal(recoverDraft(show).authorization_code, 'server');
   assert.equal(recoverDraft({ ...show, created_at: 'yesterday' }), undefined);
   assert.equal(rememberDraft({ ...show, id: 'cloud-id' }, edit('cloud')), undefined);
+  let asked;
+  window.confirm = message => { asked = message; return true; };
+  rememberDraft({ ...show, version: '3.0' }, edit('old'));
+  recoverDraft({ ...show, version: '4' });
+  assert.doesNotMatch(asked, /changed after/);
+  recoverDraft({ ...show, version: '5' }); // An approved agent edit skips a version.
+  assert.match(asked, /changed after these edits/);
   window.confirm = () => false;
   assert.equal(recoverDraft(show), undefined);
   assert.equal(storage.size, 0);

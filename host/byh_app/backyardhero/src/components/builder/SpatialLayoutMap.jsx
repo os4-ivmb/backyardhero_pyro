@@ -1,4 +1,3 @@
-import { cueNumber } from "@/util/control";
 import React, {
   useCallback,
   useEffect,
@@ -15,7 +14,8 @@ import {
 import useAppStore from "@/store/useAppStore";
 import { Button, IconButton, cn } from "@/design";
 import { AUDIENCE_KEY, offsetFrom, pointAt, validPoint } from "@/util/simulation/audience";
-import { lightReceivers } from "@/util/simulation/lights";
+import { layoutCounts, layoutView, META_KEY, moveLayout, seedPositions } from "@/util/layoutMap";
+import { isDmxEntry } from "@/util/dmx";
 import AddressSearch from "./AddressSearch";
 
 // NFPA-1123 / Display Fireworks Operator's Handbook rule of thumb:
@@ -73,7 +73,7 @@ const SatelliteMap = dynamic(() => import("./SatelliteMap"), {
 
 // `receiverLocations` shape (per-show, persisted in shows.receiver_locations):
 //   {
-//     "_meta":  { lat, lng, zoom, address? },   // map view + display name
+//     "_meta":  { lat, lng, zoom, address?, unmapped? },  // map view + display name
 //     "_audience": { lat, lng },                 // optional, see audience.js
 //     "RX001":  { lat, lng },                    // per-receiver position
 //     "RX002":  { lat, lng },
@@ -84,38 +84,8 @@ const SatelliteMap = dynamic(() => import("./SatelliteMap"), {
 // reopens a saved show we want the satellite map to land on the same
 // spot at the same zoom they were working at last time. Per-receiver
 // entries are anchored to real-world coords -- panning / zooming the
-// map doesn't move them, just like real racks on the ground.
-
-const META_KEY = "_meta";
-
-function getMeta(receiverLocations) {
-  return receiverLocations?.[META_KEY] || null;
-}
-
-// Spread receivers around the given center on a small grid so they're
-// visible immediately. ~30m radius per ring step is a sensible default
-// for backyard-show distances; the operator drags them onto the actual
-// rack positions afterwards.
-function seedPositionsAround(center, receiverKeys) {
-  if (!center || !Array.isArray(receiverKeys) || receiverKeys.length === 0) {
-    return {};
-  }
-  // ~1e-4 deg ≈ 11m at the equator. Good enough for a starting layout.
-  const step = 0.0003;
-  const cols = Math.ceil(Math.sqrt(receiverKeys.length));
-  const out = {};
-  receiverKeys.forEach((k, i) => {
-    const r = Math.floor(i / cols) - Math.floor(cols / 2);
-    const c = (i % cols) - Math.floor(cols / 2);
-    out[k] = {
-      lat: center.lat + r * step,
-      lng:
-        center.lng +
-        (c * step) / Math.max(0.1, Math.cos((center.lat * Math.PI) / 180)),
-    };
-  });
-  return out;
-}
+// map doesn't move them, just like real racks on the ground. A show without a
+// location uses a blank grid instead (`unmapped`, see util/layoutMap.js).
 
 // Lay receivers out across the visible map bounds so they all land
 // inside the current viewport regardless of zoom level. Used by the
@@ -196,121 +166,67 @@ const SpatialLayoutMap = ({
     );
   }, [showSafetyRings]);
 
-  // Receivers that actually have items assigned — we don't litter the
-  // map with cards for empty receivers.
   const lights = useMemo(
-    () => new Map(lightReceivers(showReceivers).map((e) => [String(e.id), e.fixtures.length])),
+    () => new Set((showReceivers || []).filter(isDmxEntry).map((e) => String(e.id))),
     [showReceivers]
   );
-  const activeReceivers = useMemo(() => {
-    const keys = Object.keys(receivers || {}).filter((k) => !lights.has(k));
-    return [...keys.filter((receiverKey) => {
-      const receiver = receivers[receiverKey];
-      if (!receiver || !receiver.cues) return false;
-      return items.some((item) =>
-        Object.entries(receiver.cues).some(
-          ([zone, targets]) =>
-            item.zone === zone && targets.includes(cueNumber(item))
-        )
-      );
-    }), ...lights.keys()];
-  }, [receivers, items, lights]);
+  // Assigned items per receiver, shown as the badge on its pin.
+  const itemCounts = useMemo(
+    () => layoutCounts(receivers, showReceivers, items),
+    [receivers, showReceivers, items]
+  );
+  const activeReceivers = useMemo(() => [...itemCounts.keys()], [itemCounts]);
 
-  // Per-receiver assigned-item count (shown as the red badge on each pin), or
-  // how many lights it runs.
-  const itemCounts = useMemo(() => {
-    const out = {};
-    for (const k of activeReceivers) {
-      if (lights.has(k)) {
-        out[k] = lights.get(k);
-        continue;
-      }
-      const receiver = receivers[k];
-      out[k] = items.filter((item) =>
-        Object.entries(receiver.cues || {}).some(
-          ([zone, targets]) =>
-            item.zone === zone && targets.includes(cueNumber(item))
-        )
-      ).length;
-    }
-    return out;
-  }, [activeReceivers, receivers, items, lights]);
+  // The show's saved view, then the default location from Settings, then a
+  // blank grid. Wait for the settings before settling on the grid.
+  const ready = Object.keys(systemConfig || {}).length > 0 || !!receiverLocations?.[META_KEY];
+  const { lat: viewLat, lng: viewLng, zoom, blank } = useMemo(
+    () => layoutView(receiverLocations, defaultLocation),
+    [receiverLocations, defaultLocation]
+  );
+  const center = useMemo(() => ({ lat: viewLat, lng: viewLng }), [viewLat, viewLng]);
 
-  // Resolve the current map center/zoom. Preference order:
-  //   1. Per-show meta the operator has already picked.
-  //   2. Fleet-wide default location from systemcfg.json.
-  //   3. null -- the SatelliteMap shows a neutral world view and asks
-  //      the operator to set a location.
-  const center = useMemo(() => {
-    const meta = getMeta(receiverLocations);
-    if (meta && Number.isFinite(meta.lat) && Number.isFinite(meta.lng)) {
-      return { lat: meta.lat, lng: meta.lng };
-    }
-    if (
-      defaultLocation &&
-      Number.isFinite(defaultLocation.lat) &&
-      Number.isFinite(defaultLocation.lng)
-    ) {
-      return { lat: defaultLocation.lat, lng: defaultLocation.lng };
-    }
-    return null;
-  }, [receiverLocations, defaultLocation]);
-
-  const zoom = useMemo(() => {
-    const meta = getMeta(receiverLocations);
-    if (meta && Number.isFinite(meta.zoom)) return meta.zoom;
-    if (defaultLocation && Number.isFinite(defaultLocation.zoom)) {
-      return defaultLocation.zoom;
-    }
-    return 18;
-  }, [receiverLocations, defaultLocation]);
+  // Save the view with the first position on a map that has none, so the pins
+  // are never left without the place they belong to.
+  const withView = useCallback(
+    (prev) => validPoint(prev?.[META_KEY]) || validPoint(defaultLocation) ? prev || {} : {
+      ...prev, [META_KEY]: { ...center, zoom, ...(blank && { unmapped: true }) },
+    },
+    [defaultLocation, center, zoom, blank]
+  );
 
   const addressLabel = useMemo(() => {
-    const meta = getMeta(receiverLocations);
+    const meta = receiverLocations?.[META_KEY];
     if (meta?.address) return meta.address;
+    if (blank) return "";
     if (defaultLocation?.address) return defaultLocation.address;
     return "";
-  }, [receiverLocations, defaultLocation]);
+  }, [receiverLocations, defaultLocation, blank]);
 
-  // Auto-seed: if we have a center but the map has receivers without
-  // positions yet, drop them on a small grid around the center so
-  // they're immediately visible & draggable. Runs only when the set of
-  // unpositioned receivers changes; respects what the operator has
-  // already placed.
-  const seededRef = useRef(false);
+  // Drop receivers without a position on a small grid around the center so
+  // they're immediately visible and draggable. Leaves placed ones alone.
   useEffect(() => {
-    if (!center) return;
-    if (!Array.isArray(activeReceivers) || activeReceivers.length === 0) return;
-    const missing = activeReceivers.filter(
-      (k) =>
-        !receiverLocations?.[k] ||
-        !Number.isFinite(receiverLocations[k].lat) ||
-        !Number.isFinite(receiverLocations[k].lng)
-    );
-    if (missing.length === 0) {
-      seededRef.current = true;
-      return;
-    }
-    const seed = seedPositionsAround(center, missing);
-    setReceiverLocations((prev) => ({
-      ...(prev || {}),
-      ...seed,
-    }));
-    seededRef.current = true;
+    if (!ready) return;
+    const missing = activeReceivers.filter((k) => !validPoint(receiverLocations?.[k]));
+    if (missing.length === 0) return;
+    const taken = [...activeReceivers, AUDIENCE_KEY]
+      .map((k) => receiverLocations?.[k]).filter(validPoint);
+    const seed = seedPositions(center, missing, taken);
+    setReceiverLocations((prev) => ({ ...withView(prev), ...seed }));
     // Intentionally not depending on receiverLocations to avoid an
     // infinite loop -- we only react to changes in the set of receivers
     // or the resolved center.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeReceivers, center?.lat, center?.lng]);
+  }, [activeReceivers, ready, center]);
 
   const handleMarkerDragEnd = useCallback(
     (receiverKey, latlng) => {
       setReceiverLocations((prev) => ({
-        ...(prev || {}),
+        ...withView(prev),
         [receiverKey]: { lat: latlng.lat, lng: latlng.lng },
       }));
     },
-    [setReceiverLocations]
+    [setReceiverLocations, withView]
   );
 
   const handleMoveEnd = useCallback(
@@ -328,30 +244,32 @@ const SpatialLayoutMap = ({
         }
         return {
           ...(prev || {}),
-          [META_KEY]: { ...meta, lat, lng, zoom: z },
+          [META_KEY]: { ...meta, lat, lng, zoom: z, ...(blank && { unmapped: true }) },
         };
       });
     },
-    [setReceiverLocations]
+    [setReceiverLocations, blank]
   );
 
   const handleAddressPick = useCallback(
     ({ lat, lng, display }) => {
       setReceiverLocations((prev) => {
-        const meta = prev?.[META_KEY] || {};
+        const { unmapped, ...meta } = prev?.[META_KEY] || {};
         return {
-          ...(prev || {}),
+          // Take a layout from the blank grid along to its first real place.
+          ...(blank ? moveLayout(prev, { lat, lng }) : prev),
           [META_KEY]: {
             ...meta,
             lat,
             lng,
-            zoom: meta.zoom ?? 18,
+            // The grid zooms in further than there is imagery.
+            zoom: Math.min(meta.zoom ?? 18, blank ? 19 : Infinity),
             address: display ?? meta.address ?? "",
           },
         };
       });
     },
-    [setReceiverLocations]
+    [setReceiverLocations, blank]
   );
 
   const useDefaultLocation = useCallback(() => {
@@ -368,8 +286,8 @@ const SpatialLayoutMap = ({
     : null;
 
   const moveAudience = useCallback(
-    (point) => setReceiverLocations((prev) => ({ ...(prev || {}), [AUDIENCE_KEY]: point })),
-    [setReceiverLocations]
+    (point) => setReceiverLocations((prev) => ({ ...withView(prev), [AUDIENCE_KEY]: point })),
+    [setReceiverLocations, withView]
   );
 
   // Held imperatively (not in state) so reading bounds on click doesn't
@@ -400,10 +318,10 @@ const SpatialLayoutMap = ({
       placed[AUDIENCE_KEY] = { lat: bounds.getSouth() + height * 0.08, lng: c.lng };
     }
     setReceiverLocations((prev) => ({
-      ...(prev || {}),
+      ...withView(prev),
       ...placed,
     }));
-  }, [activeReceivers, audience, setReceiverLocations]);
+  }, [activeReceivers, audience, setReceiverLocations, withView]);
 
   // Markers fed into the leaflet wrapper. Filtered to the set of
   // receivers with an actual position so we don't render stale meta
@@ -413,7 +331,7 @@ const SpatialLayoutMap = ({
       .map((k) => ({
         key: k,
         label: k,
-        badge: itemCounts[k] || 0,
+        badge: itemCounts.get(k) || null,
         rings: !lights.has(k),
         position: receiverLocations?.[k] || null,
       }))
@@ -576,7 +494,7 @@ const SpatialLayoutMap = ({
             Use default
           </Button>
         ) : null}
-        {center && !audience ? (
+        {ready && !audience ? (
           <Button
             leading={<MdGroups />}
             onClick={placeAudience}
@@ -585,11 +503,11 @@ const SpatialLayoutMap = ({
             Place audience
           </Button>
         ) : null}
-        {center && activeReceivers.length > 0 ? (
+        {ready && activeReceivers.length > 0 ? (
           <Button
             leading={<MdGridView />}
             onClick={centerZonesInWindow}
-            title="Move every receiver onto a grid inside the current map view"
+            title="Move every receiver onto a grid inside the current view"
           >
             Arrange in view
           </Button>
@@ -602,19 +520,16 @@ const SpatialLayoutMap = ({
       </div>
 
       <div className="flex flex-1 min-h-0 gap-2">
-        {!center ? (
-          <div className="w-full h-full bg-surface-inset rounded-md flex flex-col items-center justify-center text-center px-6 gap-2">
-            <p className="text-sm text-fg-secondary">No location set yet.</p>
-            <p className="text-xs text-fg-muted max-w-md">
-              Use the search above to find your show site, or set a default
-              location under <strong>Settings → Show config</strong> so future
-              shows open here automatically.
-            </p>
+        {!ready ? (
+          <div className="w-full h-full bg-surface-inset rounded-md flex items-center justify-center text-fg-muted text-sm">
+            Loading map…
           </div>
         ) : (
           <>
             <div className="relative flex-1 min-w-0">
               <SatelliteMap
+                key={blank ? "blank" : "map"}
+                blank={blank}
                 height="100%"
                 center={center}
                 zoom={zoom}
@@ -674,9 +589,11 @@ const SpatialLayoutMap = ({
               <div className="absolute bottom-2 left-2 z-10 flex max-w-[70%] items-center gap-2 rounded-md bg-surface-base/85 px-2 py-1 text-xs text-fg-secondary print:hidden">
                 <span>
                   {activeReceivers.length === 0
-                    ? "Receivers appear here once they have cues or lights."
+                    ? "Add receivers to the show to place them here."
                     : nearest
                     ? `Receivers face the audience. The closest is ${nearest.label}, ${Math.round(nearest.ft)} ft away.`
+                    : blank
+                    ? "Drag receivers to their rack positions. Search for an address to see them on a map."
                     : "Drag receivers to their rack positions."}
                 </span>
                 {audience ? (

@@ -10,6 +10,7 @@ import { proposeShellPack } from "./shellPack.js";
 import { proposeStock } from "./stock.js";
 import { proposeVisual } from "./visual.js";
 import { describeItem, revision } from "./read.js";
+import { editSummary, proposeShowEdit } from "../shows/edit.js";
 
 const target = ({ shell_number, segment_id, block_index }) => ({ shell_number, segment_id, block_index });
 const stale = "The original record changed. Request a new proposal.";
@@ -18,6 +19,7 @@ const equal = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLo
 function plan(store, kind, requests) {
   const [first] = requests;
   if (kind === "dmx_propose") return proposeDmx(store.types(), first);
+  if (kind === "show_edit_propose") return proposeShowEdit(store, first);
   const before = first.id ? store.item(first.id) : null;
   if (first.id && !before) throw new Error("Inventory item not found.");
   if (kind === "shell_pack_propose" || kind === "piece_propose") {
@@ -133,8 +135,12 @@ function agentGuidance(kind, result, request) {
 }
 
 function inspect(store, kind, entry, local) {
-  const { status, requests, label, record_id } = entry;
-  if (!requests) return { label, status, record_id };
+  const { status, requests, label, record_id, edit_id, saved } = entry;
+  if (!requests) {
+    // Undo puts back the whole show, so offer it only while nothing else changed.
+    const undo = local && edit_id && status === "applied" && revision(store.show(record_id)) === saved;
+    return { label, status, record_id, ...(undo && { can_undo: true }) };
+  }
   let result;
   try {
     result = plan(store, kind, requests);
@@ -142,7 +148,7 @@ function inspect(store, kind, entry, local) {
   } catch {
     return { label, status: "stale" };
   }
-  const { before, after, warnings, blockers, unresolved, evidence, targets, effect, video, shot_profile, stock } = result;
+  const { before, after, warnings, blockers, unresolved, evidence, targets, effect, video, shot_profile, stock, show_edit } = result;
   const pack = kind === "shell_pack_propose";
   const project = kind === "dmx_propose" ? deviceView : itemView;
   const guidance = local ? [] : agentGuidance(kind, result, requests[0]);
@@ -154,8 +160,9 @@ function inspect(store, kind, entry, local) {
     ...(shot_profile && { shot_profile: local ? shot_profile :
       { action: shot_profile.action, count: shot_profile.count, end_ms: shot_profile.end_ms } }),
     ...(stock && { stock }),
+    ...(show_edit && (local ? { show_edit } : { show_edit: editSummary(show_edit) })),
     // The stock review shows only counts and costs. Skip up to 50 visuals.
-    ...(local && !stock && { before: project(before), after: project(after), evidence, video }),
+    ...(local && !stock && !show_edit && { before: project(before), after: project(after), evidence, video }),
   };
 }
 
@@ -175,6 +182,7 @@ const shellEdit = z.strictObject({
 });
 const decision = z.discriminatedUnion("action", [
   z.strictObject({ action: z.enum(["apply", "decline"]), revision: reviewVersion, indices }),
+  z.strictObject({ action: z.literal("undo"), revision: reviewVersion, indices }),
   z.strictObject({ action: z.literal("edit_pack"), revision: reviewVersion, patch: shellEdit }),
   z.strictObject({ action: z.literal("edit_rest"), revision: reviewVersion, mode: z.string(),
     channel: z.int().min(1).max(512), rest: z.int().min(0).max(255) }),
@@ -201,7 +209,7 @@ function revise(kind, entry, edit) {
 
 // Browser-only. No tool is registered for a decision. No client-provided
 // inventory object, SQL, or arbitrary metadata patch is ever accepted.
-export function decideReview(db, id, body) {
+export function decideReview(db, id, body, { showLoaded = () => false } = {}) {
   const parsed = decision.safeParse(body);
   if (!parsed.success) throw new Error("Invalid review action.");
   const edit = parsed.data;
@@ -211,6 +219,16 @@ export function decideReview(db, id, body) {
     if (revision(review.entries) !== edit.revision) throw new Error("This review changed. Reload it before continuing.");
     for (const index of new Set(edit.indices ?? [0])) {
       const entry = review.entries[index];
+      if (review.kind === "show_edit_propose" && edit.action !== "decline" && showLoaded()) {
+        throw new Error("A show is loaded. Unload it before changing a saved show.");
+      }
+      if (edit.action === "undo") {
+        if (!inspect(store, review.kind, entry ?? {}, true).can_undo) throw new Error("The show changed after this edit, so it can't be undone here.");
+        store.undoShowEdit(entry.edit_id);
+        changes.add("shows");
+        review.entries[index] = { label: entry.label, status: "undone", record_id: entry.record_id };
+        continue;
+      }
       if (entry?.status !== "pending") throw new Error("Select a pending proposal.");
       if (edit.action === "decline") {
         review.entries[index] = { label: entry.label, status: "declined" };
@@ -221,6 +239,13 @@ export function decideReview(db, id, body) {
       if (!current(entry, result)) throw new Error(stale);
       if (edit.action !== "apply") continue;
       if (result.blockers.length) throw new Error(result.blockers[0]);
+      if (review.kind === "show_edit_propose") {
+        const { show_id } = result.show_edit;
+        const edit_id = store.saveShowEdit(result.before, result.after);
+        changes.add("shows");
+        review.entries[index] = { label: entry.label, status: "applied", record_id: show_id, edit_id, saved: revision(store.show(show_id)) };
+        continue;
+      }
       const record_id = store.apply(review.kind, result);
       changes.add(review.kind === "dmx_propose" ? "dmx" : "inventory");
       if (result.shot_profile) changes.add("profiles");

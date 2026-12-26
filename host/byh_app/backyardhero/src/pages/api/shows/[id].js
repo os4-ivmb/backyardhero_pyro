@@ -1,4 +1,5 @@
 import { getRepo } from "@/data";
+import { caps } from "@/util/profile";
 
 export const config = {
   api: {
@@ -62,6 +63,12 @@ export default async function handler(req, res) {
     }
 
     try {
+      if (caps.db === "sqlite") {
+        const [{ getDb }, { missesEdit }] = await Promise.all([import("@/util/sqldb"), import("@/data/sqlite/showEdits")]);
+        if (missesEdit(getDb(), id, version)) {
+          return res.status(409).json({ error: "An approved agent edit changed this show. The latest version is loading." });
+        }
+      }
       // Convert audioFile object to JSON string for storage
       const audio_file = audioFile ? JSON.stringify(audioFile) : null;
       const result = await repo.shows.update(id, {

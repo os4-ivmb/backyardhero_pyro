@@ -8,8 +8,8 @@ import useAppStore from "@/store/useAppStore";
 
 // In-app support ticket. Collects the same fields as the cloud bug form
 // (severity / description / expected / actual), then the server route attaches
-// a full diagnostics snapshot (versions, receivers, daemon + state files,
-// staged show data, log tails) and forwards it to the cloud gateway. On success
+// a full diagnostics snapshot (versions, settings, receivers, daemon + state
+// files, staged show data, log tails) and forwards it to the cloud gateway. On success
 // we surface the assigned report id (e.g. BHAR-42).
 
 const SEVERITIES = [
@@ -31,6 +31,7 @@ const EMPTY = {
 
 export default function SupportTicketModal({ isOpen, onClose }) {
   const stagedShowId = useAppStore((s) => s.stagedShowId);
+  const simulationDefault = useAppStore((s) => s.simulationDefault);
   const [form, setForm] = useState(EMPTY);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(null);
@@ -57,6 +58,7 @@ export default function SupportTicketModal({ isOpen, onClose }) {
       const res = await axios.post(apiUrl("/api/support/bug_report"), {
         ...form,
         staged_show_id: stagedShowId ?? null,
+        browser_settings: { simulation_previews: simulationDefault },
       });
       setResult(res.data);
     } catch (err) {
@@ -122,8 +124,9 @@ export default function SupportTicketModal({ isOpen, onClose }) {
         <form id="support-ticket-form" onSubmit={submit} className="space-y-4">
           <p className="rounded-sm border border-border bg-surface-inset px-3 py-2 text-xs text-fg-secondary">
             Submitting attaches a diagnostics snapshot — app + base versions,
-            receiver states, daemon/state files, your staged show, and recent log
-            lines — so we can debug without a back-and-forth.
+            receiver states, your settings, daemon/state files, your staged show, and
+            recent log lines — so we can debug without a back-and-forth. Your
+            settings and show are sent without passwords, sign-ins or map locations.
           </p>
 
           <Field label="Title" htmlFor="st-title">

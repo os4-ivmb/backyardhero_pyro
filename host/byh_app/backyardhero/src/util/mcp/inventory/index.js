@@ -12,6 +12,7 @@ import { pieceSchema } from "./piece.js";
 import { YOUTUBE_FALLBACK } from "./video.js";
 import { visualInputSchema, visualSchema } from "./visual.js";
 import { enqueue, reviewSummary } from "./reviews.js";
+import { showContext, showContextSchema, showEditSchema } from "../shows/edit.js";
 
 export const inventorySchemas = {
   dmx_search: dmxSearchSchema,
@@ -22,6 +23,8 @@ export const inventorySchemas = {
   visual_schema: z.strictObject({}),
   visual_preview: visualInputSchema,
   visual_propose: z.strictObject({ changes: z.array(visualInputSchema).min(1).max(50) }),
+  show_edit_context: showContextSchema,
+  show_edit_propose: showEditSchema,
   change_status: z.strictObject({ change_id: z.uuid() }),
 };
 
@@ -58,14 +61,24 @@ const descriptions = {
   visual_propose: "Propose visual-only edits to existing pieces, numbered shells, sections or blocks. Watch the exact product video and follow visual_schema to match timings and colors. " +
     YOUTUBE_FALLBACK + " " +
     "Use piece_propose for a new piece or to sync shot timings to the whole 3D timeline. Visual-only edits preserve stock and shot profiles.",
-  change_status: "Check an inventory review by change_id. Only the user can approve it in BYH.",
+  show_edit_context: "Read a saved show before editing it: cue_ids with times, receivers with free cues, racks with their cells and fuse lines, available fuses with burn rates, and the revision to edit against. Page through cues with next_offset.",
+  show_edit_propose: "Change a saved show in place, for review. Use it when the user wants to swap receivers, replace an item everywhere, move or retime cues, add or remove cues, or build and load racks. " +
+    "Read show_edit_context first and pass its revision. Put everything for one request in one proposal, as short steps in order. Audio, lights and the map stay as they are.\n" +
+    "Times: start_s is when the effect appears. BYH works out when to fire from the item's fuse and lift delays, so a replacement still appears on time.\n" +
+    "Racks: cells are column_row counted from 0, as in \"2_0\". Ask the user for the tube size, rack size and spacing if you don't know them. Pack names usually give the shell size, so never load a shell larger than the tube. " +
+    "Choose shells with inventory_search (types AERIAL_SHELL, colors, query) and inventory_details, then list each shell_number to match the colors and effects asked for. " +
+    "Time between shells on a fuse line is spacing in inches / 12 × burn_s_per_ft. Pick the fuse and spacing that come closest and tell the user the real gap. " +
+    "A typical order is create_rack, place_shells, add_fuse_lines, add_rack_cues.\n" +
+    "Ask which section to use when replacing a piece fired in sections. If a step fails, nothing is queued. Fix it and send all the steps again. " +
+    "Give the user the review link, what changes and every warning. They approve it in BYH and can undo it there.",
+  change_status: "Check a review by change_id. Only the user can approve it in BYH.",
 };
 
 export function inventoryToolDefinitions() {
   return Object.entries(inventorySchemas).map(([name, schema]) => ({
     name, description: descriptions[name],
     inputSchema: z.toJSONSchema(schema, { io: "input" }),
-    annotations: { readOnlyHint: ["dmx_search", "visual_schema", "change_status"].includes(name),
+    annotations: { readOnlyHint: ["dmx_search", "visual_schema", "show_edit_context", "change_status"].includes(name),
       destructiveHint: false, openWorldHint: false },
   }));
 }
@@ -82,6 +95,7 @@ export function inventoryTool(db, name, args, client = "local", scopes) {
     for (const item of result.items) item.revision = revision(byId.get(item.id));
     return result;
   }
+  if (name === "show_edit_context") return showContext(store, input);
   const review = name === "change_status" ? store.read(input.change_id) :
     enqueue(store, client, name, name === "visual_propose" ? input.changes :
       name === "stock_propose" ? input.changes.map(change => ({ ...change, document: input.document })) : [input]);

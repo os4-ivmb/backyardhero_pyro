@@ -2643,6 +2643,8 @@ class FireworkDaemon:
             # track's BPM). Handlers without the feature skip it.
             if hasattr(self.protocol_handler, 'set_beat_flash'):
                 self.protocol_handler.set_beat_flash(row[4], row[5])
+            if hasattr(self.protocol_handler, 'set_soundtrack'):
+                self.protocol_handler.set_soundtrack(row[5])
             extra = {**({"dmx": dmx} if dmx else {}), **({"controls": controls} if controls else {})}
             if(self.protocol_handler.load_show(firing_array, show_id, show_receivers=show_receivers, **extra)):
                 print(f"Show ID {show_id} loaded and processed.")

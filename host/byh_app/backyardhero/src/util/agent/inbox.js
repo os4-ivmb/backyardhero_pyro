@@ -7,6 +7,7 @@ export const reviewLabels = {
   stock_propose: "Counts and costs",
   dmx_propose: "DMX device type",
   visual_propose: "3D visuals",
+  show_edit_propose: "Show changes",
 };
 
 // An inventory batch has a single link but may require several decisions.

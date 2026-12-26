@@ -1,5 +1,5 @@
 import { Preview, usePreviewScene, usePreviewClock } from "@/components/simulation/Simulation";
-import { rememberDraft, forgetDraft, recoverDraft } from "@/util/localDraft.mjs";
+import { rememberDraft, forgetDraft, recoverDraft, discardDraft } from "@/util/localDraft.mjs";
 import React, { useEffect, useState, useRef, useMemo } from "react";
 import axios from "axios";
 import {
@@ -275,7 +275,9 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
     setZone(editItem.zone ?? null);
     setTarget(editItem.target ?? null);
     setMetaLabel(editItem.name ?? "");
-    setMetaDelaySec(Number(editItem.metaDelaySec) || 0);
+    // A generic cue has no item delays: its whole delay is this field. An
+    // imported one keeps the time it has to be lit there.
+    setMetaDelaySec(Number(type === "GENERIC" ? editItem.delay : editItem.metaDelaySec) || 0);
     setSegmentId(editItem.segmentId ?? "");
     setMetaDuration(type === "GENERIC" ? Number(editItem.duration) || 5 : 5);
     const m = Number(editItem.multiple) || 1;
@@ -818,6 +820,8 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
       onChooseOther?.(newType);
       return;
     }
+    // A generic cue's delay is its whole lead. An item brings its own.
+    if (isEdit && selectedType === "GENERIC" && newType !== "GENERIC") setMetaDelaySec(0);
     setSelectedType(newType);
     setSelectedItem(null);
     setFireMultiple(false);
@@ -4134,7 +4138,9 @@ const ShowBuilder = (props) => {
   const lastHydratedIdRef = useRef(undefined);
 
   useEffect(() => {
-    const sid = stagedShow?.id ?? null;
+    // An approved agent edit replaces the open show under the same id.
+    const sid = stagedShow?.id == null ? null : `${stagedShow.id}:${stagedShow.reloaded ?? ""}`;
+    const replaced = sid && String(lastHydratedIdRef.current).startsWith(`${stagedShow.id}:`);
     if (lastHydratedIdRef.current === sid) {
       // Same show as last hydration (or both null) -- the editor's
       // local state is the source of truth, don't clobber it.
@@ -4151,6 +4157,10 @@ const ShowBuilder = (props) => {
     clearSelection();
 
     setSaveStatus("idle");
+    if (replaced) {
+      discardDraft(stagedShow);
+      showToast("Show updated from your review", "ok");
+    }
     const recovered = recoverDraft(stagedShow);
     if (recovered) {
       dirtyRef.current = true;
@@ -5088,6 +5098,13 @@ const ShowBuilder = (props) => {
       let savedId;
       if (showMetadata.id) {
         const result = await updateShow(showMetadata.id, apiShowData);
+        if (result?.status === 409) {
+          // This copy missed an approved agent edit. The store is loading it.
+          forgetDraft(draftToken);
+          dirtyRef.current = false;
+          setSaveStatus("idle");
+          return { ok: false, reason: "replaced" };
+        }
         if (!result?.ok) throw new Error(result?.error || "Update failed");
         savedId = showMetadata.id;
       } else {
@@ -6121,6 +6138,7 @@ const ShowBuilder = (props) => {
               
               {activeTab === "racks" && (
                 <RacksTab
+                  key={showMetadata.reloaded}
                   inventory={inventory}
                   showId={showMetadata.id}
                   showItems={items}

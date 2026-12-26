@@ -411,7 +411,7 @@ export default function ImportShowModal({ isOpen, onClose, onImported, draftId =
               protocols={protocolKeys}
               audio={audio}
               onAudioChange={handleSelectAudio}
-              track={draft?.draft.track}
+              track={draft?.draft.track ?? conversion?.track}
               saveError={saveError}
             />
           ) : null}

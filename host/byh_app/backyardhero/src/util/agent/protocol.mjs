@@ -24,6 +24,8 @@ Check inventory_search and inventory_details. Disclose stock and slot shortfalls
 ${CONFIRM_RECEIVERS}
 Send the whole show with draft_submit, fix any errors and give the user the review link. The user reviews and saves the draft in Backyard Hero.
 
+To change a saved show, use show_edit_context and then show_edit_propose. Use draft_submit only for a new show.
+
 For inventory additions, search first (min_on_hand 0 includes empty items). Use item_id as id for edits.
 When adding any firework except fuse, find and watch a demo of the exact product or use matching footage supplied by the user. If you cannot download a YouTube video or analyze it locally, play it in a browser and evaluate the footage there. If you still cannot review a matching demo, ask for footage and flag unknowns. Read visual_schema and build an accurate 3D simulation from the video. BYH does not research sources for you.
 Use shell_pack_propose for numbered packs, piece_propose for other fireworks and their shot timings, and visual_propose for visual-only changes. DMX uses a matching manual or the user's complete channel map instead of video. Use dmx_propose with preview_parts to set how a light looks in the 3D preview.

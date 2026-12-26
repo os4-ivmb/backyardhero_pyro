@@ -2,6 +2,7 @@
 // device-type and profile tables. Only the BYH review route calls apply().
 import { randomUUID } from "node:crypto";
 import { notifyChanges } from "../../util/agent/notifications.js";
+import { readShowRecord, saveShowEdit, undoShowEdit } from "./showEdits.js";
 
 const lifetime = 24 * 60 * 60 * 1000;
 
@@ -43,6 +44,13 @@ export function inventoryStore(db) {
     profile: id => db.prepare("SELECT * FROM inventoryFiringProfile WHERE inventory_id=?").get(id) ?? null,
     list: () => db.prepare("SELECT * FROM inventory ORDER BY id").iterate(),
     types,
+    show: id => readShowRecord(db, id),
+    receivers: () => Object.fromEntries(db.prepare("SELECT * FROM Receivers").all().map(row => [row.id, {
+      label: row.label, type: row.type, enabled: row.enabled !== 0, cues: JSON.parse(row.cues_data || "{}"),
+      ...(row.fixtures != null && { fixtures: JSON.parse(row.fixtures) || [] }),
+    }])),
+    saveShowEdit: (before, after) => saveShowEdit(db, before, after),
+    undoShowEdit: id => undoShowEdit(db, id),
     references: id => references(db, id),
     read,
     pending() {

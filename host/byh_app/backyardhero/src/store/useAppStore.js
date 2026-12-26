@@ -153,6 +153,10 @@ const useAppStore = create(persist((set, get) => ({
       // A review in another window only creates shows. Keep any detailed
       // rows (including in-flight detail lookups) and the current show intact.
       if (newOnly) {
+        // An approved agent edit replaced these. Any older copy is out of date.
+        const behind = data.filter(row => get().showById[row.id] &&
+          (parseInt(get().showById[row.id].version, 10) || 1) < (row.edited_version ?? 0));
+        for (const row of behind) await get().reloadEditedShow(row);
         const { shows, showById } = get();
         const added = data.filter(row => !showById[row.id]).map(row => normalizeShowRow(row));
         if (added.length) set({
@@ -171,6 +175,18 @@ const useAppStore = create(persist((set, get) => ({
       console.error('Failed to fetch shows:', error);
       return false;
     }
+  },
+  // `reloaded` tells an open builder to take this copy over its own.
+  reloadEditedShow: async (summary) => {
+    const { data } = await axios.get(`/api/shows/${encodeURIComponent(summary.id)}`);
+    const show = normalizeShowRow({ ...data, reloaded: summary.edited_version });
+    set(state => ({
+      shows: state.shows.map(s => s.id === show.id ? show : s),
+      showById: { ...state.showById, [show.id]: show },
+      ...(state.stagedShow?.id === show.id && { stagedShow: {
+        ...show, items: hydrateItems(show.display_payload, state.inventoryById),
+      } }),
+    }));
   },
   // Drafts from the local agent helper (host/mcp), waiting for review.
   agentDrafts: [],
@@ -278,6 +294,7 @@ const useAppStore = create(persist((set, get) => ({
     } catch (error) {
       console.error('Failed to update show:', error);
       const status = error?.response?.status;
+      if (status === 409) void get().fetchShows({ newOnly: true });
       const msg = status === 413
         ? 'Show is too large to save. Try splitting it or removing unused media.'
         : (error?.response?.data?.error || error?.message || 'Failed to save show.');

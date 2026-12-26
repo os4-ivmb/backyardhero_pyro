@@ -63,7 +63,7 @@ function SpatialLayout({ stagedShow, receivers }) {
 
   return <details onToggle={e => setOpen(e.currentTarget.open)} className="mt-6 border-t border-border-subtle pt-4">
     <summary className="font-semibold cursor-pointer mb-3">Spatial layout</summary>
-    {open && <SpatialLayoutMap receivers={receivers} items={stagedShow.items || []}
+    {open && <SpatialLayoutMap receivers={receivers} showReceivers={stagedShow.showReceivers} items={stagedShow.items || []}
       receiverLocations={receiverLocations} setReceiverLocations={setReceiverLocations}
       onSaveLocations={saveReceiverLocations} showSaveButton
       audienceYaw={showConfigOf(stagedShow).audienceAngle?.yaw} />}
@@ -173,10 +173,8 @@ export default function ShowLoadout({ setCurrentTab, mobile = false }) {
     ? buildLoadout(stagedShow, data.racks, inventory, hardware) : null, [stagedShow, id, data, inventory, hardware]);
   const revision = useMemo(() => JSON.stringify(plan), [plan]);
   const inventoryMap = useMemo(() => toInventoryById(inventory), [inventory]);
-  const receivers = useMemo(() => {
-    const map = buildShowReceiverCueMap(hardware, stagedShow?.showReceivers);
-    return Object.fromEntries((plan?.receivers || []).filter(r => map[r.id]).map(r => [r.id, map[r.id]]));
-  }, [plan, hardware, stagedShow?.showReceivers]);
+  const receivers = useMemo(() => buildShowReceiverCueMap(hardware, stagedShow?.showReceivers),
+    [hardware, stagedShow?.showReceivers]);
 
   if (!id) return <p className="p-6">Stage a show to view its loadout.</p>;
   if (data?.id === id && data.error) return <div className="p-6 space-y-3">
@@ -200,6 +198,6 @@ export default function ShowLoadout({ setCurrentTab, mobile = false }) {
     </header>
     <LoadoutChecklist key={id + "/" + revision} revision={revision} showId={id} name={stagedShow.name || "Show"} plan={plan} inventory={inventoryMap} />
     {mobile && <div className="mt-5">{actions}</div>}
-    {!mobile && Object.keys(receivers).length > 0 && <SpatialLayout key={id} stagedShow={stagedShow} receivers={receivers} />}
+    {!mobile && (stagedShow.showReceivers?.length || plan.receivers.length) > 0 && <SpatialLayout key={id} stagedShow={stagedShow} receivers={receivers} />}
   </div>;
 }
