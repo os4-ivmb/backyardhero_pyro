@@ -8,7 +8,8 @@ import { publicDeviceType } from "./dmxLibrary.js";
 import { shareDmxLight } from "./dmxLibraryClient.js";
 import { getSegments, parseMetadata } from "./segments.js";
 import { isLibraryCopy, publicProduct, shareLibraryItem } from "./showImport/catalog.js";
-import { saveSectionCuts, savedEffect, shellEntries } from "./simulation/effects.js";
+import { savedEffect, shellEntries } from "./simulation/effects.js";
+import { saveSections } from "./simulation/sections.js";
 import { isSingleShot } from "./singleShot.js";
 import { extractYouTubeVideoId, normalizeYouTubeUrl } from "./youtube.js";
 
@@ -16,10 +17,10 @@ const positive = (value) => Number(value) > 0 && Number.isFinite(Number(value));
 const fix = (error) => `a fix: ${error.message.replace(/\.$/, "")}`;
 const filled = (value) => value != null && String(value).trim() !== "";
 
-/** The item as it is shared: section cuts settled, one form of video link. */
+/** The item as it is shared: sections up to date with their 3D, one form of video link. */
 const prepared = (item) => ({
   ...item,
-  metadata: saveSectionCuts(item),
+  metadata: saveSections(item),
   youtube_link: normalizeYouTubeUrl(item.youtube_link) || item.youtube_link,
 });
 
@@ -43,7 +44,7 @@ export function itemGaps(raw) {
   const gaps = [];
   if (!filled(item.name)) gaps.push("a name");
   if (!hasTiming(item)) gaps.push(item.type === "AERIAL_SHELL" ? "a lift delay" : "a duration");
-  if (getSegments(item).some((s) => !positive(s.duration))) gaps.push("a duration for every section");
+  if (getSegments(prepared(item)).some((s) => !positive(s.duration))) gaps.push("a duration for every section");
   if (!has3d(item)) gaps.push(shellEntries(item).length ? "a 3D preview for every shell" : "a 3D preview");
   if (!/^[\w-]{11}$/.test(extractYouTubeVideoId(item.youtube_link) || "")) gaps.push("a YouTube video");
   if (!gaps.length) {

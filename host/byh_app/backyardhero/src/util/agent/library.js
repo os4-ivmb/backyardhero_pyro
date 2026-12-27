@@ -1,6 +1,6 @@
 // Inventory and planning facts for the local agent helper (host/mcp).
 // Read-only projections: the agent makes the musical and design choices.
-import { parseMetadata, getSegments, segmentLabel } from "../segments.js";
+import { parseMetadata, getSegments, segmentLabel, segmentTiming } from "../segments.js";
 import { savedEffect, shellEntries, isColor } from "../simulation/effects.js";
 import { videoReference } from "../simulation/video.js";
 import { dbReceiverCueCount, SHOW_RECEIVER_MAX_CUES, BILUSOCN_RECEIVER_TYPE } from "../showReceivers.js";
@@ -173,7 +173,7 @@ export function itemDetails(inventory, profiles, ids) {
         })),
       } : {}),
       ...(sections.length ? {
-        sections: sections.map((s, i) => ({ segment_id: s.id, has_visual: !!savedEffect(item, s), name: segmentLabel(s, i), duration_s: numberOrNull(s.duration), color: s.color || null })),
+        sections: sections.map((s, i) => ({ segment_id: s.id, has_visual: !!savedEffect(item, s), name: segmentLabel(s, i), duration_s: segmentTiming(item, s).seconds || null, ...(segmentTiming(item, s).estimated && { duration_estimated: true }), color: s.color || null })),
       } : {}),
     });
   }

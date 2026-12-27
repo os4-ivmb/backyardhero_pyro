@@ -1,27 +1,35 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { MdDelete, MdDragIndicator, MdArrowUpward, MdArrowDownward } from "react-icons/md";
 import { LuBlocks } from "react-icons/lu";
 
 import { cn } from "@/design";
-import { newSegmentId, parseMetadata, segmentLabel } from "@/util/segments";
+import { newSegmentId, parseMetadata, segmentLabel, segmentTiming } from "@/util/segments";
+import { sectionsSettled } from "@/util/simulation/effects";
+import { sectionsFrom3d } from "@/util/simulation/sections";
 
 const labelClass = "block text-fg-secondary text-2xs uppercase tracking-wider font-semibold mb-1";
 const inputClass = "h-8 w-full rounded-sm bg-surface-1 border border-border px-2 text-sm text-fg-primary placeholder:text-fg-muted focus:border-accent transition-colors";
 
 const EMPTY_DRAFT = { name: "", duration: "", color: "" };
 
-// Breaks a piece into ordered sections stored at metadata.segments. `metadata`
-// may be a JSON string or object; onChange receives the next metadata object.
+// Breaks a piece into ordered sections stored at metadata.segments. The item's
+// metadata may be a JSON string or object; onChange receives the next metadata
+// object. A section with 3D effects shows their duration and color, read-only.
 // `touch` swaps drag-to-reorder (HTML5 DnD doesn't fire on touch screens) for
 // up/down buttons, for the mobile editor.
-export default function SegmentsEditor({ metadata, onChange, touch = false }) {
-  const meta = parseMetadata(metadata);
+export default function SegmentsEditor({ item, onChange, touch = false }) {
+  const meta = parseMetadata(item.metadata);
   const segments = Array.isArray(meta.segments) ? meta.segments : [];
   const [enabled, setEnabled] = useState(segments.length > 0);
   const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [draftError, setDraftError] = useState(null);
   const [dragIdx, setDragIdx] = useState(-1);
   const [overIdx, setOverIdx] = useState(-1);
+  const from3d = useMemo(() => sectionsFrom3d(item), [item]);
+  const blocks = meta.simulation3d?.timeline?.length || 0;
+  const unsettled = blocks > segments.length && !sectionsSettled(meta);
+  const timings = segments.map((s) => from3d.has(s.id)
+    ? { seconds: from3d.get(s.id).duration } : segmentTiming(item, s));
 
   const commit = (nextSegments) => {
     const next = { ...meta };
@@ -38,14 +46,14 @@ export default function SegmentsEditor({ metadata, onChange, touch = false }) {
 
   const addSegment = () => {
     const d = Number(draft.duration);
-    if (draft.duration === "" || !Number.isFinite(d) || d <= 0) {
-      setDraftError("Duration must be a positive number of seconds.");
+    if (draft.duration !== "" && !(d > 0 && Number.isFinite(d))) {
+      setDraftError("Enter a duration above zero, or leave it blank.");
       return;
     }
     setDraftError(null);
     commit([
       ...segments,
-      { id: newSegmentId(), name: draft.name.trim(), duration: d, color: draft.color || "" },
+      { id: newSegmentId(), name: draft.name.trim(), duration: draft.duration === "" ? "" : d, color: draft.color || "" },
     ]);
     setDraft(EMPTY_DRAFT);
   };
@@ -71,7 +79,7 @@ export default function SegmentsEditor({ metadata, onChange, touch = false }) {
     commit(next);
   };
 
-  const total = segments.reduce((sum, s) => sum + (Number(s.duration) || 0), 0);
+  const total = timings.reduce((sum, t) => sum + t.seconds, 0);
 
   return (
     <div className="space-y-3">
@@ -84,8 +92,14 @@ export default function SegmentsEditor({ metadata, onChange, touch = false }) {
       {enabled && (
         <div className="space-y-3 rounded-sm border border-border-subtle bg-surface-2 p-3">
           <p className="text-fg-muted text-xs">
-            Each section can be placed on the timeline on its own. {touch ? "Use the arrows" : "Drag rows"} to set the firing order.
+            Each section can be placed on the timeline on its own. {touch ? "Use the arrows" : "Drag rows"} to set the firing order.{" "}
+            Duration and color are optional. 3D effects replace both.
           </p>
+          {unsettled && (
+            <p role="status" className="text-xs text-warn-fg">
+              Check where each section starts under Section ranges in the 3D simulation. Durations and colors follow the 3D effects after that.
+            </p>
+          )}
 
           <div className={cn("grid items-end gap-2", touch ? "grid-cols-[1fr_4.5rem_2.25rem_auto]" : "grid-cols-[1fr_5.5rem_2.5rem_auto]")}>
             <div>
@@ -100,7 +114,7 @@ export default function SegmentsEditor({ metadata, onChange, touch = false }) {
             <div>
               <label className={labelClass}>Duration (s)</label>
               <input
-                className={inputClass} type="number" min="0" step="0.1"
+                className={inputClass} type="number" min="0" step="any" placeholder="Optional"
                 value={draft.duration}
                 onChange={(e) => setDraft({ ...draft, duration: e.target.value })}
                 onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addSegment(); } }}
@@ -178,14 +192,30 @@ export default function SegmentsEditor({ metadata, onChange, touch = false }) {
                       />
                     </td>
                     <td className="py-1">
-                      <input
-                        className={inputClass + " text-right"} type="number" min="0" step="0.1"
-                        value={s.duration ?? ""}
-                        onChange={(e) => updateSegment(i, { duration: e.target.value === "" ? "" : Number(e.target.value) })}
-                      />
+                      {from3d.has(s.id) ? (
+                        <span className="block text-right leading-tight" title="Set by this section's 3D effects">
+                          <span className="num">{timings[i].seconds}</span>
+                          <span className="block text-2xs text-fg-muted">from 3D</span>
+                        </span>
+                      ) : (
+                        <input
+                          className={inputClass + " text-right"} type="number" min="0" step="any"
+                          aria-label={`Duration of section ${i + 1}`}
+                          value={Number(s.duration) > 0 ? s.duration : ""}
+                          placeholder={timings[i].seconds ? `~${timings[i].seconds}` : ""}
+                          title={timings[i].estimated && timings[i].seconds ? "Estimated from the piece's duration" : undefined}
+                          onChange={(e) => updateSegment(i, { duration: e.target.value === "" ? "" : Number(e.target.value) })}
+                        />
+                      )}
                     </td>
                     <td className="py-1 text-center">
-                      <ColorInput value={s.color} onChange={(c) => updateSegment(i, { color: c })} />
+                      {from3d.has(s.id) ? (
+                        <span
+                          className="inline-block h-8 w-8 rounded-sm border border-border align-middle"
+                          style={{ backgroundColor: from3d.get(s.id).color }}
+                          role="img" aria-label={`${from3d.get(s.id).color}, from 3D`} title={`${from3d.get(s.id).color}, from 3D`}
+                        />
+                      ) : <ColorInput value={s.color} onChange={(c) => updateSegment(i, { color: c })} />}
                     </td>
                     <td className="text-right">
                       <button

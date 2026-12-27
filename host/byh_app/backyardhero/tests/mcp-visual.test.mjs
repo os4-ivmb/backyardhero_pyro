@@ -1,3 +1,4 @@
+import { saveSections } from "../src/util/simulation/sections.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { z } from "zod";
@@ -129,7 +130,10 @@ test("editing the middle section preserves neighboring blocks, cuts and whole-it
   assert.deepEqual(whole.map(b => b.at), [0, 3, 4, 5, 6]);
   assert.deepEqual(whole.map(b => b.id), ["a", "b", "c", "third", "d"]);
   assert.deepEqual(result.effect.timeline.map(b => b.at), [0, 1, 2]);
-  assert.deepEqual(result.after.metadata.segments, sectioned.metadata.segments);
+  const plain = ({ duration, color, ...s }) => s;
+  assert.deepEqual(result.after.metadata.segments.map(plain), sectioned.metadata.segments.map(plain));
+  assert.deepEqual(result.after.metadata.segments, saveSections(result.after).segments);
+  assert.ok(result.after.metadata.segments.every(s => s.duration > 0 && s.color));
   for (const index of [0, 2]) {
     const segment = sectioned.metadata.segments[index];
     assert.deepEqual(savedEffect(result.after, segment), savedEffect(sectioned, segment));
@@ -164,4 +168,10 @@ test("new section previews and whole-item imports with no IDs are deterministic"
   const first = propose(sections, request);
   assert.deepEqual(first.after, propose(sections, request).after);
   assert.equal(new Set(first.after.metadata.segments.map(s => s.simulationRange.startId)).size, 2);
+  // Two blocks for two sections leave nothing to guess. Three do.
+  assert.equal(first.after.metadata.segmentsGuessed, undefined);
+  const guess = propose(sections, { effect: timeline(block(undefined), block(undefined, 1), block(undefined, 2)) });
+  assert.equal(guess.after.metadata.segmentsGuessed, true);
+  assert.deepEqual(guess.after.metadata.segments.map(s => s.duration), [2, 6]);
+  assert.match(guess.warnings.join(" "), /boundaries are a guess/);
 });

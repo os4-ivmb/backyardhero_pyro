@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { getSegments, parseMetadata } from "../../segments.js";
+import { getSegments, parseMetadata, segmentTiming } from "../../segments.js";
 import { savedEffect, shellEntries } from "../../simulation/effects.js";
 
 // A revision covers the entire row, including fields this client may not see.
@@ -25,6 +25,7 @@ export function describeItem(row, visuals = false) {
   }));
   const sections = getSegments(item).map(section => ({
     id: section.id, name: text(section.name), duration: section.duration, color: section.color,
+    ...(segmentTiming(item, section).estimated && { estimated_duration: segmentTiming(item, section).seconds || null }),
     ...selected(item, section, visuals),
   }));
   return {

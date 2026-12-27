@@ -1,4 +1,4 @@
-import { getSegments, parseMetadata } from "../segments.js";
+import { getSegments, parseMetadata, segmentTiming } from "../segments.js";
 import { BaseShowConverter } from "../showImport/BaseShowConverter.js";
 import { aliases, FINISHES, FOUNTAIN_TYPES, goldStyles, hasFinish, hasSparks, isBreak, STYLES } from "./catalog.js";
 
@@ -386,8 +386,9 @@ export function shellEntries(item) {
 }
 
 // A section starts at a block, including when several blocks share a time.
-// Until the user picks the cuts, use the inventory durations as hints,
-// reserving at least one block per section where possible.
+// Until the user picks the cuts, use the inventory durations as hints, or an
+// even split when some are blank. Reserve at least one block per section
+// where possible.
 export function sectionChunks(entries, segments) {
   const indices = new Map();
   entries.forEach((entry, i) => { if (entry.id) indices.set(entry.id, i); });
@@ -405,10 +406,12 @@ export function sectionChunks(entries, segments) {
   const gap = chunk => chunk.segment.simulationRange?.afterId !== undefined;
   if (anchored) chunks.sort((a, b) => a.start - b.start || Number(gap(b)) - Number(gap(a)));
   const allowEmpty = anchored && chunks.some(gap);
+  const timed = chunks.slice(0, -1).every(c => Number(c.segment.duration) > 0);
   let elapsed = 0, previous = -1;
   chunks.forEach((chunk, i) => {
     const last = Math.max(i, entries.length - (chunks.length - i));
-    const suggested = i === 0 ? 0 : chunk.start ?? entries.findIndex(e => e.at >= elapsed);
+    const suggested = i === 0 ? 0 : chunk.start ??
+      (timed ? entries.findIndex(e => e.at >= elapsed) : Math.round(i * entries.length / chunks.length));
     chunk.start = allowEmpty ? suggested :
       Math.min(entries.length, last, Math.max(previous + 1, suggested < 0 ? last : suggested));
     previous = chunk.start;
@@ -421,6 +424,18 @@ export function sectionChunks(entries, segments) {
     if (end >= chunk.start && end < chunk.end) chunk.end = end;
   });
   return chunks;
+}
+
+// Whether the cuts are known, not guessed from typed durations or an even
+// split. One block per section leaves nothing to guess. Only settled cuts may
+// replace a section's duration and color.
+export function sectionsSettled(metadata, entries = parseMetadata(metadata).simulation3d?.timeline) {
+  const { segments, segmentsGuessed } = parseMetadata(metadata);
+  if (!entries?.length || !segments?.length) return false;
+  const ids = new Set(entries.map(e => e.id).filter(Boolean));
+  const linked = segments.every(({ simulationRange: range }) =>
+    range && (range.afterId === null || ids.has(range.afterId ?? range.startId)));
+  return linked ? !segmentsGuessed : entries.length === segments.length;
 }
 
 export function sectionBounds(entries, segments, segment) {
@@ -470,7 +485,7 @@ export function hasSavedRender(item) {
 }
 
 export function generateSectionEffect(item, segment) {
-  const effect = generateEffect({ type: item.type, duration: segment.duration }, segment.name || "");
+  const effect = generateEffect({ type: item.type, duration: segmentTiming(item, segment).seconds }, segment.name || "");
   if (isColor(segment.color)) effect.colors = [segment.color];
   return effect;
 }
@@ -480,7 +495,7 @@ export function generateSectionEffect(item, segment) {
 export function exportSectionEffect(item, segment) {
   const effect = savedEffect(item, segment) || generateSectionEffect(item, segment);
   if (effect.timeline) return effect;
-  const seconds = Number(segment.duration);
+  const { seconds } = segmentTiming(item, segment);
   return seconds > 0 && seconds <= 600 ? { ...effect, previewSeconds: seconds } : effect;
 }
 
@@ -515,16 +530,23 @@ export function withSectionCut(item, entries, segmentId, start) {
   return withSectionStarts(item, entries, chunks);
 }
 
-export function withSectionStarts(item, entries, chunks) {
+// The user has checked the suggested cuts and wants them as they are.
+export function confirmSectionCuts(item, entries) {
+  return withSectionStarts(item, entries, sectionChunks(entries, getSegments(item)));
+}
+
+// `guessed` marks cuts nobody has checked, so they stay put through edits
+// without being trusted for a section's duration and color.
+export function withSectionStarts(item, entries, chunks, guessed = false) {
   const timeline = entries.map(entry => entry.id ? entry : { ...entry, id: newEffectId() });
   const cuts = new Map(chunks.map((c, i) => {
     const empty = c.start === (chunks[i + 1]?.start ?? timeline.length);
     const range = empty ? { afterId: timeline[c.start - 1]?.id ?? null } : { startId: timeline[c.start].id };
     return [c.segment.id, range];
   }));
-  const meta = parseMetadata(item.metadata);
+  const { segmentsGuessed, ...meta } = parseMetadata(item.metadata);
   return {
-    ...meta, simulation3d: validateEffect({ version: 2, timeline }),
+    ...meta, ...(guessed && { segmentsGuessed: true }), simulation3d: validateEffect({ version: 2, timeline }),
     segments: meta.segments.map(s => cuts.has(s?.id) ? { ...s, simulationRange: cuts.get(s.id) } : s),
   };
 }
@@ -546,7 +568,7 @@ export function deleteTimelineEffects(item, entries, { start, end }, shellNumber
   for (const chunk of chunks) {
     chunk.start -= Math.max(0, Math.min(chunk.start, end + 1) - start);
   }
-  return withSectionStarts(item, next, chunks);
+  return withSectionStarts(item, next, chunks, !sectionsSettled(item.metadata, entries));
 }
 
 // Freeze suggested cuts when the item is saved, after all blocks and
@@ -556,7 +578,7 @@ export function saveSectionCuts(item) {
   if (!sections.length || sections.every(s => s.simulationRange?.startId || s.simulationRange?.afterId !== undefined)) return item.metadata;
   const entries = savedEffect(item)?.timeline;
   if (!entries || entries.length < sections.length) return item.metadata;
-  return withSectionStarts(item, entries, sectionChunks(entries, sections));
+  return withSectionStarts(item, entries, sectionChunks(entries, sections), !sectionsSettled(item.metadata, entries));
 }
 
 export function withSectionEffect(metadata, segmentId, effect) {

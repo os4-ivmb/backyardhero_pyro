@@ -3,7 +3,7 @@ import { computeShots } from "../timelineShots.js";
 import { isSingleShot } from "../singleShot.js";
 import { cueItems } from "../dmx.js";
 import { cueLaunch, tubeLaunch, launchDirection } from "./launch.js";
-import { applySegmentToCue, findCueSegment, getSegments } from "../segments.js";
+import { applySegmentToCue, findCueSegment, getSegments, segmentTiming } from "../segments.js";
 import {
   generateEffect, generateSectionEffect, savedEffect, isBreak, isColor, shellEntries, firePeriod, fanAngles,
   BREAK_HEIGHTS, MAX_TIMELINE_SECONDS, TAIL_EFFECTS, validateEntry, withSectionStarts,
@@ -157,10 +157,11 @@ export function combineSectionEffects(item, source = item) {
   let offset = 0;
   for (const segment of getSegments(source)) {
     const effect = savedEffect(source, segment) || generateSectionEffect(source, segment);
-    const blocks = timelineEntries({ ...source, duration: segment.duration }, effect, true);
+    const { seconds: length } = segmentTiming(source, segment);
+    const blocks = timelineEntries({ ...source, duration: length }, effect, true);
     chunks.push({ segment, start: entries.length });
     for (const block of blocks) entries.push({ ...block, id: undefined, at: offset + block.at });
-    offset += Math.max(Number(segment.duration) || 0, blocks.at(-1).at);
+    offset += Math.max(length, blocks.at(-1).at);
   }
   return withSectionStarts(item, entries, chunks);
 }

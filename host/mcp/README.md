@@ -177,9 +177,17 @@ before saving or undoing edits. Connections made before this tool existed need
 
 When there are drafts to review, a robot appears beside the cloud icon.
 Its badge counts one decision per show and one per pending inventory item.
-A batch opens from a single link. Choose a link to review it in another
-window while keeping your current work open. The count drops as you make
-decisions. Temporary 3D previews and expired reviews are excluded.
+Click it for a list of everything that is waiting. Select proposals across
+any number of reviews and approve or decline them together, or use
+**Approve all** and **Decline all**. **Review** opens the full comparison in
+another window while keeping your current work open. The count drops as you
+make decisions. Temporary 3D previews and expired reviews are excluded.
+
+Approving from the list saves each proposal on its own. One that is outdated
+or needs changes stays in the list and doesn't hold up the rest. When several
+proposals change the same item, light or show, none of them is approved until you
+select just one. New show drafts can be declined here, but creating the show
+takes its own review.
 
 The local app refreshes the lists as drafts arrive. Saving a proposal updates
 the relevant inventory, DMX types, shot timings or show list. While a show
@@ -203,7 +211,8 @@ For DMX use the channel documentation described below.
 
 Open the returned `review_url` or look under **Inventory → Inventory changes
 from your agent** on the same machine. Each link lasts 24 hours. Only the
-review page offers Save or Decline. Preview-only links stay out of the list.
+review page and the pending list can save or decline. No MCP tool can.
+Preview-only links stay out of the list.
 Inventory reviews are stored in the local SQLite database. The next proposal
 clears expired reviews. Saving rechecks the original records and applies
 the selected items together. Once saved, reopen a record in Inventory for

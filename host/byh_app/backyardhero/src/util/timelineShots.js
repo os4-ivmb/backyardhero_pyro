@@ -24,14 +24,20 @@ export function rackFuseDistances(cells, spacing = { x: 2.75, y: 2.75 }) {
 // cue (or the fetched firing profiles / inventory) changes — not on every
 // timeline re-render (scroll, playhead, another cue's drag). Returns times in
 // the same [start_ms, end_ms(, color)] format the renderer expects.
-export function computeShots(item, firingProfiles, inventory) {
+// `sectionShots(cue, inventoryItem)` supplies marks for single sections.
+export function computeShots(item, firingProfiles, inventory, sectionShots) {
   // A cue firing one section of a segmented piece has no shot profile of its
   // own -- the item's profile covers the whole piece, so don't overlay it.
+  // Its marks come from the section's 3D effects instead.
+  const section = (cue) => {
+    const inv = sectionShots && cue.segmentId != null && inventory?.find((i) => i.id === cue.itemId);
+    return inv ? sectionShots(cue, inv) : [];
+  };
   const firingProfile =
     cakeTypesWithFiringProfiles(item.type) && item.itemId && item.segmentId == null
       ? firingProfiles[item.itemId]
       : null;
-  let shots = firingProfile?.shot_timestamps || [];
+  let shots = firingProfile?.shot_timestamps || section(item);
   let fusedLineStepBoundariesSec = [];
 
   if (
@@ -67,6 +73,7 @@ export function computeShots(item, firingProfiles, inventory) {
     item.steps.forEach((step, idx) => {
       const offsetSec = offsets[idx];
       const stepDur = Math.max(0, Number(step.duration) || 0);
+      const marks = section(step);
       if (step.type === "FUSED_SHELL_LINE" && step.fusedShellLine) {
         const fl = step.fusedShellLine;
         const burn_rate = fl.fuse?.burn_rate || 0;
@@ -79,8 +86,8 @@ export function computeShots(item, firingProfiles, inventory) {
           const endSec = startSec + 1.0;
           stepShots.push([startSec * 1000, endSec * 1000]);
         });
-      } else if (cakeTypesWithFiringProfiles(step.type) && step.itemId && step.segmentId == null && firingProfiles[step.itemId]) {
-        const ts = firingProfiles[step.itemId].shot_timestamps || [];
+      } else if (marks.length || (cakeTypesWithFiringProfiles(step.type) && step.itemId && step.segmentId == null && firingProfiles[step.itemId])) {
+        const ts = marks.length ? marks : firingProfiles[step.itemId].shot_timestamps || [];
         ts.forEach((shot) => {
           const shotStartMs = shot[0];
           const shotEndMs = shot[1];

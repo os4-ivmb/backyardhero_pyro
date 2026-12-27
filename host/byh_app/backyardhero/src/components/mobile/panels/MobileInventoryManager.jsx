@@ -24,7 +24,7 @@ import {
 import SegmentsEditor from "@/components/inventory/SegmentsEditor";
 import { InventoryVideoLink, RenderTag, SegmentsBadge } from "@/components/inventory/InventoryList";
 import { isSegmentableType, parseMetadata } from "@/util/segments";
-import { saveSectionCuts } from "@/util/simulation/effects";
+import { saveSections } from "@/util/simulation/sections";
 import DeviceTypeList, { linkedLight } from "@/components/dmx/DeviceTypeList";
 import { DMX_TAB } from "@/components/inventory/InventoryList";
 
@@ -231,7 +231,7 @@ function MobileInventoryEditor({
               <SegmentsEditor
                 key={formObject.id || "new"}
                 touch
-                metadata={formObject.metadata}
+                item={formObject}
                 onChange={(metadata) => setFormObject((prev) => ({ ...prev, metadata }))}
               />
             </div>
@@ -352,7 +352,7 @@ export default function MobileInventoryManager() {
   }, [inventory, activeTab, filter]);
 
   const handleSubmit = async (item) => {
-    let normalized = { ...item, metadata: saveSectionCuts(item), unit_cost: parseOptionalUnitCost(item.unit_cost) };
+    let normalized = { ...item, metadata: saveSections(item), unit_cost: parseOptionalUnitCost(item.unit_cost) };
     if (item.youtube_link && item.youtube_link.trim() !== "") {
       const norm = normalizeYouTubeUrl(item.youtube_link);
       normalized.youtube_link = norm || "";

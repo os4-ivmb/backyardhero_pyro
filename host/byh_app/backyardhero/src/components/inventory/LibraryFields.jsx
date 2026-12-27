@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Button } from "@/design";
 import { parseMetadata } from "@/util/segments";
 import { isSingleShot } from "@/util/singleShot";
-import { saveSectionCuts } from "@/util/simulation/effects";
+import { saveSections } from "@/util/simulation/sections";
 import { shareLibraryItem } from "@/util/showImport/catalog";
 import { asyncConfirm, asyncAlert } from "@/components/common/AsyncPrompt";
 
@@ -50,7 +50,7 @@ export function ShareItem({ item }) {
     })) return;
     setSharing(true);
     try {
-      const result = await shareLibraryItem({ ...item, metadata: saveSectionCuts(item) });
+      const result = await shareLibraryItem({ ...item, metadata: saveSections(item) });
       await asyncAlert(result.created ? "Shared with the Pyro Library. Hosts will see it after the next index update." :
         "You already shared this version of the item.");
     } catch (error) {

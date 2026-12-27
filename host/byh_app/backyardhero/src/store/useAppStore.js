@@ -191,6 +191,7 @@ const useAppStore = create(persist((set, get) => ({
   // Drafts from the local agent helper (host/mcp), waiting for review.
   agentDrafts: [],
   inventoryReviews: [],
+  agentInboxOpen: false,
   fetchInventoryReviews: async () => {
     try {
       const { data } = await axios.get('/api/agent/inventory', { headers: { 'X-BYH-Inventory-Review': '1' } });

@@ -6,6 +6,9 @@
 // order IS the section index (1-based for display). Cues placed from a
 // section carry `segmentId` (stable across reorders) and get their
 // duration/colour re-derived from the live segment on hydrate.
+//
+// Only the id is required. Once a section has 3D effects, saving the item
+// writes its duration and colour from them (see simulation/sections.js).
 
 export const SEGMENTABLE_TYPES = new Set([
   "CAKE_FOUNTAIN",
@@ -58,6 +61,22 @@ export const findCueSegment = (cue, invItem) => {
   return { seg: segs[index], index, count: segs.length };
 };
 
+const positive = (value) => (Number(value) > 0 && Number.isFinite(Number(value)) ? Number(value) : 0);
+
+// How long a section runs. Sections without a duration share whatever the
+// rest of the piece leaves over, until 3D or the user supplies a real one.
+// `seconds` is 0 when the piece has no duration to share either.
+export const segmentTiming = (item, seg) => {
+  const known = positive(seg?.duration);
+  if (known) return { seconds: known, estimated: false };
+  const segs = getSegments(item);
+  const total = positive(item?.duration);
+  const left = total - segs.reduce((sum, s) => sum + positive(s.duration), 0);
+  const blanks = segs.filter((s) => !positive(s.duration)).length || 1;
+  const share = left > 0 ? left / blanks : total / (segs.length || 1);
+  return { seconds: Math.round(share * 100) / 100, estimated: true };
+};
+
 // Overlay the live segment's timing/colour/index onto a hydrated cue. Call
 // after merging the inventory item into the cue.
 export const applySegmentToCue = (cue, invItem) => {
@@ -65,8 +84,8 @@ export const applySegmentToCue = (cue, invItem) => {
   if (!found) return cue;
   const { seg, index, count } = found;
   const out = { ...cue, segmentIndex: index, segmentCount: count };
-  const d = Number(seg.duration);
-  if (seg.duration !== "" && seg.duration != null && Number.isFinite(d)) out.duration = d;
+  const { seconds } = segmentTiming(invItem, seg);
+  if (seconds) out.duration = seconds;
   if (seg.color) out.color = seg.color;
   // Keep an auto-generated "<piece>[n]" label in step with the section's
   // current index (sections can be reordered after cues are placed). Custom

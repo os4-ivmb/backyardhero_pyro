@@ -13,7 +13,7 @@ import InventoryList, { DMX_TAB } from "./InventoryList";
 import McpInventoryReviews from "./McpInventoryReviews";
 import SegmentsEditor from "./SegmentsEditor";
 import { isSegmentableType } from "@/util/segments";
-import { saveSectionCuts } from "@/util/simulation/effects";
+import { saveSections } from "@/util/simulation/sections";
 import { INV_TYPES, INV_COLOR_CODE, DEFAULT_ITEM_COLOR, inventoryTabs, inventoryTabFor } from "@/constants";
 import { isSingleShot } from "@/util/singleShot";
 
@@ -245,7 +245,7 @@ export const AddInventoryForm = (props) => {
   const [formObject, setFormObject] = useState(props.activeItem || DEFAULT_DATA);
 
   const commitObject = async () => {
-    try { return await props.addItemFnc({ ...formObject, metadata: saveSectionCuts(formObject) }); }
+    try { return await props.addItemFnc({ ...formObject, metadata: saveSections(formObject) }); }
     catch (err) {
       console.error(err);
       await asyncAlert(err.response?.data?.error || err.message || "Failed to save item.");
@@ -437,7 +437,7 @@ export const AddInventoryForm = (props) => {
             <div className="border-t border-border-subtle pt-4">
               <SegmentsEditor
                 key={formObject.id || "new"}
-                metadata={formObject.metadata}
+                item={formObject}
                 onChange={(metadata) => setFormObject((prev) => ({ ...prev, metadata }))}
               />
             </div>

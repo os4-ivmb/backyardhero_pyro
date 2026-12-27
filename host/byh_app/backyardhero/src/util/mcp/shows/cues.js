@@ -2,7 +2,7 @@
 // builder writes for the same change.
 import { ITEM_TYPE_CONTROL, cueNumber } from "../../control.js";
 import { isDmxItem } from "../../dmx.js";
-import { getSegments, segmentCueName } from "../../segments.js";
+import { getSegments, segmentCueName, segmentTiming } from "../../segments.js";
 import { hasRecordedExtraDelay, rackTiming, shellLineTiming, fusedLineDuration } from "../../showInventoryTiming.js";
 import { entryKind, isBilusocnEntry, isDmxEntry, dbReceiverCueCount, BILUSOCN_ZONE_CUES, RECEIVER_KIND_NATIVE,
   SHOW_RECEIVER_CUE_OPTIONS } from "../../showReceivers.js";
@@ -131,7 +131,7 @@ function product(state, { item_id, shell_number, segment_id, direct }) {
   if (item.type === "AERIAL_SHELL") shellItem(state, { item_id, shell_number });
   else if (shell_number != null || direct) throw new Error(`${item.name} is not an aerial shell.`);
   const part = section(item, segment_id);
-  const seconds = Number(part ? part.duration : item.duration);
+  const seconds = part ? segmentTiming(item, part).seconds : Number(item.duration);
   return {
     itemId: item.id, type: item.type,
     name: part ? segmentCueName(item.name, part.index) : shellNumberLabel(item, shell_number),

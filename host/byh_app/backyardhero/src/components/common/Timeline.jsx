@@ -6,6 +6,7 @@ import React, { useState, useRef, memo, useEffect, useMemo } from "react";
 import { FaTrash, FaLock, FaLockOpen, FaPencil, FaArrowRightArrowLeft, FaRegClone } from "react-icons/fa6";
 import { FiZoomIn, FiZoomOut, FiPlus, FiClock, FiZap, FiX, FiBox, FiEye, FiChevronDown, FiCheck } from "react-icons/fi";
 import { computeShots } from "@/util/timelineShots";
+import { sectionShots } from "@/util/simulation/sections";
 import { cn } from "@/design";
 import { isDmxItem, lightOf } from "@/util/dmx";
 import LookStrips from "@/components/dmx/LookStrips";
@@ -83,7 +84,7 @@ const TimelineItem = memo(function TimelineItem({
   const routeBadges = showZoneCue ? groupMembers || [item] : selectedMember ? [selectedMember] : [];
   const isControl = isControlItem(item);
   const { shots, fusedLineStepBoundariesSec } = useMemo(
-    () => computeShots(item, firingProfiles, inventory),
+    () => computeShots(item, firingProfiles, inventory, sectionShots),
     [item, firingProfiles, inventory]
   );
   const color = itemColorOf(item);
@@ -307,14 +308,16 @@ const TimelineItem = memo(function TimelineItem({
             style={{
               left: `${shotLeft}%`,
               width: `${shotWidth}%`,
-              top: `${top * rowH + topPad}px`,
-              height: `${barH}px`,
-              backgroundColor: "rgba(255, 255, 255, 0.4)",
-              borderRadius: "2px",
+              // Section ticks are too narrow for a color strip. Fill the lower
+              // third instead, which leaves the bar's duration readable.
+              top: `${top * rowH + topPad + (item.segmentId != null ? barH * 2 / 3 : 0)}px`,
+              height: `${item.segmentId != null ? barH / 3 : barH}px`,
+              backgroundColor: item.segmentId != null && shotColor ? shotColor : "rgba(255, 255, 255, 0.4)",
+              borderRadius: item.segmentId != null ? undefined : "2px",
               zIndex: 1,
             }}
           >
-            {shotColor && (
+            {shotColor && item.segmentId == null && (
               <div
                 style={{
                   position: "absolute",

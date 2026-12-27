@@ -1,10 +1,11 @@
 import { z } from "zod";
-import { getSegments } from "../../segments.js";
+import { getSegments, segmentTiming } from "../../segments.js";
+import { saveSections } from "../../simulation/sections.js";
 import { COLOR_MAP, EFFECT_OPTIONS } from "../../shellLabels.js";
 import {
   BREAK_DIAMETERS, FINISHES, FOUNTAIN_TYPES, MAX_FILE_SIZE, MAX_STAGES, MAX_TIMELINE_SECONDS,
   STYLES, TAIL_EFFECTS, TIMELINE_TAILS, generateEffect, generateSectionEffect, savedEffect,
-  sectionChunks, validateEffect, withEffect, withSectionEffect, withSectionStarts,
+  sectionChunks, sectionsSettled, validateEffect, withEffect, withSectionEffect, withSectionStarts,
 } from "../../simulation/effects.js";
 import { timelineEntries } from "../../simulation/scene.js";
 import { YOUTUBE_FALLBACK } from "./video.js";
@@ -103,7 +104,7 @@ function checkedMetadata(raw) {
 
 // Assign missing IDs before using the editor helper, so the same proposal is
 // deterministic even for older timelines without IDs.
-function withCuts(item, entries, chunks) {
+function withCuts(item, entries, chunks, guessed) {
   const used = new Set(entries.map(e => e.id));
   let n = 0;
   const blocks = entries.map(e => {
@@ -112,7 +113,7 @@ function withCuts(item, entries, chunks) {
     do { id = "fx_mcp_" + (++n); } while (used.has(id));
     return { ...e, id };
   });
-  return withSectionStarts(item, blocks, chunks);
+  return withSectionStarts(item, blocks, chunks, guessed);
 }
 
 // Section playback is zero-based but its blocks live on the parent clock.
@@ -121,7 +122,7 @@ function editSection(item, segment, timeline, effect) {
   const chunks = sectionChunks(timeline, getSegments(item));
   const index = chunks.findIndex(c => c.segment.id === segment.id);
   const { start, end } = chunks[index];
-  const blocks = timelineEntries({ ...item, duration: segment.duration }, effect, true);
+  const blocks = timelineEntries({ ...item, duration: segmentTiming(item, segment).seconds }, effect, true);
   if (blocks[0]?.at !== 0) throw new Error("Start the selected section at zero seconds.");
   const offset = timeline[start]?.at ?? timeline.at(-1).at;
   const inserted = blocks.map((e, i) => ({
@@ -133,7 +134,7 @@ function editSection(item, segment, timeline, effect) {
   const entries = [...timeline.slice(0, start), ...inserted, ...timeline.slice(end + 1)];
   const delta = entries.length - timeline.length;
   const adjusted = chunks.map((c, i) => i <= index ? c : { ...c, start: c.start + delta });
-  const metadata = withCuts(item, entries, adjusted);
+  const metadata = withCuts(item, entries, adjusted, !sectionsSettled(item.metadata, timeline));
   // Older saves may contain an explicit end before the next section starts.
   // Do not silently absorb unassigned blocks when rewriting the cuts.
   const updated = sectionChunks(metadata.simulation3d.timeline, metadata.segments);
@@ -181,7 +182,7 @@ export function proposeVisual(existing, input) {
       effect = normalized.effect;
       result.warnings.push(...normalized.warnings);
     } else {
-      const source = segment ? { ...item, duration: segment.duration } : item;
+      const source = segment ? { ...item, duration: segmentTiming(item, segment).seconds } : item;
       effect = validateEffect(description ? generateEffect(source, description) :
         segment ? generateSectionEffect(item, segment) : generateEffect(item, undefined, shell));
       if (block_index != null) effect = { ...effect, shots: 1 };
@@ -206,12 +207,16 @@ export function proposeVisual(existing, input) {
     } else if (!shell && sections.length && block_index == null) {
       const entries = timelineEntries(item, effect, true);
       if (entries.length < sections.length) throw new Error("Provide at least one visual block per section.");
-      metadata = withCuts(item, entries, sectionChunks(entries, sections));
-      result.warnings.push("Review the section boundaries on the whole-item preview.");
+      const guessed = !sectionsSettled(item.metadata, entries);
+      metadata = withCuts(item, entries, sectionChunks(entries, sections), guessed);
+      result.warnings.push(guessed
+        ? "Section boundaries are a guess. Ask the user to check Section ranges in Inventory. Section durations and colors follow the 3D effects after that."
+        : "Review the section boundaries on the whole-item preview.");
     } else {
       metadata = withEffect(item.metadata, effect, shell?.number);
     }
-    const after = { ...item, metadata };
+    // Sections take their duration and color from the new effects.
+    const after = { ...item, metadata: shell ? metadata : saveSections({ ...item, metadata }) };
     const part = segment ? getSegments(after).find(s => s.id === segment_id) :
       shell && metadata.pack_shell_data.shells.find(s => s.number === shell.number);
     result.effect = savedEffect(after, part);

@@ -76,7 +76,8 @@ export function publicProduct(item) {
     simulation3d: visual(meta),
     segments: sections.length ? sections.map(s => ({
       id: s.id, name: s.name || "", duration: Number(s.duration || 0), color: s.color || undefined,
-      simulationRange: s.simulationRange ? { startId: s.simulationRange.startId, afterId: s.simulationRange.afterId } : undefined,
+      // Guessed cuts can be guessed again from the durations.
+      simulationRange: s.simulationRange && !meta.segmentsGuessed ? { startId: s.simulationRange.startId, afterId: s.simulationRange.afterId } : undefined,
       simulation3d: visual(s),
     })) : undefined,
     shells: shells.some(s => s.simulation3d) ? shells.map(s => ({

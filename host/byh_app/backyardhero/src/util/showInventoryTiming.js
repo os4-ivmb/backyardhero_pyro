@@ -1,4 +1,4 @@
-import { applySegmentToCue, findCueSegment } from "./segments.js";
+import { applySegmentToCue, findCueSegment, segmentTiming } from "./segments.js";
 import { rackFuseDistances } from "./timelineShots.js";
 import { inventoryDelay, isSingleShot } from "./singleShot.js";
 
@@ -107,9 +107,12 @@ function updatedShellLine(line, inventoryById) {
 
 function inventoryDuration(cue, inv, step = false) {
   // A removed section must never expand into the entire piece.
-  const source = cue.segmentId == null ? inv : findCueSegment(cue, inv)?.seg;
-  if (!source || !hasNumber(source.duration)) return seconds(cue.duration);
-  const duration = Number(source.duration);
+  if (cue.segmentId != null) {
+    const seg = findCueSegment(cue, inv)?.seg;
+    return (seg && segmentTiming(inv, seg).seconds) || seconds(cue.duration);
+  }
+  if (!hasNumber(inv.duration)) return seconds(cue.duration);
+  const duration = Number(inv.duration);
   if (duration > 0) return duration;
   // Within fused lines only single shots have a default span.
   return isSingleShot(cue.type) || (!step && cue.type === "AERIAL_SHELL") ? 1 : 0;

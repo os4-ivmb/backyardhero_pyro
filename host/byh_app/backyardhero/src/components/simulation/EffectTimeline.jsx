@@ -6,10 +6,11 @@ import { asyncAlert, asyncConfirm } from "@/components/common/AsyncPrompt";
 import { segmentLabel } from "@/util/segments";
 import {
   MAX_TIMELINE_SECONDS, TAIL_EFFECTS, defaultHeight, firePeriod, isBreak, pasteTimeline,
-  deleteTimelineEffects, sectionChunks, sectionTimeline, validateEntry, validateEffect, withEffect,
+  deleteTimelineEffects, sectionChunks, sectionTimeline, sectionsSettled, validateEntry, validateEffect, withEffect,
 } from "@/util/simulation/effects";
 import { previewOffset, timelineEntries } from "@/util/simulation/scene";
 import { itemScene } from "@/util/simulation/itemScene";
+import { sectionsFrom3d } from "@/util/simulation/sections";
 import { videoReference } from "@/util/simulation/video";
 import { Preview } from "./Simulation";
 import VideoComparison from "./VideoComparison";
@@ -97,7 +98,7 @@ function PasteControls({ clipboard, cursor, onPaste, onCancel }) {
   );
 }
 
-const SectionRanges = React.memo(function SectionRanges({ entries, chunks, onCut, onPreview, selected, onMenu, onCopy }) {
+const SectionRanges = React.memo(function SectionRanges({ entries, chunks, settled, from3d, onConfirm, onCut, onPreview, selected, onMenu, onCopy }) {
   const options = entries.map((entry, i) => (
     <option key={i} value={i}>#{i + 1} · {nameFor(entry)} · {round(entry.at)}s</option>
   ));
@@ -107,6 +108,11 @@ const SectionRanges = React.memo(function SectionRanges({ entries, chunks, onCut
       <p className="text-xs text-fg-secondary">
         Choose the first or last effect of a section. The neighboring section adjusts automatically.
       </p>
+      {!settled && entries.length > chunks.length && <div role="status"
+        className="flex flex-wrap items-center justify-between gap-2 rounded border border-warn/40 p-2 text-xs">
+        <span>These ranges are a guess. Section durations and colors come from 3D once you adjust or confirm them.</span>
+        <Button type="button" size="sm" variant="outline" onClick={onConfirm}>Ranges are right</Button>
+      </div>}
       <div className="rounded border border-border-subtle divide-y divide-border-subtle">
         {chunks.map((chunk, i) => {
           const { segment, start, end } = chunk;
@@ -120,8 +126,9 @@ const SectionRanges = React.memo(function SectionRanges({ entries, chunks, onCut
               className={cn("grid items-center gap-2 p-2 grid-cols-2 md:grid-cols-[1fr_1fr_1fr_auto]",
               active && "bg-accent-muted")}>
               <span className="flex items-center min-w-0 gap-2 text-sm font-medium">
-                <span className="size-2.5 shrink-0 rounded-sm" style={{ backgroundColor: segment.color || "#67c6f7" }} />
+                <span className="size-2.5 shrink-0 rounded-sm" style={{ backgroundColor: from3d.get(segment.id)?.color || segment.color || "#67c6f7" }} />
                 <span className="truncate">{label}</span>
+                {from3d.has(segment.id) && <span className="shrink-0 text-xs font-normal text-fg-muted">{from3d.get(segment.id).duration}s</span>}
               </span>
               {empty ? <span className="col-span-2 text-xs text-fg-muted">Add another effect to the whole item for this section.</span> :
                 <>
@@ -272,7 +279,7 @@ function Track({ entries, duration, onSeek, onAdd, onEdit, cursor, selected, onM
   );
 }
 
-export default function EffectTimeline({ item, shell, effect, custom, onChange, onMetadataChange, segments, onCut, onConvert }) {
+export default function EffectTimeline({ item, shell, effect, custom, onChange, onMetadataChange, segments, onCut, onConfirm, onConvert }) {
   const video = useMemo(() => videoReference(item), [item]);
   const [audio, setAudio] = useState(null);
   const waveform = video && audio?.videoId === video.videoId ? audio : null;
@@ -291,6 +298,8 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
   const whole = useMemo(() => itemScene(item, shell), [item, shell]);
   const entries = useMemo(() => custom ? timelineEntries(item, effect, !!segments.length) : [], [custom, item, effect, segments]);
   const chunks = useMemo(() => effect.timeline ? sectionChunks(entries, segments) : [], [effect, entries, segments]);
+  const settled = useMemo(() => sectionsSettled(item.metadata), [item]);
+  const from3d = useMemo(() => shell ? new Map() : sectionsFrom3d(item), [item, shell]);
   const selected = chunks.find(c => c.segment.id === previewId && c.start <= c.end);
   const scene = useMemo(() => selected ? itemScene(item, shell, selected.segment) : whole, [item, shell, whole, selected]);
   const firstBlock = entries[selected?.start ?? 0];
@@ -499,7 +508,7 @@ export default function EffectTimeline({ item, shell, effect, custom, onChange, 
         {selected ? "Highlighted effects play in this section. Edits apply to the whole item." :
           custom ? "Save the item to keep changes." : "Showing the automatic preview."}
       </p>
-      {!!chunks.length && <SectionRanges entries={entries} chunks={chunks} selected={selected} onPreview={preview}
+      {!!chunks.length && <SectionRanges entries={entries} chunks={chunks} settled={settled} from3d={from3d} onConfirm={onConfirm} selected={selected} onPreview={preview}
         onCut={cut} onMenu={openMenu} onCopy={copy} />}
       {menu && <TimelineMenu menu={menu} entries={entries} clipboard={clipboard} onCopy={copy} onPaste={paste}
         onDelete={remove} onClose={closeMenu} />}

@@ -96,6 +96,8 @@ export function inventoryStore(db) {
         return review;
       }).immediate();
     },
+    // Inside decide() this is a savepoint: a failure undoes only its own writes.
+    attempt: fn => db.transaction(fn)(),
     apply(kind, { before, after, shot_profile }) {
       if (kind === "dmx_propose") {
         const row = { id: after.id, manufacturer: after.manufacturer, model: after.model,

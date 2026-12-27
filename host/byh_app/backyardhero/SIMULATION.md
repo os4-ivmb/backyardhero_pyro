@@ -100,7 +100,11 @@ The local app uses its YouTube audio tools and FFmpeg on demand. It keeps recent
 
 ### Sections
 
-Build the piece once in **3D simulation**. Use **Break down into sections** to name the sections and set their inventory durations. Under the shared timeline, **Section ranges** shows each section's first and last included effect. The editor suggests initial boundaries from those durations and saves them against the actual effect blocks.
+Build the piece once in **3D simulation**. Use **Break down into sections** to add the sections in firing order. Names, durations and colors are optional. Under the shared timeline, **Section ranges** shows each section's first and last included effect. With one effect per section the ranges are set for you. Otherwise the editor suggests boundaries from the durations, or an even split if any are blank. Adjust them or choose **Ranges are right**.
+
+Once the ranges are set, each section's 3D effects replace its duration and color. The duration runs from the first launch to the last fade. The color is the one most launches use, leaving out white and pale tones unless there is nothing else. Both are written when you save the item, and the section table marks them **from 3D**. If you remove the effects, the last saved values stay and can be edited again. A section with no duration and no 3D shares the time the other sections leave over, shown with a **~**.
+
+In a show, a section's bar has a tick at each launch in its 3D color. Placed cues keep their length until you accept the timing review.
 
 Change **First effect** on one section or **Last effect** on the previous section to move their shared boundary. The first section begins at block #1 and the last goes through the final block. A multi-fire block stays together. Effects that start at the same time can be split by block number. If there are fewer blocks than sections, the remaining sections stay empty until you add more effects.
 

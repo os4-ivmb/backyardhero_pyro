@@ -1,5 +1,6 @@
 import { BREAK_HEIGHTS, defaultHeight, isBreak, savedEffect } from "./effects.js";
 import { buildScene, effectFor } from "./scene.js";
+import { segmentTiming } from "../segments.js";
 import { cakeTypesWithFiringProfiles } from "../timelineShots.js";
 
 // The comparison video and any previous profile are deliberately absent.
@@ -7,7 +8,7 @@ import { cakeTypesWithFiringProfiles } from "../timelineShots.js";
 export function itemScene(item, shell, segment) {
   const cue = { ...item, shellNumber: shell?.number, segmentId: segment?.id, zone: "Item" };
   const { style, rise, previewSeconds } = effectFor(cue, {});
-  cue.duration = Number(segment?.duration ?? item.duration) || previewSeconds || 0;
+  cue.duration = (segment ? segmentTiming(item, segment).seconds : Number(item.duration)) || previewSeconds || 0;
   const preview = buildScene({ items: [{ ...cue, startTime: rise }] });
   if (style) preview.referenceHeight = defaultHeight(style, item.type) * (isBreak(style) ? 1.48 : 1.15);
   else if (preview.events.some(e => isBreak(e.style))) preview.referenceHeight = BREAK_HEIGHTS[3] * 1.48;

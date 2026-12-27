@@ -1,5 +1,6 @@
 import Head from "next/head";
 import MainNav from "@/components/MainNav";
+import AgentInbox from "@/components/shell/AgentInbox";
 import useAgentReviews from "@/hooks/useAgentReviews";
 
 export default function Home() {
@@ -13,6 +14,7 @@ export default function Home() {
         <link rel="icon" href="/favicon.ico" />
       </Head>
       <MainNav />
+      <AgentInbox />
     </>
   );
 }

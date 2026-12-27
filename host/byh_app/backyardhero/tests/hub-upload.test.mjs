@@ -34,7 +34,7 @@ test("sections, single shots and shell packs each need their own timing and prev
   const segments = [{ id: "s1", duration: 5, simulation3d: effect }, { id: "s2", duration: 5 }];
   assert.deepEqual(itemGaps({ ...cake, metadata: { segments } }), ["a 3D preview"]);
   assert.deepEqual(itemGaps({ ...cake, metadata: { segments: segments.map(s => ({ ...s, simulation3d: effect })) } }), []);
-  assert.deepEqual(itemGaps({ ...cake, metadata: { simulation3d: effect, segments: [{ id: "s1" }] } }), ["a duration for every section"]);
+  assert.deepEqual(itemGaps({ ...cake, metadata: { simulation3d: effect, segments: [{ id: "s1" }, { id: "s2" }] } }), ["a duration for every section"]);
 
   const single = { ...cake, type: "COMET", duration: null };
   assert.deepEqual(itemGaps(single), ["a duration"]);

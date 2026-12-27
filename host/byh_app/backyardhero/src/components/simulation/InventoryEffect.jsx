@@ -8,7 +8,7 @@ import { showConfigOf } from "@/util/showConfig";
 import { getSegments } from "@/util/segments";
 import {
   shellEntries, MAX_FILE_SIZE, generateEffect, savedEffect, withEffect,
-  readEffects, sectionSetFor, readSectionSet, withSectionCut,
+  readEffects, sectionSetFor, readSectionSet, withSectionCut, confirmSectionCuts,
 } from "@/util/simulation/effects";
 import { combineSectionEffects, timelineEntries } from "@/util/simulation/scene";
 import { renderShotProfile } from "@/util/simulation/itemScene";
@@ -119,6 +119,7 @@ function EffectFields({ item, shell, onChange, onSave }) {
       <EffectTimeline item={item} shell={shell} effect={effect} custom={!!custom}
         onChange={commit} onMetadataChange={onChange} segments={segments}
         onCut={(id, start) => onChange(withSectionCut(item, effect.timeline, id, start))}
+        onConfirm={() => onChange(confirmSectionCuts(item, effect.timeline))}
         onConvert={() => replace(effect)} />
       <div className="flex flex-wrap items-center gap-2">
         {custom && !shell && onSave && cakeTypesWithFiringProfiles(item.type) &&

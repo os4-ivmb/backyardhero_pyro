@@ -52,7 +52,7 @@ import { SegmentsBadge } from "../inventory/InventoryList";
 import { computeShowWarnings } from "@/util/showWarnings";
 import useStateFields from "@/store/useStateFields";
 import {
-  getSegments, segmentLabel, segmentCueName, applySegmentToCue, toInventoryById,
+  getSegments, segmentLabel, segmentCueName, segmentTiming, applySegmentToCue, toInventoryById,
 } from "@/util/segments";
 import {
   SHOW_TYPE_MANUAL_SEQUENCE,
@@ -1136,11 +1136,14 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
                 onChange={(e) => handleSegmentSelected(e.target.value)}
               >
                 <option value="">Entire Piece</option>
-                {itemSegments.map((sg, i) => (
-                  <option key={sg.id} value={sg.id}>
-                    {`${i + 1}. ${segmentLabel(sg, i)} — ${Number(sg.duration || 0).toFixed(1)}s`}
-                  </option>
-                ))}
+                {itemSegments.map((sg, i) => {
+                  const { seconds, estimated } = segmentTiming(selectedItem, sg);
+                  return (
+                    <option key={sg.id} value={sg.id}>
+                      {`${i + 1}. ${segmentLabel(sg, i)}${seconds ? ` — ${estimated ? "~" : ""}${seconds.toFixed(1)}s` : ""}`}
+                    </option>
+                  );
+                })}
               </select>
             </Field>
           )}

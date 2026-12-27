@@ -5,7 +5,7 @@ import { inventoryStore } from "../src/data/sqlite/mcpInventory.js";
 import { editedVersions, missesEdit } from "../src/data/sqlite/showEdits.js";
 import { permits } from "../src/util/agent/permissions.js";
 import { inventoryTool } from "../src/util/mcp/inventory/index.js";
-import { decideReview, reviewSummary } from "../src/util/mcp/inventory/reviews.js";
+import { decideReview, decideReviews, reviewInbox, reviewSummary } from "../src/util/mcp/inventory/reviews.js";
 
 const pack = JSON.stringify({ pack_shell_data: { shells: [
   { number: 1, description: "Red peony", colors: ["#FF0000"] }, { number: 2, description: "Blue ring", colors: ["#0000FF"] },
@@ -248,4 +248,17 @@ test("manual sequences allow swaps but not timeline steps", t => {
 test("editing saved shows is its own permission", () => {
   assert.equal(permits(["inventory", "shows", "drafts", "changes"], "show_edit_propose"), false);
   assert.equal(permits(["inventory", "showEdits"], "show_edit_propose"), true);
+});
+
+test("the pending list summarizes show changes and waits while a show is loaded", t => {
+  const { db, store, propose, show } = fixture(t, [cakeCue(1, 10, "RX1", 3)]);
+  propose({ op: "swap_receiver", from: "RX1", to: "RX3" });
+  const [review] = reviewInbox(store);
+  assert.deepEqual([review.items[0].target, review.items[0].detail], ["show:7", "1 cue changed"]);
+  const body = { action: "apply", reviews: [{ id: review.id, revision: review.revision, indices: [0] }] };
+  const blocked = decideReviews(db, body, { showLoaded: () => true });
+  assert.deepEqual([blocked.done, blocked.failed[0].error], [0, "A show is loaded. Unload it before changing a saved show."]);
+  assert.equal(show().cues[0].zone, "RX1");
+  assert.equal(decideReviews(db, body).done, 1);
+  assert.equal(show().cues[0].zone, "RX3");
 });

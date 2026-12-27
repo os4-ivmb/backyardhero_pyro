@@ -127,6 +127,7 @@ function Review({ id }) {
   const stock = kind === "stock_propose";
   const batch = !stock && items.length > 1;
   const pending = item.status === "pending";
+  const savable = items.flatMap((row, i) => ready(row) ? [i] : []);
   const submit = async data => {
     if (busy) return;
     setBusy(true);
@@ -162,7 +163,11 @@ function Review({ id }) {
       <div className={cn("grid gap-4", batch && "md:grid-cols-[15rem_minmax(0,1fr)]")}>
         {batch && (
           <aside className="max-h-[55vh] space-y-1 overflow-auto text-sm">
-            <p className="mb-3 text-xs text-fg-secondary">Select reviewed items to save together.</p>
+            <label className="mb-3 flex gap-2 px-3 text-xs text-fg-secondary">
+              <input type="checkbox" disabled={busy || !savable.length} checked={savable.length > 0 && savable.every(i => selected.includes(i))}
+                onChange={e => setSelected(e.target.checked ? savable : [])} />
+              Select all to save or decline together
+            </label>
             {items.map((row, i) => (
               <div key={i} className={cn("flex gap-2 rounded border px-3 py-2",
                 i === index ? "border-accent bg-surface-2" : "border-transparent bg-surface-1")}>

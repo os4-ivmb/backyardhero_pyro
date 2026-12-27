@@ -8,7 +8,10 @@ export default function McpInventoryReviews() {
   if (!pending.length) return null;
   return (
     <Card padding="none" className="mb-4">
-      <h3 className="border-b border-border-subtle px-4 py-2 text-sm font-semibold">Inventory changes from your agent</h3>
+      <div className="flex items-center justify-between gap-3 border-b border-border-subtle px-4 py-2">
+        <h3 className="text-sm font-semibold">Inventory changes from your agent</h3>
+        <Button size="sm" onClick={() => useAppStore.setState({ agentInboxOpen: true })}>Approve or decline several</Button>
+      </div>
       <ul className="max-h-60 divide-y divide-border-subtle overflow-auto">
         {pending.map(row => (
           <li key={row.id} className="flex items-center gap-3 px-4 py-2">
