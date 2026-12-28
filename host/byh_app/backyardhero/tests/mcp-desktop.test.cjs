@@ -2,6 +2,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
+const { EventEmitter } = require('node:events');
+const { compileFunction } = require('node:vm');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -20,12 +22,68 @@ function fixture(t) {
     decryptString: b => b.reverse().toString(),
   };
   const calls = [];
+  const root = "/Apps/Bob's Backyard Hero/resources";
   const options = { base, app: { isPackaged: true, getPath: () => base }, storage,
-    helper: '/Apps/mcp/byh-desktop.mjs', exe: "/Apps/Bob's Backyard Hero",
+    resources: { root, python: path.join(root, 'python', 'python.exe'), mcpHelper: path.join(root, 'launcher', 'agent_launch.py') },
+    exe: "/Apps/Bob's Backyard Hero",
     register: async definition => calls.push(definition) };
   const result = { id, token: 'test-only', connections: [{ id, client: 'codex' }] };
   return { base, id, storage, calls, options, result };
 }
+
+test('BHAR-26: background invocations never start the desktop or focus a running copy', async () => {
+  const exe = 'C:\\Apps\\Backyard Hero\\Backyard Hero.exe';
+  const id = randomUUID();
+  const base = 'C:\\Users\\Test User\\AppData\\Roaming\\Backyard Hero';
+  const script = 'C:\\Apps\\Backyard Hero\\resources\\mcp\\byh-desktop.mjs';
+  // Exercise the real entry point up to app.whenReady, without Electron,
+  // services, windows or a real single-instance lock.
+  const main = compileFunction(fs.readFileSync(require.resolve('../../../desktop/src/main'), 'utf8'), ['require', 'process']);
+  const calls = [];
+  function start(args) {
+    const app = Object.assign(new EventEmitter(), {
+      getVersion: () => 'test',
+      requestSingleInstanceLock() { calls.push('lock'); return true; },
+      whenReady() { calls.push('start'); return new Promise(() => {}); },
+      isReady() { calls.push('focus'); return false; },
+      exit(code) { calls.push(code); },
+    });
+    const load = name => {
+      if (name === 'electron') return { app };
+      if (name === 'fs') return { writeSync() { throw Error('pipe closed'); } };
+      if (name === './log') return { patchConsole() {}, logger: { info() {}, warn() {} } };
+      if (name === './agentHelper') return {
+        run: async value => calls.push(['serve', value]), printKey: async value => calls.push(['key', value]),
+      };
+      return name.startsWith('.') ? {} : require(name);
+    };
+    main(load, { platform: 'win32', env: {}, argv: [exe, ...args], on() {} });
+    return app;
+  }
+  const background = [
+    [script, id, base], [script], [script.toUpperCase(), id, base], ['"' + script + '" ' + id],
+    ['C:/Apps/Backyard Hero/resources/mcp/byh-mcp.mjs'], ['-ISB', 'agent_launch.py', id, base],
+    ['--byh-mcp=' + id], ['next_launch.js', 'server.js'],
+  ];
+  for (const args of background) {
+    start(args);
+    assert.deepEqual(calls.splice(0), [1]);
+  }
+  start(['--byh-mcp', id]);
+  start(['--byh-mcp-key', id]);
+  await Promise.resolve();
+  assert.deepEqual(calls.splice(0), [['serve', id], ['key', id], 0, 0]);
+
+  const primary = start([]);
+  assert.deepEqual(calls.splice(0), ['lock', 'start']);
+  for (const args of [...background, ['--byh-mcp', id], ['--byh-mcp-key', id]]) {
+    primary.emit('second-instance', {}, [exe, '--original-process-start-time=123', ...args]);
+  }
+  assert.deepEqual(calls, []);
+  primary.emit('second-instance', {}, [exe]);
+  primary.emit('second-instance', {}, [exe, '--updated']);
+  assert.deepEqual(calls, ['focus', 'focus']);
+});
 
 test('desktop stores an OS-encrypted key, rotates in place and deletes on revoke', async t => {
   const { base, id, storage, calls, options, result } = fixture(t);
@@ -53,18 +111,18 @@ test('CLI install failure offers a shell-quoted command without exposing a beare
     }
     const expected = [options.exe, '--byh-mcp', id];
     assert.deepEqual(setup.args.slice(-3), expected);
-    // Electron closes stdin in Windows app processes, so agents there need Node mode.
+    // The client must never need to put the Windows GUI in Node mode.
     const win = registration(client, id, options, 'win32');
+    const command = options.resources.python;
+    const args = ['-ISB', path.join(options.resources.root, 'launcher', 'agent_launch.py'), id, options.base];
     if (client === 'codex') {
       assert.equal(win.command, undefined);
-      assert.deepEqual(win.codex.launch, {
-        command: options.exe, args: [options.helper, id, options.base], env: { ELECTRON_RUN_AS_NODE: '1' },
-      });
+      assert.deepEqual(win.codex.launch, { command, args });
       continue;
     }
     assert.ok(win.command.includes("Bob''s"));
-    assert.deepEqual(win.args.slice(-4), [options.exe, options.helper, id, options.base]);
-    assert.equal(win.args[win.args.indexOf('--env') + 1], 'ELECTRON_RUN_AS_NODE=1');
+    assert.deepEqual(win.args.slice(-5), [command, ...args]);
+    assert.ok(!win.args.includes('--env'));
   }
   result.connections[0].client = 'claudeCode';
   const manual = await configure(result, { action: 'create' }, { ...options, register: async () => { throw new Error(); } });
@@ -82,22 +140,58 @@ test('unavailable OS encryption falls back to explicit manual setup', async t =>
   assert.ok(!fs.existsSync(path.join(base, 'agent-keys', id)));
 });
 
-test('Windows Codex registers without a CLI and preserves existing settings on retry or failure', async t => {
-  const { base, id, options, result } = fixture(t);
-  let python;
+function findPython() {
   for (const bin of ['python3', 'python', 'python3.12', 'python3.13', 'python3.11']) {
     try {
-      python = execFileSync(bin, ['-ISB', '-c', 'import sys, tomllib; print(sys.executable)'],
+      return execFileSync(bin, ['-ISB', '-c', 'import sys, tomllib; print(sys.executable)'],
         { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-      break;
     } catch { /* Try a Python with tomllib, as shipped in the desktop app. */ }
   }
+}
+
+test('Windows paired clients use the bundled launcher even without client environment settings', t => {
+  const { base, id, options } = fixture(t);
+  const python = findPython();
+  if (!python) return t.skip('requires Python 3.11+');
+  const installDir = path.join(base, "Renée O'Neil", 'Backyard Hero');
+  const root = path.join(installDir, 'resources');
+  fs.mkdirSync(path.join(root, 'launcher'), { recursive: true });
+  fs.copyFileSync(path.resolve(__dirname, '../../../desktop/launcher/agent_launch.py'),
+    path.join(root, 'launcher', 'agent_launch.py'));
+  // A stand-in for Electron verifies its mode and the inherited stdio pipes.
+  fs.copyFileSync(process.execPath, path.join(installDir, 'Backyard Hero.exe'), fs.constants.COPYFILE_FICLONE);
+  fs.mkdirSync(path.join(root, 'mcp'));
+  fs.writeFileSync(path.join(root, 'mcp', 'byh-desktop.mjs'), `
+    if (process.env.ELECTRON_RUN_AS_NODE !== '1') process.exit(1);
+    for await (const line of process.stdin) process.stdout.write(JSON.stringify([line.toString(), ...process.argv.slice(2)]));
+  `);
+  fs.writeFileSync(path.join(root, 'mcp', 'byh-mcp.mjs'), 'console.log(process.env.ELECTRON_RUN_AS_NODE, process.env.BYH_URL)');
+  options.resources = { python, root, mcpHelper: path.join(root, 'launcher', 'agent_launch.py') };
+  const { launch } = registration('codex', id, options, 'win32').codex;
+  for (const client of ['claudeDesktop', 'gemini']) {
+    assert.deepEqual(registration(client, id, options, 'win32').launch, launch);
+  }
+  const { ELECTRON_RUN_AS_NODE, ...env } = process.env;
+  const opts = { env, input: 'ping', encoding: 'utf8', timeout: 10000 };
+  const out = execFileSync(launch.command, launch.args, opts);
+  assert.deepEqual(JSON.parse(out), ['ping', id, base]);
+  env.BYH_URL = 'http://127.0.0.1:1777';
+  const manual = execFileSync(launch.command, [...launch.args.slice(0, 2), '--manual'], opts);
+  assert.equal(manual.trim(), '1 ' + env.BYH_URL);
+});
+
+test('Windows Codex registers without a CLI and preserves existing settings on retry or failure', async t => {
+  const { base, id, options, result } = fixture(t);
+  const python = findPython();
   if (!python) return t.skip('requires Python 3.11+');
   const env = { ...process.env, PATH: '', CODEX_HOME: '' };
   options.platform = 'win32';
-  options.exe = "C:\\Users\\Renée O'Neil\\Backyard Hero\\Backyard Hero.exe";
-  options.helper = path.win32.join(path.win32.dirname(options.exe), 'resources', 'mcp', 'byh-desktop.mjs');
-  options.resources = { python, root: path.resolve(__dirname, '../../../desktop') };
+  const installDir = path.join(base, "Renée O'Neil", 'Backyard Hero');
+  const root = path.join(installDir, 'resources');
+  fs.mkdirSync(path.join(root, 'launcher'), { recursive: true });
+  fs.copyFileSync(path.resolve(__dirname, '../../../desktop/launcher/register_codex.py'),
+    path.join(root, 'launcher', 'register_codex.py'));
+  options.resources = { python, root, mcpHelper: path.join(root, 'launcher', 'agent_launch.py') };
   options.register = (setup, context) => install(setup, context, env, async (bin, args, opts) => {
     assert.equal(bin, python);
     assert.ok(!JSON.stringify(args).includes(result.token));
@@ -106,7 +200,7 @@ test('Windows Codex registers without a CLI and preserves existing settings on r
   const first = await configure(result, { action: 'create' }, options);
   assert.ok(first.installed, first.warning);
   const { server, launch } = first.setup.codex;
-  assert.deepEqual(launch, { command: options.exe, args: [options.helper, id, base], env: { ELECTRON_RUN_AS_NODE: '1' } });
+  assert.deepEqual(launch, { command: python, args: ['-ISB', path.join(root, 'launcher', 'agent_launch.py'), id, base] });
   const file = path.join(base, '.codex', 'config.toml');
   const contents = fs.readFileSync(file, 'utf8');
   assert.ok(!JSON.stringify(first).includes(result.token) && !contents.includes(result.token));
@@ -124,7 +218,19 @@ test('Windows Codex registers without a CLI and preserves existing settings on r
   fs.writeFileSync(custom, before);
   assert.ok((await retry()).installed);
   assert.equal(fs.readFileSync(custom, 'utf8'), before + '\r\n\r\n' + contents);
-  for (const existing of ['[broken', 'mcp_servers = {}', '[mcp_servers."' + server + '"]\ncommand = "private"']) {
+  const legacy = [
+    '[mcp_servers.' + server + ']',
+    'command = ' + JSON.stringify(path.join(installDir, 'Backyard Hero.exe')),
+    'args = [' + [path.join(root, 'mcp', 'byh-desktop.mjs'), id, base].map(v => JSON.stringify(v)).join(', ') + ']',
+    '[mcp_servers.' + server + '.env]', '"ELECTRON_RUN_AS_NODE" = "1"', '',
+  ].join('\r\n');
+  const prefix = '\uFEFF' + before + '\r\n\r\n';
+  const suffix = '\r\n# keep this too\r\n[other]\r\nflag = true\r\n';
+  fs.writeFileSync(custom, prefix + legacy + suffix);
+  assert.ok((await retry()).installed);
+  assert.equal(fs.readFileSync(custom, 'utf8'), prefix + contents + suffix);
+  for (const existing of ['[broken', 'mcp_servers = {}', '[mcp_servers."' + server + '"]\ncommand = "private"',
+    legacy.replace(id, randomUUID()), legacy + 'CUSTOM = "keep"', legacy.replace('args =', '# keep\r\nargs =')]) {
     fs.writeFileSync(custom, existing);
     const failed = await retry();
     assert.ok(failed.warning && !failed.installed && !failed.missing);

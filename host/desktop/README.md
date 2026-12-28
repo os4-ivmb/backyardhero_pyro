@@ -42,7 +42,9 @@ In the main desktop window, open **Settings → AI agents**, turn on
 **Allow agents to connect (MCP)** and choose **Connect an agent**. Choose
 permissions and click **Connect**. Windows users can pair the Codex desktop
 app without installing the CLI or opening PowerShell. Keep BYH open and
-restart Codex. For an unfinished connection, choose **Manage → Set up again**.
+restart Codex. For an unfinished connection or an older Windows registration,
+choose **Manage → Set up again**. The Windows client starts a bundled Python
+launcher, which runs the stdio helper with Electron in Node mode.
 BYH uses the CLI for Codex on other platforms and for Claude Code, and
 adds itself to the settings files of Claude Desktop and Antigravity (Gemini). No separate Node.js
 installation is needed. Other clients can use the local HTTP endpoint

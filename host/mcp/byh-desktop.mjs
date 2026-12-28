@@ -2,7 +2,7 @@
 //
 // On Windows, Electron always reports stdin as closed in an app process, so
 // a helper running there exits before its first request and shows no error.
-// Agents on Windows start this file with ELECTRON_RUN_AS_NODE=1, which reads
+// On Windows, launcher/agent_launch.py sets ELECTRON_RUN_AS_NODE=1 to read
 // stdin normally. The OS key store needs an app process, so a short-lived
 // one reads the key (see desktop/src/agentHelper.js).
 import { execFile } from "node:child_process";

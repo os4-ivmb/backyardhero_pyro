@@ -25,6 +25,15 @@ const {
   app, BrowserWindow, Tray, Menu, shell, nativeImage, ipcMain, dialog, powerMonitor, Notification,
 } = require('electron');
 
+// Older Windows MCP entries run this executable as Node. If a client drops
+// ELECTRON_RUN_AS_NODE, the script lands here instead. A client may kill
+// its child on timeout, so reject this before the desktop takes the lock.
+function isBackgroundLaunch(argv = []) {
+  return argv.some(arg =>
+    /(?:^|[\\/"'\s])(?:byh-(?:desktop|mcp)\.mjs|agent_launch\.py|next_launch\.js)(?=$|["'\s])/i.test(arg) ||
+    /^--byh-mcp(?:-key)?(?:$|[=\s])/i.test(arg));
+}
+
 const agentMode = ['--byh-mcp', '--byh-mcp-key'].find(flag => process.argv.includes(flag));
 if (agentMode) {
   const id = process.argv[process.argv.indexOf(agentMode) + 1];
@@ -32,6 +41,14 @@ if (agentMode) {
   (agentMode === '--byh-mcp-key' ? helper.printKey(id) : helper.run(id)).then(() => app.exit(0), () => {
     process.stderr.write('Could not open the Backyard Hero agent connection.\n', () => app.exit(1));
   });
+  return;
+}
+
+if (isBackgroundLaunch(process.argv)) {
+  // Windows app mode cannot service a stdio connection. Never execute a
+  // script path supplied by a caller. The client may have closed stderr.
+  try { fs.writeSync(2, 'Invalid Backyard Hero helper launch. Check the client settings.\n'); } catch {}
+  app.exit(1);
   return;
 }
 
@@ -113,12 +130,26 @@ function onProcessError(kind, err) {
 process.on('uncaughtException', (err) => onProcessError('uncaughtException', err));
 process.on('unhandledRejection', (err) => onProcessError('unhandledRejection', err));
 
+// The second process exits immediately. Pass its parent PID to the running
+// copy so we can identify a repeated launcher without logging its arguments.
+function logLauncher(kind, parentPid) {
+  if (!isWin || !Number.isSafeInteger(parentPid) || parentPid <= 0) return;
+  procutil.windowsImageName(parentPid).then(name => {
+    logger.info(`${kind} parent: ${name || 'unknown'} (pid ${parentPid})`);
+  }).catch(() => {});
+}
+
 // Single-instance: a second launch should focus the existing window rather
 // than spin up a second copy of the whole service stack on the same ports.
-if (!app.requestSingleInstanceLock()) {
+if (!app.requestSingleInstanceLock({ parentPid: process.ppid })) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, argv, _cwd, data) => {
+    logLauncher('second-instance', data?.parentPid);
+    if (isBackgroundLaunch(argv)) {
+      logger.warn('second-instance: ignored background helper');
+      return;
+    }
     logger.info('second-instance: focusing the existing window');
     focusOrCreate();
   });
@@ -760,8 +791,9 @@ async function main() {
   logmod.init(dirs.logDir);
   logger.info(
     `start v${app.getVersion()} ${process.platform}/${process.arch} electron ${process.versions.electron} ` +
-      `packaged=${app.isPackaged} exe=${process.execPath} resources=${resources.root} userData=${dirs.base}`
+      `pid=${process.pid} packaged=${app.isPackaged} exe=${process.execPath} resources=${resources.root} userData=${dirs.base}`
   );
+  logLauncher('start', process.ppid);
   const runtimeCfg = loadRuntimeConfig();
 
   if (await offerMoveToApplications()) return; // the app relaunches from /Applications
@@ -796,7 +828,7 @@ async function main() {
     const result = await response.json();
     if (!response.ok) return { error: result.error || 'Could not update agent access.' };
     return agentSetup.configure(result, operation, {
-      app, storage: require('electron').safeStorage, base: dirs.base, resources, helper: resources.mcpDesktopHelper,
+      app, storage: require('electron').safeStorage, base: dirs.base, resources,
     });
   });
 

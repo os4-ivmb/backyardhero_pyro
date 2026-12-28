@@ -32,6 +32,8 @@ const resourcesRoot = isPackaged
   : path.join(__dirname, '..', 'resources');
 
 const isWin = process.platform === 'win32';
+const launcherDir = path.join(isPackaged ? resourcesRoot : path.join(__dirname, '..'), 'launcher');
+const mcpDir = path.join(isPackaged ? resourcesRoot : path.join(__dirname, '..', '..'), 'mcp');
 
 function pythonBin() {
   // python-build-standalone lays out a normal install tree.
@@ -60,13 +62,13 @@ const resources = {
   // Desktop-only launchers: stop each service when the main process goes
   // away (crash, force quit). Copied out of desktop/launcher by
   // build-resources; in `npm start` dev they are read from the source tree.
-  pyLauncher: path.join(isPackaged ? path.join(resourcesRoot, 'launcher') : path.join(__dirname, '..', 'launcher'), 'byh_launch.py'),
-  nextLauncher: path.join(isPackaged ? path.join(resourcesRoot, 'launcher') : path.join(__dirname, '..', 'launcher'), 'next_launch.js'),
-  // MCP helper a local agent starts on this app's own Electron binary. The
-  // Settings screen shows its path. In `npm start` dev it is the source copy.
-  mcpHelper: path.join(isPackaged ? path.join(resourcesRoot, 'mcp') : path.join(__dirname, '..', '..', 'mcp'), 'byh-mcp.mjs'),
-  // The same for an agent paired with a key (byh-desktop.mjs says why).
-  mcpDesktopHelper: path.join(isPackaged ? path.join(resourcesRoot, 'mcp') : path.join(__dirname, '..', '..', 'mcp'), 'byh-desktop.mjs'),
+  pyLauncher: path.join(launcherDir, 'byh_launch.py'),
+  nextLauncher: path.join(launcherDir, 'next_launch.js'),
+  // Settings gives Windows clients the Python launcher for both paired and
+  // manual connections. Elsewhere the manual command uses Electron as Node.
+  mcpHelper: isWin ? path.join(launcherDir, 'agent_launch.py') : path.join(mcpDir, 'byh-mcp.mjs'),
+  // Paired connections on macOS and Linux load this in an app process.
+  mcpDesktopHelper: path.join(mcpDir, 'byh-desktop.mjs'),
   // ffmpeg is optional (only the firing-profile audio feature needs it).
   ffmpeg: path.join(resourcesRoot, 'ffmpeg', isWin ? 'ffmpeg.exe' : 'ffmpeg'),
 };

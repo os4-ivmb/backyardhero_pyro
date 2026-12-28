@@ -36,13 +36,13 @@ function readKey(base, id, storage) {
 
 const serverName = id => 'backyard-hero-' + id.slice(0, 8);
 
-// `host` holds this installation's paths: { exe, base, helper }.
-function registration(client, id, { exe, base, helper }, platform = process.platform) {
+function registration(client, id, { exe, base, resources }, platform = process.platform) {
   const windows = platform === 'win32';
   const server = serverName(id);
-  // See mcp/byh-desktop.mjs for why Windows needs plain Node mode.
+  // A client may drop environment variables or probe its configured command
+  // without arguments. Never register the GUI as the Windows command.
   const launch = windows
-    ? { command: exe, args: [helper, id, base], env: { ELECTRON_RUN_AS_NODE: '1' } }
+    ? { command: resources.python, args: ['-ISB', resources.mcpHelper, id, base] }
     : { command: exe, args: ['--byh-mcp', id] };
   if (Object.hasOwn(jsonClients, client)) {
     const json = JSON.stringify({ mcpServers: { [server]: launch } }, null, 2);
@@ -52,10 +52,8 @@ function registration(client, id, { exe, base, helper }, platform = process.plat
   if (codex && windows) return { codex, windows };
   const cli = client === 'codex' ? 'codex' : 'claude';
   const scope = client === 'codex' ? [] : ['--scope', 'user'];
-  const env = Object.entries(launch.env || {}).flatMap(([key, value]) => ['--env', key + '=' + value]);
-  // Claude's --env takes several values, so another option has to follow it.
-  const args = ['mcp', 'add', ...env, ...(client === 'codex' ? [] : ['--transport', 'stdio']), ...scope,
-    server, '--', exe, ...launch.args];
+  const args = ['mcp', 'add', ...(client === 'codex' ? [] : ['--transport', 'stdio']), ...scope,
+    server, '--', launch.command, ...launch.args];
   const quote = value => /^[a-zA-Z0-9./_-]+$/.test(value) ? value :
     "'" + value.replaceAll("'", windows ? "''" : "'\\''") + "'";
   return { cli, args, remove: ['mcp', 'remove', ...scope, server], windows, codex,
@@ -205,7 +203,7 @@ function failure(err) {
   return text && `The error was: ${text.length > 300 ? text.slice(0, 300) + '…' : text}`;
 }
 
-async function configure(result, operation, { app, storage, base, helper, resources,
+async function configure(result, operation, { app, storage, base, resources,
   env = process.env, platform = process.platform, exe = process.execPath, register = install }) {
   if (result.error) return result;
   const { action } = operation;
@@ -231,7 +229,7 @@ async function configure(result, operation, { app, storage, base, helper, resour
   if (!app.isPackaged || process.env.APPIMAGE || /^\/Volumes\/Backyard Hero|\/AppTranslocation\//.test(exe)) {
     return { ...result, warning: 'Automatic setup requires a permanent desktop installation.' };
   }
-  const setup = registration(client, state.id, { exe, base, helper }, platform);
+  const setup = registration(client, state.id, { exe, base, resources }, platform);
   if (again) {
     if (!fs.existsSync(keyFile(base, state.id))) return { error: 'The saved key is missing. Replace the key, then try again.' };
   } else {

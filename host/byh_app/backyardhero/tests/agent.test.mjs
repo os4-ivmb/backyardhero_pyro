@@ -185,12 +185,16 @@ test("installed apps use HTTP for both CLIs and the bundled runtime for Claude D
     assert.deepEqual(words.trim().split("\n"), ["mcp", "add", "--transport", "http", "--scope", "user", "backyard-hero",
       "http://127.0.0.1:1776/api/mcp"]);
   }
-  const win = connectInfo({ env: { BYH_MCP_HELPER: "C:\\Apps\\Backyard Hero\\resources\\mcp\\byh-mcp.mjs" },
+  const win = connectInfo({ env: { BYH_MCP_HELPER: "C:\\Apps\\Backyard Hero\\resources\\launcher\\agent_launch.py",
+    PYTHON_PATH: "C:\\Apps\\Backyard Hero\\resources\\python\\python.exe" },
     execPath: "C:\\Apps\\Backyard Hero\\Backyard Hero.exe", platform: "win32" });
   assert.equal(win.codex, "codex mcp add backyard-hero --url http://127.0.0.1:1776/api/mcp");
   assert.equal(win.claudeCode, info.claudeCode);
   assert.equal(win.codex, info.codex);
-  assert.match(JSON.parse(win.json).mcpServers["backyard-hero"].command, /Backyard Hero.exe$/);
+  assert.deepEqual(JSON.parse(win.json).mcpServers["backyard-hero"], {
+    command: "C:\\Apps\\Backyard Hero\\resources\\python\\python.exe",
+    args: ["-ISB", "C:\\Apps\\Backyard Hero\\resources\\launcher\\agent_launch.py", "--manual"], env: {},
+  });
 });
 
 test("a path that will not last is never offered", () => {

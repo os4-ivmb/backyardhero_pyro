@@ -14,7 +14,7 @@ export function connectInfo({
   if (!origin) return { url: null };
   const url = origin + "/api/mcp";
   const address = url.includes("[") ? `"${url}"` : url;
-  const bundled = Boolean(env.BYH_MCP_HELPER && !env.APPIMAGE);
+  const bundled = Boolean(env.BYH_MCP_HELPER && !env.APPIMAGE && (platform !== "win32" || env.PYTHON_PATH));
   const temporary = bundled && platform === "darwin" && /^\/Volumes\/Backyard Hero|\/AppTranslocation\//.test(execPath);
   const info = {
     url,
@@ -22,13 +22,13 @@ export function connectInfo({
     codex: `codex mcp add ${SERVER} --url ${address}`,
     bundled,
     temporary,
+    windows: platform === "win32",
   };
   if (bundled && !temporary) {
-    const launch = {
-      command: execPath,
-      args: [env.BYH_MCP_HELPER],
-      env: { ELECTRON_RUN_AS_NODE: "1", ...(origin === DESKTOP_ORIGIN ? {} : { BYH_URL: origin }) },
-    };
+    const variables = origin === DESKTOP_ORIGIN ? {} : { BYH_URL: origin };
+    const launch = info.windows
+      ? { command: env.PYTHON_PATH, args: ["-ISB", env.BYH_MCP_HELPER, "--manual"], env: variables }
+      : { command: execPath, args: [env.BYH_MCP_HELPER], env: { ELECTRON_RUN_AS_NODE: "1", ...variables } };
     info.json = JSON.stringify({ mcpServers: { [SERVER]: launch } }, null, 2);
   }
   return info;

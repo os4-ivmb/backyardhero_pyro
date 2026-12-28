@@ -228,10 +228,10 @@ function MissingClient({ client, setup, busy, onRetry, onClaudeDesktop }) {
   );
 }
 
-export function AgentSetup({ connection, result, info, busy, onRetry, onClaudeDesktop }) {
+export function AgentSetup({ connection, verified, result, info, busy, onRetry, onClaudeDesktop }) {
   const { setup, warning, installed, rotated, missing } = result;
   const { client } = connection;
-  if (connection.last_used) return (
+  if (verified) return (
     <div role="status" className="flex flex-col items-center gap-3 py-4 text-center">
       <MdCheck className="size-10 rounded-full bg-surface-3 p-2 text-ok-fg" />
       <h4 className="text-base font-semibold text-fg-primary">{connection.name} connected</h4>
@@ -270,7 +270,7 @@ export function AgentSetup({ connection, result, info, busy, onRetry, onClaudeDe
         </>
       ) : manual}
       <p role="status" className="flex items-center gap-2 border-t border-border-subtle pt-3 text-fg-secondary">
-        <span className="size-2 rounded-full bg-warn" />Waiting for the first authenticated request…
+        <span className="size-2 rounded-full bg-warn" />Waiting for an authenticated request…
       </p>
     </div>
   );

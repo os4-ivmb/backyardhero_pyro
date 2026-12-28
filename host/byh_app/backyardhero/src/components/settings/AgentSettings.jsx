@@ -121,7 +121,9 @@ export default function AgentSettings() {
 
   const step = dialog?.step;
   const row = state?.connections.find(c => c.id === dialog?.id) || dialog?.draft;
-  const waiting = step === "setup" && row && !row.last_used;
+  // A repaired registration needs a fresh request to verify it.
+  const verified = step === "setup" && row?.last_used && row.last_used !== dialog.previousUse;
+  const waiting = step === "setup" && row && !verified;
   useEffect(() => {
     if (!state || busy || (step && !waiting)) return;
     const timer = setInterval(() => request({ action: "list" }, true), waiting ? 2000 : 30000);
@@ -164,7 +166,9 @@ export default function AgentSettings() {
   const close = () => { if (!busy) show(null); };
   const run = async op => {
     const result = await request(op);
-    if (result) show(result.id ? "setup" : null, result.id, { result });
+    if (result) show(result.id ? "setup" : null, result.id, {
+      result, previousUse: result.connections.find(c => c.id === result.id)?.last_used,
+    });
   };
   const setUp = () => run({ action: "register", id: row.id });
   // Add the replacement first, so a failure leaves the current connection.
@@ -179,7 +183,7 @@ export default function AgentSettings() {
   };
   const confirm = confirmations[step];
   const titles = { choose: "Connect an agent", edit: row?.id ? "Edit permissions" : row?.client === "other" ? "Connect an MCP client" : "Connect " + clients[row?.client],
-    manage: row?.name, setup: row?.last_used ? "Connection verified" : "Set up " + row?.name };
+    manage: row?.name, setup: verified ? "Connection verified" : "Set up " + row?.name };
   const { enabled, required, connections } = state;
   return (
     <div className="min-w-0 space-y-4 text-sm text-fg-secondary">
@@ -227,7 +231,7 @@ export default function AgentSettings() {
           <p>{clients[row.client]} · {status(row)}</p>
           <ul className="list-disc space-y-1 pl-5">{row.scopes.map(scope => <li key={scope}>{permissions[scope]}</li>)}</ul>
           <div className="flex flex-wrap gap-2">
-            {desktop && row.client !== "other" && !row.last_used &&
+            {desktop && row.client !== "other" && (!row.last_used || info.windows) &&
               <Button size="sm" variant="primary" disabled={busy || row.paused || !enabled} onClick={setUp}>Set up again</Button>}
             <Button size="sm" disabled={busy} onClick={() => show("edit", row.id)}>Edit permissions</Button>
             <Button size="sm" disabled={busy} onClick={() => run({ action: "pause", id: row.id, paused: !row.paused })}>{row.paused ? "Resume" : "Pause"}</Button>
@@ -245,7 +249,7 @@ export default function AgentSettings() {
         </div>}
         {step === "setup" && !row && <p role="status">This connection was revoked.</p>}
         {step === "setup" && row && <>
-          <AgentSetup connection={row} result={dialog.result} info={info} busy={busy} onRetry={setUp}
+          <AgentSetup connection={row} verified={verified} result={dialog.result} info={info} busy={busy} onRetry={setUp}
             onClaudeDesktop={useClaudeDesktop} />
           <div className="mt-4 flex justify-end"><Button variant="primary" onClick={close}>Done</Button></div>
         </>}

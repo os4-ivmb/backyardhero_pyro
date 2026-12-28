@@ -39,8 +39,8 @@ the dialog. Configure the key as a bearer token. The desktop URL is
 prompt, URL, shell history or shared configuration. Clients send credentials
 automatically on each request.
 
-If a connection has never been used, **Manage → Set up again** repeats the
-setup. On Windows, use it for connections made with 0.43.3 or earlier. Their
+**Manage → Set up again** repeats setup for an unused connection or any
+paired Windows desktop connection. On Windows, use it for connections made with 0.43.3 or earlier. Their
 helper closed as soon as an agent started it. Version 0.43.4 set up Claude
 Desktop with an extension. Remove that one in Claude Desktop under
 **Settings → Desktop app → Extensions**, then use **Set up again**.
@@ -61,9 +61,9 @@ open its settings and check the fields against the values in BYH.
 | --- | --- |
 | Name | Copy the server name from BYH, including the suffix. |
 | Type | Select **STDIO**. |
-| Command to launch | Copy the path to the Backyard Hero executable from BYH. |
-| Arguments | Paste argument 1 into the first row. Click **+ Add argument** for argument 2, then again for argument 3. Keep them in order. |
-| Environment variables | In the same row, enter `ELECTRON_RUN_AS_NODE` under **Key** and `1` under **Value**. |
+| Command to launch | Copy the path to BYH’s bundled `python.exe` from the setup dialog. |
+| Arguments | Paste all four arguments in order, one per row, starting with `-ISB`. |
+| Environment variables | Leave blank. The launcher sets Node mode itself. |
 | Environment variable passthrough | Leave blank. |
 | Working directory | Leave blank. |
 
@@ -74,6 +74,19 @@ at `%USERPROFILE%\.codex\config.toml`, or `config.toml` in `CODEX_HOME` if set.
 The entry includes the helper paths and connection ID. The key stays encrypted
 in BYH. Setup preserves other settings and leaves conflicting entries unchanged.
 A WSL agent has its own environment and may use a different file.
+
+#### If BYH opens unexpectedly on Windows
+
+Fully quit Codex, then choose **Quit** from the BYH tray icon. If the
+unexpected launches stop, disable the affected `backyard-hero-…` server in
+Codex until you update BYH. Pausing a connection in BYH blocks requests.
+The client can still start its configured command.
+
+After updating, use **Settings → AI agents → Manage → Set up again** and
+restart Codex. This keeps your key and permissions and upgrades an unchanged
+BYH entry that launched `Backyard Hero.exe` directly. For a customized
+entry, check the manual settings above. Re-enable the server in Codex when
+its command points to the bundled launcher.
 
 #### Workaround for version 0.43.3
 

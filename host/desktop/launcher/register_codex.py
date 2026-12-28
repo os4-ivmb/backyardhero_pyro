@@ -19,6 +19,19 @@ def read_config(file):
     return file.read_bytes()
 
 
+def section(server, launch, newline):
+    # JSON basic strings and string arrays have the same escapes in TOML.
+    lines = [
+        f"[mcp_servers.{server}]",
+        "command = " + json.dumps(launch["command"], ensure_ascii=False),
+        "args = " + json.dumps(launch["args"], ensure_ascii=False),
+    ]
+    if launch.get("env"):
+        lines.append(f"[mcp_servers.{server}.env]")
+        lines.extend(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in launch["env"].items())
+    return (newline.join(lines) + newline).encode("utf-8")
+
+
 def register(directory, server, launch):
     if not directory.is_absolute() or directory.drive.startswith("\\\\"):
         return "unsupported"
@@ -28,32 +41,40 @@ def register(directory, server, launch):
     file = directory / "config.toml"
     previous = read_config(file)
     text = (previous or b"").decode("utf-8-sig")
-    servers = tomllib.loads(text).get("mcp_servers", {})
+    config = tomllib.loads(text)
+    servers = config.setdefault("mcp_servers", {})
     if not isinstance(servers, dict):
         return "invalid"
-    if server in servers:
-        return "ok" if servers[server] == launch else "conflict"
-
-    # Keep the original bytes, including comments, formatting and any BOM.
-    # JSON basic strings and string arrays have the same escapes in TOML.
+    if servers.get(server) == launch:
+        return "ok"
     newline = "\r\n" if "\r\n" in text or not text else "\n"
-    lines = [
-        f"[mcp_servers.{server}]",
-        "command = " + json.dumps(launch["command"], ensure_ascii=False),
-        "args = " + json.dumps(launch["args"], ensure_ascii=False),
-        f"[mcp_servers.{server}.env]",
-        *(f"{json.dumps(key)} = {json.dumps(value)}" for key, value in launch["env"].items()),
-    ]
-    section = (newline * 2 if text else "") + newline.join(lines) + newline
-    # Also catches an inline mcp_servers table that can't be extended.
-    if tomllib.loads(text + section)["mcp_servers"][server] != launch:
+    new = section(server, launch, newline)
+    if server in servers:
+        # On "Set up again", replace only an unchanged entry written by BYH
+        # for this exact installation, data folder and connection.
+        _, script, connection, base = launch["args"]
+        root = Path(script).parent.parent
+        legacy = {
+            "command": str(root.parent / "Backyard Hero.exe"),
+            "args": [str(root / "mcp" / "byh-desktop.mjs"), connection, base],
+            "env": {"ELECTRON_RUN_AS_NODE": "1"},
+        }
+        old = section(server, legacy, newline)
+        if servers[server] != legacy or previous.count(old) != 1:
+            return "conflict"
+        updated = previous.replace(old, new)
+    else:
+        updated = (previous or b"") + ((newline * 2).encode() if text else b"") + new
+
+    # Preserve other settings byte for byte, including comments and any BOM.
+    servers[server] = launch
+    if tomllib.loads(updated.decode("utf-8-sig")) != config:
         return "invalid"
 
     tmp = tempfile.NamedTemporaryFile(dir=directory, delete=False)
     try:
         with tmp:
-            tmp.write(previous or b"")
-            tmp.write(section.encode("utf-8"))
+            tmp.write(updated)
         if read_config(file) != previous:
             return "changed"
         os.replace(tmp.name, file)

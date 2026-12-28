@@ -9,6 +9,7 @@
  */
 
 const net = require('net');
+const path = require('path');
 const { execFile } = require('child_process');
 
 const isWin = process.platform === 'win32';
@@ -30,6 +31,15 @@ function pidAlive(pid) {
   } catch (err) {
     return err.code === 'EPERM';
   }
+}
+
+// Launch diagnostics need only the parent's image name. Command lines can
+// contain paths, credentials and the user's prompt.
+async function windowsImageName(pid) {
+  if (!isWin || !Number.isSafeInteger(pid) || pid <= 0 || !process.env.SystemRoot) return null;
+  const tasklist = path.join(process.env.SystemRoot, 'System32', 'tasklist.exe');
+  const row = await run(tasklist, ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH']);
+  return row?.trim().match(/^"([^"\\/\r\n]+\.exe)",/i)?.[1] || null;
 }
 
 /**
@@ -117,4 +127,4 @@ async function portOwner(port) {
   return `${command} (pid ${pid})`;
 }
 
-module.exports = { pidAlive, commandLines, treeKill, waitForExit, portFree, portOwner };
+module.exports = { pidAlive, windowsImageName, commandLines, treeKill, waitForExit, portFree, portOwner };

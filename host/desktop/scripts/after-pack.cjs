@@ -13,7 +13,7 @@
 //      Node reads app.asar differently, so passing there proves nothing.
 //   5. Sends a request to the paired agent helper in the packaged Electron.
 
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -41,10 +41,10 @@ function checkPackagesExist(root) {
  * Answer one agent request through the packaged Electron. The app is not
  * running, so the reply is an error, but it proves stdin and stdout work.
  */
-function checkAgentHelper(exe, root) {
-  const out = execFileSync(exe, [path.join(root, 'mcp', 'byh-desktop.mjs'), 'none', os.tmpdir()], {
+function checkAgentHelper(command, args, env) {
+  const out = execFileSync(command, args, {
     input: '{"jsonrpc":"2.0","id":1,"method":"ping"}\n',
-    encoding: 'utf8', timeout: 60000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    encoding: 'utf8', timeout: 60000, windowsHide: true, env,
   });
   if (!out.trim() || JSON.parse(out).id !== 1) throw new Error('Packaged agent helper does not answer requests');
   console.log('[after-pack] agent helper answers in Electron');
@@ -56,7 +56,10 @@ function checkInElectron(context, root) {
   const exe = context.electronPlatformName === 'darwin'
     ? path.join(context.appOutDir, `${name}.app`, 'Contents', 'MacOS', name)
     : path.join(context.appOutDir, `${name}.exe`);
-  checkAgentHelper(exe, root);
+  if (context.electronPlatformName !== 'win32') {
+    checkAgentHelper(exe, [path.join(root, 'mcp', 'byh-desktop.mjs'), 'none', os.tmpdir()],
+      { ...process.env, ELECTRON_RUN_AS_NODE: '1' });
+  }
   const script = 'const { checkBundle } = require(process.argv[1]);'
     + 'checkBundle(process.argv[2]).then((r) => console.log(JSON.stringify(r)));';
   const out = execFileSync(exe, ['-e', script, path.join(__dirname, '..', 'src', 'bundlecheck.js'), root], {
@@ -94,15 +97,26 @@ exports.default = async (context) => {
       if (process.platform === 'win32') {
         // Verify the packaged registration script and tomllib with no Codex install.
         const { registration, install } = require('../src/agentSetup');
-        const setup = registration('codex', require('node:crypto').randomUUID(), {
-          exe: path.join(context.appOutDir, context.packager.appInfo.productFilename + '.exe'),
-          helper: path.join(root, 'mcp', 'byh-desktop.mjs'), base: dir,
-        });
+        const resources = { root, python: py, mcpHelper: path.join(root, 'launcher', 'agent_launch.py') };
+        const setup = registration('codex', require('node:crypto').randomUUID(), { resources, base: dir });
         const profile = path.join(dir, 'Codex profile');
-        await install(setup, { app: { getPath: () => dir }, resources: { root, python: py } },
+        await install(setup, { app: { getPath: () => dir }, resources },
           { ...process.env, CODEX_HOME: profile });
         if (!fs.readFileSync(path.join(profile, 'config.toml'), 'utf8').includes(setup.codex.server)) {
           throw new Error('Packaged Codex setup did not register the helper');
+        }
+        // Run the actual Windows command with no client-supplied Node mode.
+        const { ELECTRON_RUN_AS_NODE, ...env } = process.env;
+        const { command, args } = setup.codex.launch;
+        checkAgentHelper(command, args, env);
+        // BHAR-26: a legacy registration missing its environment must exit
+        // before the desktop lock, window or service startup.
+        const exe = path.join(context.appOutDir, context.packager.appInfo.productFilename + '.exe');
+        const legacy = spawnSync(exe, [path.join(root, 'mcp', 'byh-desktop.mjs'), 'none', dir], {
+          env: { ...env, APPDATA: dir, LOCALAPPDATA: dir }, windowsHide: true, timeout: 15000,
+        });
+        if (legacy.status !== 1 || fs.existsSync(path.join(dir, 'Backyard Hero', 'data', 'log', 'main.log'))) {
+          throw new Error('Packaged app did not reject an MCP launch missing Node mode');
         }
       }
     } finally {
