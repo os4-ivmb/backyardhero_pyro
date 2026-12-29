@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 
 import { Button, Field, Modal, inputClass, selectClass } from "@/design";
 import { ITEM_TYPE_DMX, lookName, lookProblem, lookSeconds } from "@/util/dmx";
+import { measureHolds } from "@/util/dmxTimeline";
 import LookForm, { blankLook, lightAt, lookTargets } from "./LookForm";
 
 const clock = (sec) => {
@@ -24,7 +25,7 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
  */
 export default function LookDialog({
   isOpen, onClose, onSave, receivers, startTime = 0, editItem = null, preset, stepLabel = null,
-  insertMode = false, itemTypes, onItemType,
+  insertMode = false, itemTypes, onItemType, audioTracks,
 }) {
   const [value, setValue] = useState(null);
   const [label, setLabel] = useState("");
@@ -56,9 +57,10 @@ export default function LookDialog({
   const problem = lookProblem(value, fixture);
   const seconds = lookSeconds(value);
   const automatic = fixture ? lookName(value, fixture) : "";
+  const start = stepLabel ? Number(startTime) || 0 : parseClock(startText);
+  const holdPresets = stepLabel ? [] : measureHolds(audioTracks, start);
 
   const save = () => {
-    const start = stepLabel ? Number(startTime) || 0 : parseClock(startText);
     if (start === null) { setError("Enter the start as minutes:seconds."); return; }
     if (problem) { setError(problem); return; }
     const make = ({ zone, fixture: light }) => ({
@@ -82,7 +84,7 @@ export default function LookDialog({
       eyebrow={stepLabel ? `DMX light · ${stepLabel}` : "DMX light"}
       footerStart={
         <span className="num truncate text-sm text-fg-secondary">
-          {seconds.toFixed(1)} s long · {plural(value.groups.length, "group")} · {plural(targets.length, "fixture")}
+          {seconds.toFixed(2)} s long · {plural(value.groups.length, "group")} · {plural(targets.length, "fixture")}
         </span>
       }
       footer={<>
@@ -107,7 +109,8 @@ export default function LookDialog({
         ) : null}
         {receivers.length ? (
           <>
-            <LookForm receivers={receivers} value={value} onChange={(next) => { setValue(next); setError(null); }} />
+            <LookForm receivers={receivers} value={value} holdPresets={holdPresets}
+              onChange={(next) => { setValue(next); setError(null); }} />
             <div className="grid grid-cols-2 gap-3 border-t border-border-subtle pt-4">
               <Field label="Label" className={stepLabel ? "col-span-2" : undefined}>
                 <input className={inputClass} value={label} placeholder={automatic} onChange={(e) => setLabel(e.target.value)} />

@@ -6222,6 +6222,7 @@ const ShowBuilder = (props) => {
             onClose={closeModal}
             onSave={handleLookSave}
             receivers={lookReceivers}
+            audioTracks={audioTracks}
             startTime={addItemStartTime}
             insertMode={addItemInsertMode}
             itemTypes={ADD_ITEM_TYPES}
@@ -6237,6 +6238,7 @@ const ShowBuilder = (props) => {
             onClose={closeEditModal}
             onSave={handleLookSave}
             receivers={lookReceivers}
+            audioTracks={audioTracks}
             startTime={editingItem?.startTime || 0}
             editItem={editingItem}
             stepLabel={

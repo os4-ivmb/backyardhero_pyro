@@ -109,7 +109,7 @@ export default function ShowLooks() {
           </div>
         )}
       </div>
-      <LookDialog isOpen={!!dialog} onClose={() => setDialog(null)} onSave={save} receivers={receivers}
+      <LookDialog isOpen={!!dialog} onClose={() => setDialog(null)} onSave={save} receivers={receivers} audioTracks={stagedShow.audioTracks}
         editItem={dialog?.item || null} startTime={dialog?.item ? dialog.item.startTime : nextStart}
         stepLabel={manual ? `step ${(dialog?.item ? numberOf(dialog.item.stepId) : target?.number) ?? "?"}` : null} />
     </Section>

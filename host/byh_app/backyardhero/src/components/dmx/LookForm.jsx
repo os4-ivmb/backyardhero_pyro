@@ -167,7 +167,7 @@ function ValueControl({ fixture, group, value, onChange }) {
   );
 }
 
-function GroupCard({ fixture, group, entry, manual, onChange, onRemove }) {
+function GroupCard({ fixture, group, entry, manual, holdPresets, onChange, onRemove }) {
   const set = (change) => onChange({ ...entry, ...change });
   const ends = endings(group);
   const open = entry.holdMs === null;
@@ -178,7 +178,7 @@ function GroupCard({ fixture, group, entry, manual, onChange, onRemove }) {
         <IconButton size="sm" label={`Remove ${group.name}`} onClick={onRemove}><FiX /></IconButton>
       </div>
       <ValueControl fixture={fixture} group={group} value={entry.value || {}} onChange={(value) => set({ value })} />
-      <div className="grid grid-cols-3 gap-3">
+      <div className="grid grid-cols-3 gap-x-3 gap-y-1.5">
         {group.type === "choice" ? (
           <Field label="Change"><p className="flex h-9 items-center text-sm text-fg-muted">At once</p></Field>
         ) : (
@@ -187,7 +187,8 @@ function GroupCard({ fixture, group, entry, manual, onChange, onRemove }) {
           </Field>
         )}
         <Field label="Hold (s)">
-          <SecondsInput ms={entry.holdMs ?? 0} disabled={open} onChange={(holdMs) => set({ holdMs })} aria-label={`${group.name} hold`} />
+          <SecondsInput ms={entry.holdMs ?? 0} disabled={open} step={holdPresets.length ? "0.01" : "0.1"}
+            onChange={(holdMs) => set({ holdMs })} aria-label={`${group.name} hold`} />
         </Field>
         <Field label="Then">
           {open ? <p className="flex h-9 items-center text-sm text-fg-muted">—</p> : (
@@ -197,6 +198,22 @@ function GroupCard({ fixture, group, entry, manual, onChange, onRemove }) {
             </select>
           )}
         </Field>
+        {!open && holdPresets.length > 0 && (
+          <div role="group" aria-label={`${group.name} hold in measures`}
+            className="col-span-3 grid grid-cols-3 gap-1 sm:col-span-1 sm:col-start-2">
+            {holdPresets.map(({ fraction, ms }) => (
+              <button key={fraction} type="button" aria-pressed={entry.holdMs === ms}
+                title={`Set hold to ${fraction} measure (${ms / 1000} s)`}
+                onClick={() => set({ holdMs: ms })}
+                className={cn("rounded-sm border py-1 text-xs transition-colors",
+                  entry.holdMs === ms ? "border-accent bg-accent-muted text-accent-fg"
+                    : "border-border text-fg-secondary hover:border-border-strong hover:bg-surface-3 hover:text-fg-primary")}>
+                <span className="block font-semibold">{fraction} bar</span>
+                <span className="num block">{ms / 1000} s</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
       {manual && !group.holdRequired ? (
         <label className="flex items-center gap-2 text-sm text-fg-secondary">
@@ -208,7 +225,7 @@ function GroupCard({ fixture, group, entry, manual, onChange, onRemove }) {
   );
 }
 
-export default function LookForm({ receivers, value, onChange, manual = false }) {
+export default function LookForm({ receivers, value, onChange, manual = false, holdPresets = [] }) {
   const receiver = receivers.find((r) => String(r.id) === String(value.zone)) || null;
   const fixture = lightAt(receivers, value.zone, value.fixture);
   const chosen = value.groups.map((g) => g.group);
@@ -279,7 +296,7 @@ export default function LookForm({ receivers, value, onChange, manual = false })
         const group = findGroup(fixture, entry.group);
         const remove = () => onChange({ ...value, groups: value.groups.filter((g) => g.group !== entry.group) });
         return group ? (
-          <GroupCard key={entry.group} {...{ fixture, group, entry, manual }} onRemove={remove}
+          <GroupCard key={entry.group} {...{ fixture, group, entry, manual, holdPresets }} onRemove={remove}
             onChange={(next) => onChange({ ...value, groups: value.groups.map((g) => (g.group === entry.group ? next : g)) })} />
         ) : (
           <div key={entry.group} className="flex items-center justify-between rounded border border-warn/40 px-3 py-2 text-sm text-warn-fg">

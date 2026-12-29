@@ -9,6 +9,7 @@ import { computeShots } from "@/util/timelineShots";
 import { sectionShots } from "@/util/simulation/sections";
 import { cn } from "@/design";
 import { isDmxItem, lightOf } from "@/util/dmx";
+import { lookAccentColors } from "@/util/dmxTimeline";
 import LookStrips from "@/components/dmx/LookStrips";
 import {
   anyTrackHasBpm,
@@ -88,6 +89,7 @@ const TimelineItem = memo(function TimelineItem({
     [item, firingProfiles, inventory]
   );
   const color = itemColorOf(item);
+  const accents = isLook ? lookAccentColors(groupMembers || [item], lights) : [];
 
   return (
     <>
@@ -243,13 +245,20 @@ const TimelineItem = memo(function TimelineItem({
         onMouseLeave={() => handlers.mouseLeave()}
       >
         {isLook ? (
-          <div className="flex h-full pointer-events-none overflow-hidden">
+          <div className={cn("flex h-full pointer-events-none overflow-hidden", accents.length > 0 && "pb-1")}>
             <span className="flex w-4 shrink-0 items-center justify-center text-[8px] font-bold text-white" style={{ backgroundColor: color }}>
               <span style={{ writingMode: "vertical-rl", transform: "rotate(180deg)" }}>DMX</span>
             </span>
             {compactItems || hasNoLength ? (
               <span className="self-center truncate pl-1.5 pr-2 font-mono text-[10px] text-white">{fmtDuration(item.duration) || "instant"}</span>
             ) : <LookStrips look={item.dmx} fixture={light} seconds={num(item.duration)} />}
+            {accents.length > 0 && (
+              <span aria-hidden className="absolute inset-x-0 bottom-0 flex h-1 border-t border-white/30">
+                {accents.map((accent) => (
+                  <span key={accent} className="flex-1" style={{ backgroundColor: accent }} />
+                ))}
+              </span>
+            )}
           </div>
         ) : isControl ? (
           <ControlWave item={item} color={color} pxPerSec={pxPerSec} />
