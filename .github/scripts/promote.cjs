@@ -161,12 +161,29 @@ function send(subdir, entries, immutable) {
   }
 }
 
-async function verifyRemote(base, entries) {
-  for (const [name, source] of Object.entries(entries)) {
-    const resp = await fetch(base + '/' + encodeURIComponent(name), {
+// Cloudflare sometimes refuses one runner while serving everyone else. Retry,
+// then log what identifies the refusal in Cloudflare's security events.
+async function fetchPublic(url, name, delays) {
+  for (let attempt = 0; ; attempt++) {
+    const resp = await fetch(url, {
       redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(240000),
     });
-    check(resp.status === 200, 'Cannot verify ' + name + ' HTTP ' + resp.status);
+    if (resp.status === 200) return resp;
+    const refused = [403, 429].includes(resp.status) || resp.status >= 500;
+    const info = ['server', 'cf-ray', 'cf-mitigated'].filter(h => resp.headers.get(h))
+      .map(h => ' ' + h + '=' + resp.headers.get(h)).join('');
+    const message = 'Cannot verify ' + name + ' HTTP ' + resp.status + info;
+    await resp.body?.cancel();
+    check(refused, message);
+    check(attempt < delays.length, message + '. If the link works in a browser, re-run the failed job to get another runner.');
+    console.log(message + '. Trying again.');
+    await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+  }
+}
+
+async function verifyRemote(base, entries, delays = [5000, 15000, 30000]) {
+  for (const [name, source] of Object.entries(entries)) {
+    const resp = await fetchPublic(base + '/' + encodeURIComponent(name), name, delays);
     const hash = crypto.createHash('sha256');
     for await (const bytes of resp.body) hash.update(bytes);
     check(hash.digest('hex') === (Buffer.isBuffer(source) ? digest(source) : fileHash(source)),

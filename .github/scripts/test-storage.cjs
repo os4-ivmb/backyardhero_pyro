@@ -148,6 +148,25 @@ test('public verification checks exact encoded paths and rejects partial or corr
   await verify();
 });
 
+test('public verification retries a refused request and still fails if it never clears', async t => {
+  const { file } = fixture(t);
+  let statuses, calls;
+  t.mock.method(global, 'fetch', async () => {
+    const status = statuses[calls++] ?? 403;
+    return new Response(status === 200 ? body : 'refused', { status, headers: { 'cf-ray': 'abc-YUL' } });
+  });
+  const verify = (...sequence) => {
+    [statuses, calls] = [sequence, 0];
+    return verifyRemote(base + 'desktop', { [exe]: file }, [0, 0]);
+  };
+  await verify(403, 503, 200);
+  assert.equal(calls, 3);
+  await assert.rejects(verify(), /HTTP 403 cf-ray=abc-YUL.*re-run/);
+  assert.equal(calls, 3);
+  await assert.rejects(verify(404), /HTTP 404/);
+  assert.equal(calls, 1);
+});
+
 test('migration selects binaries only, excludes unrelated paths and rejects symlinks', t => {
   const { root } = fixture(t);
   const expected = [];
