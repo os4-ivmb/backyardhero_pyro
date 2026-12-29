@@ -1,27 +1,34 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fixtureIndex } from '../src/util/dmx.js';
-import { lookAccentColors, measureHolds } from '../src/util/dmxTimeline.js';
+import { fixtureIndex, lookSeconds } from '../src/util/dmx.js';
+import { lookAccentColors, measurePresetsAt } from '../src/util/dmxTimeline.js';
 
-test('hold shortcuts follow the track at the look start, including changes of meter', () => {
+test('measure shortcuts follow the track at the look start, including changes of meter', () => {
   const tracks = [
     { bpm: 120, durationSec: 60, firstBeatOffsetSec: 0.25 },
     { bpm: 120, beatsPerMeasure: 3, durationSec: 45 },
     { bpm: 123.25, beatsPerMeasure: 4, durationSec: 60 },
   ];
-  assert.deepEqual(measureHolds(tracks, 59.99), [
+  assert.deepEqual(measurePresetsAt(tracks, 59.99), [
     { fraction: '1', ms: 2000 }, { fraction: '½', ms: 1000 }, { fraction: '¼', ms: 500 },
   ]);
-  assert.deepEqual(measureHolds(tracks, 60).map(h => h.ms), [1500, 750, 380]);
+  assert.deepEqual(measurePresetsAt(tracks, 60).map(h => h.ms), [1500, 750, 380]);
   // Half of the rounded measure would give 980 ms instead of 970 ms.
-  assert.deepEqual(measureHolds(tracks, 110).map(h => h.ms), [1950, 970, 490]);
+  assert.deepEqual(measurePresetsAt(tracks, 110).map(h => h.ms), [1950, 970, 490]);
 });
 
-test('holds stay manual without a beat grid at the specified time', () => {
+test('a position can move for half a measure, hold for a quarter and return at the same speed', () => {
+  const [, half, quarter] = measurePresetsAt([{ bpm: 120, durationSec: 60 }], 5);
+  const move = { group: 'tilt', value: { tilt: 90 }, fadeMs: half.ms, holdMs: quarter.ms };
+  assert.equal(lookSeconds({ groups: [{ ...move, then: 'stay' }] }), 1.5);
+  assert.equal(lookSeconds({ groups: [{ ...move, then: 'home' }] }), 2.5);
+});
+
+test('no measure shortcuts without a beat grid at the specified time', () => {
   const tracks = [{ bpm: 120, durationSec: 10 }, { bpm: null, durationSec: 10 }];
-  for (const start of [null, -1, 10, 21]) assert.deepEqual(measureHolds(tracks, start), []);
-  assert.deepEqual(measureHolds([], 0), []);
-  for (const bpm of [0, -5, Infinity, NaN]) assert.deepEqual(measureHolds([{ bpm, durationSec: 30 }], 5), []);
+  for (const start of [null, -1, 10, 21]) assert.deepEqual(measurePresetsAt(tracks, start), []);
+  assert.deepEqual(measurePresetsAt([], 0), []);
+  for (const bpm of [0, -5, Infinity, NaN]) assert.deepEqual(measurePresetsAt([{ bpm, durationSec: 30 }], 5), []);
 });
 
 const groups = [{ id: 'center', type: 'color' }, { id: 'arms', type: 'color' }, { id: 'tilt', type: 'position' }];

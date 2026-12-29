@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 
 import { Button, Field, Modal, inputClass, selectClass } from "@/design";
 import { ITEM_TYPE_DMX, lookName, lookProblem, lookSeconds } from "@/util/dmx";
-import { measureHolds } from "@/util/dmxTimeline";
+import { measurePresetsAt } from "@/util/dmxTimeline";
 import LookForm, { blankLook, lightAt, lookTargets } from "./LookForm";
 
 const clock = (sec) => {
@@ -58,7 +58,7 @@ export default function LookDialog({
   const seconds = lookSeconds(value);
   const automatic = fixture ? lookName(value, fixture) : "";
   const start = stepLabel ? Number(startTime) || 0 : parseClock(startText);
-  const holdPresets = stepLabel ? [] : measureHolds(audioTracks, start);
+  const measurePresets = stepLabel ? [] : measurePresetsAt(audioTracks, start);
 
   const save = () => {
     if (start === null) { setError("Enter the start as minutes:seconds."); return; }
@@ -109,7 +109,7 @@ export default function LookDialog({
         ) : null}
         {receivers.length ? (
           <>
-            <LookForm receivers={receivers} value={value} holdPresets={holdPresets}
+            <LookForm receivers={receivers} value={value} measurePresets={measurePresets}
               onChange={(next) => { setValue(next); setError(null); }} />
             <div className="grid grid-cols-2 gap-3 border-t border-border-subtle pt-4">
               <Field label="Label" className={stepLabel ? "col-span-2" : undefined}>

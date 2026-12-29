@@ -22,7 +22,7 @@ function LookRow({ look, when, light, labels, lights, disabled, onEdit, onRemove
         <span className="min-w-0 flex-1">
           <span className="block break-words font-medium text-fg-primary">{look.name}</span>
           <span className={`block break-words text-xs ${light ? "text-fg-muted" : "text-danger-fg"}`}>
-            {light ? itemPlace(look, labels, lights) : "This light is no longer in the show"}, {Number(look.duration || 0).toFixed(1)} s
+            {light ? itemPlace(look, labels, lights) : "This light is no longer in the show"}, {Number(look.duration || 0).toFixed(2)} s
           </span>
         </span>
         {colors.map((g) => (

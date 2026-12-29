@@ -167,10 +167,37 @@ function ValueControl({ fixture, group, value, onChange }) {
   );
 }
 
-function GroupCard({ fixture, group, entry, manual, holdPresets, onChange, onRemove }) {
+function MeasureButtons({ group, label, presets, value, onChange, className }) {
+  return (
+    <div role="group" aria-label={`${group.name} ${label.toLowerCase()} in measures`}
+      className={cn("col-span-3 flex items-center gap-2 sm:col-span-1", className)}>
+      <span className="w-16 text-xs text-fg-secondary sm:hidden">{label}</span>
+      <div className="grid flex-1 grid-cols-3 gap-1">
+        {presets.map(({ fraction, ms }) => (
+          <button key={fraction} type="button" aria-pressed={value === ms}
+            title={`Set ${label.toLowerCase()} to ${fraction} measure (${ms / 1000} s)`}
+            onClick={() => onChange(ms)}
+            className={cn("rounded-sm border py-1 text-xs transition-colors",
+              value === ms ? "border-accent bg-accent-muted text-accent-fg"
+                : "border-border text-fg-secondary hover:border-border-strong hover:bg-surface-3 hover:text-fg-primary")}>
+            <span className="block font-semibold">{fraction} bar</span>
+            <span className="num block">{ms / 1000} s</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function GroupCard({ fixture, group, entry, manual, measurePresets, onChange, onRemove }) {
   const set = (change) => onChange({ ...entry, ...change });
   const ends = endings(group);
   const open = entry.holdMs === null;
+  const movement = group.type === "position" ||
+    (group.type === "level" && ["pan", "tilt"].includes(fixtureChannels(fixture)[group.channel - 1]?.does));
+  const hasPresets = measurePresets.length > 0;
+  const setMove = (fadeMs) => set({ fadeMs });
+  const setHold = (holdMs) => set({ holdMs });
   return (
     <div className="flex flex-col gap-3 rounded border border-border bg-surface-2 p-3">
       <div className="flex items-center justify-between gap-2">
@@ -178,17 +205,18 @@ function GroupCard({ fixture, group, entry, manual, holdPresets, onChange, onRem
         <IconButton size="sm" label={`Remove ${group.name}`} onClick={onRemove}><FiX /></IconButton>
       </div>
       <ValueControl fixture={fixture} group={group} value={entry.value || {}} onChange={(value) => set({ value })} />
-      <div className="grid grid-cols-3 gap-x-3 gap-y-1.5">
+      <div className="grid grid-cols-3 items-end gap-x-3 gap-y-1.5">
         {group.type === "choice" ? (
           <Field label="Change"><p className="flex h-9 items-center text-sm text-fg-muted">At once</p></Field>
         ) : (
-          <Field label={group.type === "position" ? "Move time (s)" : "Fade in (s)"}>
-            <SecondsInput ms={entry.fadeMs} onChange={(fadeMs) => set({ fadeMs })} aria-label={`${group.name} fade`} />
+          <Field label={movement ? "Move time (s)" : "Fade in (s)"}>
+            <SecondsInput ms={entry.fadeMs} onChange={setMove} step={movement && hasPresets ? "0.01" : "0.1"}
+              aria-label={`${group.name} ${movement ? "move time" : "fade"}`} />
           </Field>
         )}
         <Field label="Hold (s)">
-          <SecondsInput ms={entry.holdMs ?? 0} disabled={open} step={holdPresets.length ? "0.01" : "0.1"}
-            onChange={(holdMs) => set({ holdMs })} aria-label={`${group.name} hold`} />
+          <SecondsInput ms={entry.holdMs ?? 0} disabled={open} step={hasPresets ? "0.01" : "0.1"}
+            onChange={setHold} aria-label={`${group.name} hold`} />
         </Field>
         <Field label="Then">
           {open ? <p className="flex h-9 items-center text-sm text-fg-muted">—</p> : (
@@ -198,21 +226,12 @@ function GroupCard({ fixture, group, entry, manual, holdPresets, onChange, onRem
             </select>
           )}
         </Field>
-        {!open && holdPresets.length > 0 && (
-          <div role="group" aria-label={`${group.name} hold in measures`}
-            className="col-span-3 grid grid-cols-3 gap-1 sm:col-span-1 sm:col-start-2">
-            {holdPresets.map(({ fraction, ms }) => (
-              <button key={fraction} type="button" aria-pressed={entry.holdMs === ms}
-                title={`Set hold to ${fraction} measure (${ms / 1000} s)`}
-                onClick={() => set({ holdMs: ms })}
-                className={cn("rounded-sm border py-1 text-xs transition-colors",
-                  entry.holdMs === ms ? "border-accent bg-accent-muted text-accent-fg"
-                    : "border-border text-fg-secondary hover:border-border-strong hover:bg-surface-3 hover:text-fg-primary")}>
-                <span className="block font-semibold">{fraction} bar</span>
-                <span className="num block">{ms / 1000} s</span>
-              </button>
-            ))}
-          </div>
+        {hasPresets && movement && (
+          <MeasureButtons group={group} label="Move time" presets={measurePresets} value={entry.fadeMs} onChange={setMove} />
+        )}
+        {hasPresets && !open && (
+          <MeasureButtons group={group} label="Hold" presets={measurePresets} value={entry.holdMs} onChange={setHold}
+            className="sm:col-start-2" />
         )}
       </div>
       {manual && !group.holdRequired ? (
@@ -225,7 +244,7 @@ function GroupCard({ fixture, group, entry, manual, holdPresets, onChange, onRem
   );
 }
 
-export default function LookForm({ receivers, value, onChange, manual = false, holdPresets = [] }) {
+export default function LookForm({ receivers, value, onChange, manual = false, measurePresets = [] }) {
   const receiver = receivers.find((r) => String(r.id) === String(value.zone)) || null;
   const fixture = lightAt(receivers, value.zone, value.fixture);
   const chosen = value.groups.map((g) => g.group);
@@ -296,7 +315,7 @@ export default function LookForm({ receivers, value, onChange, manual = false, h
         const group = findGroup(fixture, entry.group);
         const remove = () => onChange({ ...value, groups: value.groups.filter((g) => g.group !== entry.group) });
         return group ? (
-          <GroupCard key={entry.group} {...{ fixture, group, entry, manual, holdPresets }} onRemove={remove}
+          <GroupCard key={entry.group} {...{ fixture, group, entry, manual, measurePresets }} onRemove={remove}
             onChange={(next) => onChange({ ...value, groups: value.groups.map((g) => (g.group === entry.group ? next : g)) })} />
         ) : (
           <div key={entry.group} className="flex items-center justify-between rounded border border-warn/40 px-3 py-2 text-sm text-warn-fg">

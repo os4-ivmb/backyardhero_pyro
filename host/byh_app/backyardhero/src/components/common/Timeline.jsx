@@ -54,10 +54,10 @@ const formatClock = (sec) => {
 };
 
 // Compact "length" label for the cue box, e.g. "4s", "4.5s", or "1:30".
-const fmtDuration = (sec) => {
+const fmtDuration = (sec, precision = 1) => {
   const s = num(sec);
   if (s <= 0) return "";
-  if (s < 60) return `${Number.isInteger(s) ? s : s.toFixed(1)}s`;
+  if (s < 60) return `${Number.isInteger(s) ? s : s.toFixed(precision)}s`;
   const m = Math.floor(s / 60);
   const r = Math.round(s - m * 60);
   return `${m}:${String(r).padStart(2, "0")}`;
@@ -89,7 +89,7 @@ const TimelineItem = memo(function TimelineItem({
     [item, firingProfiles, inventory]
   );
   const color = itemColorOf(item);
-  const accents = isLook ? lookAccentColors(groupMembers || [item], lights) : [];
+  const accents = isLook && lookAccentColors(groupMembers || [item], lights);
 
   return (
     <>
@@ -245,20 +245,24 @@ const TimelineItem = memo(function TimelineItem({
         onMouseLeave={() => handlers.mouseLeave()}
       >
         {isLook ? (
-          <div className={cn("flex h-full pointer-events-none overflow-hidden", accents.length > 0 && "pb-1")}>
-            <span className="flex w-4 shrink-0 items-center justify-center text-[8px] font-bold text-white" style={{ backgroundColor: color }}>
-              <span style={{ writingMode: "vertical-rl", transform: "rotate(180deg)" }}>DMX</span>
-            </span>
-            {compactItems || hasNoLength ? (
-              <span className="self-center truncate pl-1.5 pr-2 font-mono text-[10px] text-white">{fmtDuration(item.duration) || "instant"}</span>
-            ) : <LookStrips look={item.dmx} fixture={light} seconds={num(item.duration)} />}
+          <div className="flex h-full pointer-events-none overflow-hidden">
+            {/* Extend the accent behind the DMX tag for looks narrower than the tag itself. */}
             {accents.length > 0 && (
-              <span aria-hidden className="absolute inset-x-0 bottom-0 flex h-1 border-t border-white/30">
+              <span aria-hidden className="absolute inset-0 flex">
                 {accents.map((accent) => (
                   <span key={accent} className="flex-1" style={{ backgroundColor: accent }} />
                 ))}
               </span>
             )}
+            <div className={cn("relative flex min-w-0 flex-1", accents.length > 0 && "mb-[3px] bg-surface-inset/75")}>
+              <span className="flex w-4 shrink-0 items-center justify-center text-[8px] font-bold text-white"
+                style={{ backgroundColor: accents.length ? "rgb(255 255 255 / 0.12)" : color }}>
+                <span style={{ writingMode: "vertical-rl", transform: "rotate(180deg)" }}>DMX</span>
+              </span>
+              {compactItems || hasNoLength ? (
+                <span className="self-center truncate pl-1.5 pr-2 font-mono text-[10px] text-white">{fmtDuration(item.duration, 2) || "instant"}</span>
+              ) : <LookStrips look={item.dmx} fixture={light} seconds={num(item.duration)} />}
+            </div>
           </div>
         ) : isControl ? (
           <ControlWave item={item} color={color} pxPerSec={pxPerSec} />

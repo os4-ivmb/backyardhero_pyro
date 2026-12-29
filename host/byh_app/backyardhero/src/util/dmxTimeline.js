@@ -2,7 +2,7 @@ import { DEFAULT_TRACK_BPM, trackAtShowTime } from '../utils/audioTracks.js';
 import { MAX_TIME_MS, findGroup, lightOf, mixColor, toTimeMs } from './dmx.js';
 
 /** Use the same song as the beat grid, even when another track is selected. */
-export function measureHolds(tracks, startTime) {
+export function measurePresetsAt(tracks, startTime) {
   const track = trackAtShowTime(tracks, startTime)?.track;
   if (!Number.isFinite(track?.bpm) || track.bpm <= 0 || !(track.durationSec > 0)) return [];
   const beats = track.beatsPerMeasure > 0 ? track.beatsPerMeasure : DEFAULT_TRACK_BPM.beatsPerMeasure;
