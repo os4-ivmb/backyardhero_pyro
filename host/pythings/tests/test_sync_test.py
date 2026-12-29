@@ -151,7 +151,8 @@ def test_a_real_show_keeps_its_countdown(rig):
     thread.start()
     until(lambda: any(c.startswith('showstart RX1') for c in handler.sent))
     ahead = handler.show_start_time / 1000 - time.time()
-    assert module.SHOW_START_TIME_SECONDS == 25 and 24 < ahead <= 25
+    # The start is rounded to a whole millisecond, so it can be up to 0.5 ms over.
+    assert module.SHOW_START_TIME_SECONDS == 25 and 24 < ahead <= 25.001
     handler.schedule_stop_event.set()
     thread.join(timeout=5)
     assert not thread.is_alive()
