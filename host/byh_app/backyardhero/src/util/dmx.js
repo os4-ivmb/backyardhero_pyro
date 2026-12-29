@@ -575,10 +575,22 @@ export const DMX_FAULTS = [
 ];
 export const faultTexts = (fault) => DMX_FAULTS.filter(([bit]) => fault & bit).map(([, text]) => text);
 
-/** Whether a live receiver has a DMX board: true, false, or null if it has
- *  not been heard. The base repeats DMX status every second. */
-export function reportsDmx(live) {
+// Older bases (including Omni v54) forward the receiver's role in pf, but
+// only DMX-capable bases send the separate dmxupd with frame rate and faults.
+const STATE_FLAG_DMX = 0x20;
+export const DMX_BASE_UPDATE = 'Update the base firmware in Settings → Flash to control DMX lights.';
+
+export function dmxBoardStatus(live, baseSupported) {
   const seen = live?.status?.lmt;
-  if (!seen) return null;
-  return !!live.dmx && seen - live.dmx.at < 5000;
+  if (!seen) return { detected: null, telemetry: null };
+  const flags = live.status.stateFlags;
+  const recent = seen - live.dmx?.at < 5000 ? live.dmx : null;
+  // A cleared role bit supersedes cached telemetry after a receiver reboot.
+  const detected = flags == null ? !!recent : !!(flags & STATE_FLAG_DMX);
+  return { detected, telemetry: detected && baseSupported !== false ? recent : null };
+}
+
+/** True, false, or null if the receiver has not been heard. */
+export function reportsDmx(live) {
+  return dmxBoardStatus(live).detected;
 }

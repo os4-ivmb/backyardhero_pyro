@@ -3,18 +3,19 @@ import { FiX } from "react-icons/fi";
 
 import { Button, IconButton, cn, inputClass } from "@/design";
 import useAppStore from "@/store/useAppStore";
+import useStateFields from "@/store/useStateFields";
 import {
-  DMX_STATES, addressProblem, faultTexts, fixtureChannels, identifyLook, reportsDmx, resolveFixtures,
+  DMX_BASE_UPDATE, DMX_STATES, addressProblem, dmxBoardStatus, faultTexts, fixtureChannels, identifyLook, resolveFixtures,
   savedFixture, sortedFixtures, typeName,
 } from "@/util/dmx";
 import { sendDmx } from "@/util/dmxCommand";
 import FixtureDialog from "./FixtureDialog";
 
-function BoardStatus({ receiver }) {
-  const { dmx } = receiver;
-  const reports = reportsDmx(receiver);
-  if (reports === null) return null;
-  if (!reports) return <p className="text-sm text-warn-fg">No DMX board is reported.</p>;
+function BoardStatus({ detected, dmx, baseSupported }) {
+  if (detected === null) return null;
+  if (!detected) return <p className="text-sm text-warn-fg">No DMX board is reported.</p>;
+  if (baseSupported === false) return <p className="text-sm text-warn-fg">DMX detected. {DMX_BASE_UPDATE}</p>;
+  if (!dmx) return <p className="text-sm text-fg-secondary">DMX detected. Waiting for live status from the base.</p>;
   return (
     <div className="flex flex-col gap-1 text-sm">
       <p className="text-fg-secondary">
@@ -30,6 +31,8 @@ function BoardStatus({ receiver }) {
 export default function ReceiverLights({ id, label, receiver, fixtures, online, editMode, onChange,
   emptyHint = " Unlock the page to add some.", dialogLayer = 0 }) {
   const { dmxTypes, fetchDmxTypes } = useAppStore();
+  const baseSupported = useStateFields(["fw_state.dmx.supported"]).fw_state?.dmx?.supported;
+  const { detected, telemetry } = dmxBoardStatus(online ? receiver : null, baseSupported);
   const [dialog, setDialog] = useState(null); // { fixture } or { fixture: null }
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState(null);
@@ -54,12 +57,12 @@ export default function ReceiverLights({ id, label, receiver, fixtures, online, 
 
   return (
     <div className="flex flex-col gap-2">
-      <BoardStatus receiver={receiver} />
+      <BoardStatus detected={detected} dmx={telemetry} baseSupported={baseSupported} />
       {!shown.length ? <p className="text-sm text-fg-muted">No fixtures yet.{editMode ? "" : emptyHint}</p> : null}
       {shown.map((light) => {
         const count = fixtureChannels(light).length;
         const problem = editMode && light.type ? addressProblem(light.address, count, lights, light.id) : null;
-        const canIdentify = online && light.type && identifyLook(light);
+        const canIdentify = telemetry && light.type && identifyLook(light);
         return (
           <div key={light.id} className="rounded border border-border bg-surface-2 px-2.5 py-1.5">
             <div className={cn("flex items-center gap-2", editMode && "max-sm:flex-wrap")}>
@@ -78,7 +81,8 @@ export default function ReceiverLights({ id, label, receiver, fixtures, online, 
               ) : <span className="num text-sm text-fg-primary">{light.address}</span>}
               {count > 1 ? <span className="num w-12 shrink-0 text-sm text-fg-muted">to {light.address + count - 1}</span> : null}
               <Button size="xs" className="max-sm:ml-auto" disabled={!canIdentify} loading={busy === light.id} onClick={() => identify(light)}
-                title={!online ? "The receiver is not connected" : canIdentify ? "Light it for two seconds" : "This light has no color or level to show"}>
+                title={!online ? "The receiver is not connected" : baseSupported === false ? DMX_BASE_UPDATE
+                  : !telemetry ? "No live DMX status" : canIdentify ? "Light it for two seconds" : "This light has no color or level to show"}>
                 Identify
               </Button>
               {editMode ? (

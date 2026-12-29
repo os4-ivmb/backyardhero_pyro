@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  addressProblem, addressRows, channelText, colorName, compareFixtures, defaultValue, deviceTypeId,
+  addressProblem, addressRows, channelText, colorName, compareFixtures, defaultValue, deviceTypeId, dmxBoardStatus,
   endings, firstFreeAddress, homeBytes, homeDegrees, identifyLook, lookName, lookOverlaps, lookProblem,
   lookSeconds, newLookGroup, placeLooks, reportsDmx, resolveFixtures, savedFixture, showCopy, showFixture,
   suggestGroups, typeOutdated, validateDeviceType,
@@ -223,6 +223,23 @@ test('a live receiver only counts as DMX while it says so', () => {
   assert.equal(reportsDmx({ status: { lmt: 90000 } }), false);
   assert.equal(reportsDmx({ status: { lmt: 90000 }, dmx: { at: 89000 } }), true);
   assert.equal(reportsDmx({ status: { lmt: 90000 }, dmx: { at: 60000 } }), false);
+});
+
+test('a pre-DMX base can forward the DMX role without frame or fault reports', () => {
+  const live = { status: { lmt: 90000, stateFlags: 0x20, cuesAvailable: 0 } };
+  assert.deepEqual(dmxBoardStatus(live, false), { detected: true, telemetry: null });
+  assert.equal(reportsDmx({ ...live, fixtures: null }), true);
+  assert.equal(reportsDmx({ status: { stateFlags: 0x20 } }), null);
+  assert.equal(reportsDmx({ fixtures: [], status: { lmt: 90000, cuesAvailable: 0, stateFlags: 0x41 } }), false);
+});
+
+test('DMX presence and usable telemetry change independently', () => {
+  const status = { lmt: 90000, stateFlags: 0x21 };
+  const dmx = { at: 89500, fps: 40, state: 3, fault: 0 };
+  assert.deepEqual(dmxBoardStatus({ status, dmx }, true), { detected: true, telemetry: dmx });
+  assert.deepEqual(dmxBoardStatus({ status, dmx }, false), { detected: true, telemetry: null });
+  assert.deepEqual(dmxBoardStatus({ status, dmx: { ...dmx, at: 85000 } }, true), { detected: true, telemetry: null });
+  assert.deepEqual(dmxBoardStatus({ status: { ...status, stateFlags: 0 }, dmx }, true), { detected: false, telemetry: null });
 });
 
 test('looks changed outside the builder keep the rest of the show as saved', () => {

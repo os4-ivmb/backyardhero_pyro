@@ -26,14 +26,22 @@ const BACKUP_SNIPPET = [
   'src.close()',
 ].join('\n');
 
-/** Compare dotted versions; returns -1, 0 or 1. Non-numeric parts compare as 0. */
+/**
+ * Compare dotted versions; returns -1, 0 or 1. Non-numeric parts compare as 0.
+ * Release candidates (0.44.4.rc.1 or 0.44.4-rc.1) come before 0.44.4.
+ */
 function compareVersions(a, b) {
-  const pa = String(a || '').split(/[.+-]/).map((x) => parseInt(x, 10) || 0);
-  const pb = String(b || '').split(/[.+-]/).map((x) => parseInt(x, 10) || 0);
+  const [coreA, rcA] = String(a || '').split(/[.-]rc\./);
+  const [coreB, rcB] = String(b || '').split(/[.-]rc\./);
+  const pa = coreA.split(/[.+-]/).map((x) => parseInt(x, 10) || 0);
+  const pb = coreB.split(/[.+-]/).map((x) => parseInt(x, 10) || 0);
   for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
     const d = (pa[i] || 0) - (pb[i] || 0);
     if (d) return d > 0 ? 1 : -1;
   }
+  const ra = rcA === undefined ? Infinity : parseInt(rcA, 10) || 0;
+  const rb = rcB === undefined ? Infinity : parseInt(rcB, 10) || 0;
+  if (ra !== rb) return ra > rb ? 1 : -1;
   return 0;
 }
 

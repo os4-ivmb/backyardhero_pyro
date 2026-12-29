@@ -33,12 +33,18 @@ mac_job_unassigned() {
 }
 
 # Publishing refuses to go backwards, so an older release is not worth retrying.
+# A newer release candidate (host-X.Y.Z.rc.N) does not replace a release.
 superseded() {
-  local info newest
-  info="$(gh api "$run" --jq '"\(.event) \(.workflow_id)"')" || exit 1
-  [[ "${info% *}" == push ]] || return 1
-  newest="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/${info#* }/runs?event=push&per_page=1" \
-    --jq '.workflow_runs[0].id')" || exit 1
+  local event workflow tag info newest
+  info="$(gh api "$run" --jq '"\(.event) \(.workflow_id) \(.head_branch)"')" || exit 1
+  read -r event workflow tag <<< "$info"
+  [[ "$event" == push ]] || return 1
+  local filter='.workflow_runs'
+  if [[ "$tag" != *.rc.* ]]; then
+    filter='[.workflow_runs[] | select(.head_branch | contains(".rc.") | not)]'
+  fi
+  newest="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?event=push&per_page=100" \
+    --jq "$filter | .[0].id")" || exit 1
   [[ "$newest" != "$RUN_ID" ]]
 }
 

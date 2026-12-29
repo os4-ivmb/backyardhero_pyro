@@ -145,6 +145,7 @@ async function read(url) {
 }
 
 function send(subdir, entries, immutable) {
+  if (!Object.keys(entries).length) return;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'publish-'));
   try {
     for (const [name, source] of Object.entries(entries)) {

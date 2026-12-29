@@ -55,6 +55,7 @@ test('BHAR-26: background invocations never start the desktop or focus a running
       if (name === './agentHelper') return {
         run: async value => calls.push(['serve', value]), printKey: async value => calls.push(['key', value]),
       };
+      if (name === './version') return require('../../../desktop/src/version');
       return name.startsWith('.') ? {} : require(name);
     };
     main(load, { platform: 'win32', env: {}, argv: [exe, ...args], on() {} });

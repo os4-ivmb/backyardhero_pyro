@@ -26,7 +26,7 @@ import {
 } from "@/util/showConfig";
 import ShowHealthStrip from "./ShowHealthStrip";
 import { setStepPressHandler, useStepButtonBound } from "@/util/stepHardwareButton";
-import { cueItems, fixtureIndex, isDmxItem, itemPlace, lightOf, lookItems, reportsDmx } from "@/util/dmx";
+import { DMX_BASE_UPDATE, cueItems, dmxBoardStatus, fixtureIndex, isDmxItem, itemPlace, lightOf, lookItems } from "@/util/dmx";
 import { sendDmx } from "@/util/dmxCommand";
 import { controlItems, cueNumber, isControlItem, receiverControls } from "@/util/control";
 import { turnOn } from "@/util/controlCues";
@@ -192,7 +192,10 @@ export default function ManualSequenceConsole() {
     }
     if (isDmxItem(item)) {
       if (!lightOf(item, lights)) return { tone: "danger", title: "This light is no longer in the show" };
-      return reportsDmx(receivers[item.zone])
+      if (stateData.fw_state?.dmx?.supported === false) return { tone: "danger", title: DMX_BASE_UPDATE };
+      const board = dmxBoardStatus(receivers[item.zone]);
+      if (board.detected && !board.telemetry) return { tone: "warn", title: "Waiting for live DMX status" };
+      return board.detected
         ? { tone: "ok", title: "Receiver online" }
         : { tone: "danger", title: "Receiver offline, or no DMX board" };
     }

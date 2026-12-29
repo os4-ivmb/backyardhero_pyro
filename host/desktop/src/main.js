@@ -70,12 +70,15 @@ const { readShowState, showActive } = require('./showstate');
 const { initPower } = require('./power');
 const { startHealthProbes, httpProbe } = require('./health');
 const procutil = require('./procutil');
+const { displayVersion } = require('./version');
+
+const APP_VERSION = displayVersion(app.getVersion());
 
 const UI_PORT = 1776;
 const UI_URL = `http://127.0.0.1:${UI_PORT}/`;
 // This version's installer (file names from electron-builder).
 const INSTALLER_URL = 'https://backyard-hero.com/download/desktop/' + encodeURIComponent(
-  isWin ? `Backyard Hero Setup ${app.getVersion()}.exe` : `Backyard Hero-${app.getVersion()}-arm64.dmg`,
+  isWin ? `Backyard Hero Setup ${APP_VERSION}.exe` : `Backyard Hero-${APP_VERSION}-arm64.dmg`,
 );
 const WHOAMI_URL = `http://127.0.0.1:${UI_PORT}/api/whoami`;
 // TCP ports the services listen on (bridge 9000, flash server 9001, ws 8090,
@@ -225,7 +228,7 @@ function buildEnv(userPaths, runtimeCfg) {
     // Let the Next server surface the running host version + "this is the
     // desktop app" flag (drives the Settings version/update footer). The
     // actual self-update is handled by electron-updater in this process.
-    BYH_HOST_VERSION: app.getVersion(),
+    BYH_HOST_VERSION: APP_VERSION,
     BYH_DESKTOP: '1',
     BYH_INSTANCE_TOKEN: INSTANCE_TOKEN,
     // In-app support ticket signing secret + cloud gateway URL. Baked at build
@@ -391,7 +394,7 @@ function buildLoadingHTML() {
 
   let version = '';
   try {
-    version = app.getVersion();
+    version = APP_VERSION;
   } catch {
     version = '';
   }
@@ -507,7 +510,7 @@ async function reportIncompleteInstall(reason) {
     defaultId: 0,
     cancelId: 1,
     title: 'Installation incomplete',
-    message: `Backyard Hero v${app.getVersion()} did not finish installing.`,
+    message: `Backyard Hero v${APP_VERSION} did not finish installing.`,
     detail:
       'Some of its files are missing. This can happen if the computer is restarted during an update, or if security software removes files.\n\n' +
       'Your shows and settings are stored separately and have not been changed. Download the installer again, run it, and wait for it to finish.',
@@ -790,7 +793,7 @@ async function main() {
   dirs = userDirs();
   logmod.init(dirs.logDir);
   logger.info(
-    `start v${app.getVersion()} ${process.platform}/${process.arch} electron ${process.versions.electron} ` +
+    `start v${APP_VERSION} ${process.platform}/${process.arch} electron ${process.versions.electron} ` +
       `pid=${process.pid} packaged=${app.isPackaged} exe=${process.execPath} resources=${resources.root} userData=${dirs.base}`
   );
   logLauncher('start', process.ppid);
@@ -850,7 +853,7 @@ async function main() {
 
   // First start of this version: is everything there? An update that was cut
   // short leaves an app that opens but cannot run its services.
-  if (app.isPackaged && readHostVersion(dirs.dataDir)?.version !== app.getVersion()) {
+  if (app.isPackaged && readHostVersion(dirs.dataDir)?.version !== APP_VERSION) {
     const bundle = await checkBundle(resources.root);
     if (!bundle.ok) {
       await reportIncompleteInstall(`${bundle.bad.length} of ${bundle.total} files missing or damaged: ${bundle.bad.slice(0, 20).join(', ')}`);
@@ -866,7 +869,7 @@ async function main() {
   });
   const upgrade = await prepareUpgrade({
     dataDir: dirs.dataDir,
-    version: app.getVersion(),
+    version: APP_VERSION,
     pythonBin: resources.python,
     log: (m) => logger.info(m),
   });
@@ -966,7 +969,7 @@ async function main() {
 
   await showUiWhenReady({ reason: 'start' });
   confirmStartup(uiReady);
-  if (uiReady) writeHostVersion(dirs.dataDir, app.getVersion(), upgrade.previous);
+  if (uiReady) writeHostVersion(dirs.dataDir, APP_VERSION, upgrade.previous);
 }
 
 app.on('child-process-gone', (_e, details) => {

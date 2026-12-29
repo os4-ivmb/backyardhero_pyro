@@ -1,0 +1,94 @@
+name: Publish release candidate
+# Uploads one X.Y.Z.rc.N installer and lists it on the wiki. The stable update
+# feeds, signed manifest and Docker tags are never touched.
+on:
+  workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+
+jobs:
+  publish:
+    name: Upload installer
+    if: github.event_name == 'push' && github.repository == 'os4-ivmb/backyardhero_pyro'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # No release-downloads lock: these files are new and nothing else writes
+    # them. Waiting in that group could cancel a stable release's queued job.
+    outputs:
+      sha512: ${{ steps.upload.outputs.sha512 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --prefix .github/scripts --ignore-scripts --no-audit
+      - run: npm test --prefix .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          name: ${{ inputs.platform == 'windows' && 'backyardhero-windows-2022' || 'backyardhero-macos-15-intel' }}
+      - name: Upload candidate installer
+        id: upload
+        env:
+          DESKTOP_PLATFORM: ${{ inputs.platform }}
+          VERSION: ${{ inputs.version }}
+          SRC_DIR: dist-artifacts
+          DOWNLOAD_STORAGE: ${{ secrets.DOWNLOAD_STORAGE }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          DEPLOY_KEY: ${{ secrets.DOWNLOAD_DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DOWNLOAD_DEPLOY_KNOWN_HOSTS }}
+          REMOTE_HOST: ${{ secrets.DOWNLOAD_DEPLOY_HOST }}
+          REMOTE_USER: ${{ secrets.DOWNLOAD_DEPLOY_USER }}
+          REMOTE_PORT: ${{ vars.DOWNLOAD_DEPLOY_PORT }}
+          DESKTOP_BASE_URL: ${{ vars.DESKTOP_DOWNLOAD_BASE_URL }}
+        run: ./.github/scripts/promote.sh publish-candidate.cjs
+
+  wiki:
+    name: List candidate on the wiki
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: wiki-candidates
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --prefix .github/scripts --ignore-scripts --no-audit
+      - name: Add the installer to the candidate list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESKTOP_PLATFORM: ${{ inputs.platform }}
+          VERSION: ${{ inputs.version }}
+          SHA512: ${{ needs.publish.outputs.sha512 }}
+          DESKTOP_BASE_URL: ${{ vars.DESKTOP_DOWNLOAD_BASE_URL }}
+        run: |
+          set -euo pipefail
+          # Another wiki update can land between the clone and the push.
+          for attempt in 1 2 3; do
+            wiki="$RUNNER_TEMP/wiki-$attempt"
+            git clone --depth 1 "https://github.com/$GITHUB_REPOSITORY.wiki.git" "$wiki"
+            node .github/scripts/update-candidate-wiki.cjs "$wiki"
+            git -C "$wiki" add -- Release-Candidate-Versions.md Host-Installer-Downloads.md
+            if git -C "$wiki" diff --cached --quiet; then exit 0; fi
+            git -C "$wiki" -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Add release candidate v$VERSION ($DESKTOP_PLATFORM)"
+            if git -C "$wiki" -c credential.helper='!gh auth git-credential' push origin HEAD; then exit 0; fi
+            sleep 5
+          done
+          exit 1

@@ -2,6 +2,7 @@ import fs from 'fs';
 import crypto from 'crypto';
 import { getHostInfo } from '@/util/host';
 import { getLatestDesktop } from '@/util/desktopLatest';
+import { hostOutOfDate } from '@/util/hostVersion';
 import { HOST_UPDATE_STATUS_PATH, HOST_UPDATE_CMD_PATH } from '@/util/paths';
 
 /**
@@ -97,29 +98,4 @@ function readUpdaterStatus() {
     // still drives the version comparison.
     return null;
   }
-}
-
-// Dotted-numeric version compare (e.g. "0.26.0"). Returns true only when both
-// parse AND running is strictly older than latest, so unknown inputs never
-// produce a misleading "update available". Pre-release suffixes are ignored.
-function parseSemver(v) {
-  if (v == null) return null;
-  const core = String(v).trim().replace(/^v/i, '').split(/[-+]/)[0];
-  const parts = core.split('.').map((n) => parseInt(n, 10));
-  if (parts.some((n) => !Number.isFinite(n)) || parts.length === 0) return null;
-  return parts;
-}
-
-export function hostOutOfDate(running, latest) {
-  const r = parseSemver(running);
-  const l = parseSemver(latest);
-  if (!r || !l) return false;
-  const len = Math.max(r.length, l.length);
-  for (let i = 0; i < len; i++) {
-    const a = r[i] ?? 0;
-    const b = l[i] ?? 0;
-    if (a < b) return true;
-    if (a > b) return false;
-  }
-  return false;
 }

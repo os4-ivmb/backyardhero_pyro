@@ -6,7 +6,7 @@ import { asyncAlert } from "@/components/common/AsyncPrompt";
 import useAppStore from "@/store/useAppStore";
 import useStateFields from "@/store/useStateFields";
 import {
-  addressProblem, fixtureChannels, isDmxEntry, reportsDmx, resolveFixtures, savedFixture, showCopy, typeName,
+  DMX_BASE_UPDATE, addressProblem, fixtureChannels, isDmxEntry, reportsDmx, resolveFixtures, savedFixture, showCopy, typeName,
 } from "@/util/dmx";
 
 const typeText = (f) => `${typeName(f.type)}, ${f.type?.mode?.name}`;
@@ -85,7 +85,8 @@ function findings({ results, live, types, changeShow, changeReceiver }) {
 /** The check before loading. It only ever warns: a lighting mistake must not
  *  hold up the cues. */
 export default function FixtureCheck({ results, onChangeShow, className = "" }) {
-  const live = useStateFields(["fw_state.receivers"]).fw_state?.receivers;
+  const { fw_state } = useStateFields(["fw_state.receivers", "fw_state.dmx.supported"]);
+  const live = fw_state?.receivers;
   const { dmxTypes, fetchDmxTypes, updateReceiver } = useAppStore();
   const any = (results || []).some((r) => isDmxEntry(r.entry));
   useEffect(() => { if (any && !dmxTypes) fetchDmxTypes(); }, [any, dmxTypes, fetchDmxTypes]);
@@ -102,6 +103,9 @@ export default function FixtureCheck({ results, onChangeShow, className = "" }) 
     changeShow: (id, fixtures) => attempt(() => onChangeShow(id, fixtures), "The show could not be saved."),
     changeReceiver: (id, fixtures) => attempt(() => updateReceiver(id, { fixtures }), "The receiver could not be saved."),
   });
+  if (any && fw_state?.dmx?.supported === false) {
+    list.unshift({ key: "dmx-base", text: DMX_BASE_UPDATE, actions: [] });
+  }
   if (!list.length) return null;
   const warnings = list.filter((f) => !f.note);
   return (

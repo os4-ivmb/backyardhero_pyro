@@ -90,6 +90,13 @@ test('version compare', () => {
   assert.equal(compareVersions('0.30.40', '0.30.9'), 1);
   assert.equal(compareVersions('0.30.40', '0.30.40'), 0);
   assert.equal(compareVersions('0.29.99', '0.30.0'), -1);
+  for (const rc of ['0.30.40.rc.2', '0.30.40-rc.2']) {
+    assert.equal(compareVersions(rc, '0.30.40'), -1);
+    assert.equal(compareVersions('0.30.40', rc), 1);
+    assert.equal(compareVersions(rc, '0.30.39'), 1);
+    assert.equal(compareVersions(rc, '0.30.40.rc.10'), -1);
+    assert.equal(compareVersions(rc, '0.30.40.rc.2'), 0);
+  }
 });
 
 test('upgrade: backs up the database once per version change, refuses silently on downgrade', async (t) => {

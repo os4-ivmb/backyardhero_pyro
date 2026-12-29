@@ -357,8 +357,8 @@ class MockBridge:
             playing = ctrl.playing()
             r.update(show_id=ctrl.show_id, loaded=bool(ctrl.loaded()), ready=ctrl.start_ms is not None,
                      playing=playing, paused=ctrl.paused())
-        pf = (0x01 if r["playing"] else 0) | (0x02 if r["paused"] else 0) | (
-            0x40 if ctrl and ctrl.active() else 0)
+        pf = ((0x01 if r["playing"] else 0) | (0x02 if r["paused"] else 0)
+              | (0x20 if dmx else 0) | (0x40 if ctrl and ctrl.active() else 0))
         return {
             # 14 bits of show ID, as in the receivers' status frame.
             "i": r["ident"], "n": r["node"], "b": 100, "s": r["show_id"] & 0x3FFF,

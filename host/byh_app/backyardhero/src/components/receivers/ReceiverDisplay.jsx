@@ -2,6 +2,7 @@ import useStateFields from "@/store/useStateFields";
 import useAppStore from "@/store/useAppStore"
 import useStateAppStore, { serverElapsedMs, getReceiverTimeoutMs, isLmtOnline } from "@/store/useStateAppStore";
 import { asyncAlert, asyncConfirm } from "@/components/common/AsyncPrompt";
+import { Badge } from "@/design/Badge";
 import { Button } from "@/design/Button";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { 
@@ -38,6 +39,7 @@ import {
 } from "@/util/showReceivers";
 import ReceiverLights from "@/components/dmx/ReceiverLights";
 import FixtureCheck from "@/components/dmx/FixtureCheck";
+import { reportsDmx } from "@/util/dmx";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
 import { fwOutOfDate, latestForBoard, RADIO_LABEL } from "@/util/firmwareVersion";
 import { formatTxPower, formatLinkQuality, linkRssiColor, linkWorstRssi, sxProfileLabel, RADIO_SX1280 } from "@/util/radioPower";
@@ -72,7 +74,8 @@ import { formatTxPower, formatLinkQuality, linkRssiColor, linkWorstRssi, sxProfi
 //   own receivers stay in its grid).
 // v1.9.0: Lay out receiver cues in physical eight-output modules.
 // v1.10.0: DMX receivers list and edit their lights in place of cues.
-const FW_VERSION = "1.10.0";
+// v1.11.0: Show live DMX detection on both cue and DMX receiver cards.
+const FW_VERSION = "1.11.0";
 
 // Selectable values for the "Force zones" override on non-Bilusocn
 // receivers. 0 means "no override" -- read the receiver's NUM_BOARDS
@@ -342,6 +345,7 @@ function SingleReceiver({
   // A receiver with a list of lights, even an empty one, runs DMX.
   const fixtures = pendingEdit?.fixtures !== undefined ? pendingEdit.fixtures : receiver.fixtures;
   const isDmx = Array.isArray(fixtures);
+  const dmxDetected = isConnectionGood && !ignored && isPollableReceiver(receiver) && reportsDmx(receiver);
 
   // Host-side "Force zones" override. 0 means "don't force" (use the
   // receiver-reported cues_available). Pending value falls back to the
@@ -396,10 +400,10 @@ function SingleReceiver({
         </div>
       )}
 
-      {/* With an update, keep the badge and status together below the name. */}
+      {/* Keep badges and status together below the name. */}
       <div className="flex flex-wrap items-center gap-1">
         <h2
-          className={`flex flex-wrap items-baseline gap-x-2 text-lg font-semibold [overflow-wrap:anywhere] ${fwUpdateAvailable ? 'w-full' : ''}`}
+          className={`flex flex-wrap items-baseline gap-x-2 text-lg font-semibold [overflow-wrap:anywhere] ${fwUpdateAvailable || dmxDetected ? 'w-full' : ''}`}
         >
           {receiverLabel ? (
             <>
@@ -410,6 +414,19 @@ function SingleReceiver({
             <span>{rcv_name}</span>
           )}
         </h2>
+
+        {dmxDetected && (
+          <Badge
+            size="xs"
+            tone={isDmx ? "accent" : "warn"}
+            className="shrink-0"
+            title={isDmx
+              ? "The receiver reports a DMX board."
+              : "This receiver is in DMX mode and cannot fire cues. Choose Edit → Receiver type → DMX receiver to set up lights."}
+          >
+            DMX detected
+          </Badge>
+        )}
 
         {fwUpdateAvailable && (
           <span

@@ -112,6 +112,17 @@ jobs:
           if [[ "$RUNNER_OS" == macOS && -z "${CSC_LINK:-}" ]]; then
             extra+=(-c.mac.sign=./scripts/sign-adhoc.cjs)
           fi
+          # Name release candidates X.Y.Z.rc.N like their tag. The app itself
+          # carries the semver form, X.Y.Z-rc.N.
+          version="$(node -p "require('./package.json').version")"
+          if [[ "$version" == *-rc.* ]]; then
+            name="${version/-rc./.rc.}"
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              extra+=("-c.mac.artifactName=Backyard Hero-$name-arm64.\${ext}")
+            else
+              extra+=("-c.nsis.artifactName=Backyard Hero Setup $name.\${ext}")
+            fi
+          fi
           npx electron-builder ${{ runner.os == 'macOS' && '--mac --arm64' || '--win --x64' }} "${extra[@]}" --publish never
 
       - name: Verify Mac app signature in the installer ZIP

@@ -12,4 +12,4 @@ if [[ "${DRY_RUN:-0}" != 1 ]]; then
   printf '%s\n' "${KNOWN_HOSTS:?}" > "$REMOTE_KNOWN_HOSTS"
   unset DEPLOY_KEY KNOWN_HOSTS
 fi
-node "$(dirname "$0")/promote.cjs"
+node "$(dirname "$0")/${1:-promote.cjs}"

@@ -434,7 +434,8 @@ jobs:
               and the publish scripts.
             - Publishing: .github/workflows/release-firmware.yml (tags h-rcv-*,
               h-dng-*, h-omni-*), build-host-image.yml (tags host-*),
-              publish-desktop.yml, build-desktop.yml, mirror-current-downloads.yml,
+              publish-desktop.yml, publish-candidate.yml (host-X.Y.Z.rc.N),
+              build-desktop.yml, mirror-current-downloads.yml,
               update-*-wiki.yml, and .github/scripts (promote.cjs, r2.cjs,
               scoped_download_rsync.sh). Secrets involved include
               FIRMWARE_SIGNING_KEY, the R2 keys and DOWNLOAD_DEPLOY_SSH_KEY.
@@ -445,7 +446,8 @@ jobs:
               can write or push) like any other release path.
 
             Supported releases: the newest tag of each of h-rcv-*, h-dng-*,
-            h-omni-* and host-* is what users run (`git tag --sort=-creatordate`),
+            h-omni-* and host-* is what users run (`git tag --sort=-creatordate`;
+            host-X.Y.Z.rc.N tags are test candidates, not releases),
             plus the pinned legacy firmware above, which the host still accepts.
             Compare them with HEAD where a finding may affect shipped versions.
 
