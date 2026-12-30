@@ -6,9 +6,12 @@ import React, { useState, useRef, memo, useEffect, useMemo } from "react";
 import { FaTrash, FaLock, FaLockOpen, FaPencil, FaArrowRightArrowLeft, FaRegClone } from "react-icons/fa6";
 import { FiZoomIn, FiZoomOut, FiPlus, FiClock, FiZap, FiX, FiBox, FiEye, FiChevronDown, FiCheck } from "react-icons/fi";
 import { computeShots } from "@/util/timelineShots";
+import { cueFireTime, formatFireClock, formatShowClock as formatClock, preFireTiming } from "@/util/showInventoryTiming";
+import { toInventoryById } from "@/util/segments";
+import { PreFireDetails, PreFireLegend, PreFireStrip } from "./TimelinePreFire";
 import { sectionShots } from "@/util/simulation/sections";
 import { cn } from "@/design";
-import { isDmxItem, lightOf } from "@/util/dmx";
+import { cueItems, isDmxItem, lightOf } from "@/util/dmx";
 import { lookAccentColors } from "@/util/dmxTimeline";
 import LookStrips from "@/components/dmx/LookStrips";
 import {
@@ -44,15 +47,6 @@ const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 // Position (as % of timeline width) for an absolute show time.
 const calculatePosition = (startTime) => (num(startTime) / MAX_TIME) * 100;
 
-const formatClock = (sec) => {
-  if (!Number.isFinite(sec)) return "—";
-  const sign = sec < 0 ? "-" : "";
-  const a = Math.abs(sec);
-  const m = Math.floor(a / 60);
-  const s = a - m * 60;
-  return `${sign}${m}:${s.toFixed(2).padStart(5, "0")}`;
-};
-
 // Compact "length" label for the cue box, e.g. "4s", "4.5s", or "1:30".
 const fmtDuration = (sec, precision = 1) => {
   const s = num(sec);
@@ -72,7 +66,7 @@ const fmtDuration = (sec, precision = 1) => {
 const TimelineItem = memo(function TimelineItem({
   item, start, width, top, hasNoLength, labelMaxPx,
   barH, rowH, topPad, compactItems,
-  showZoneCue, showStartTime, showEndTime, groupMembers, selectedMember,
+  showZoneCue, showStartTime, showEndTime, preFire, groupMembers, selectedMember,
   isSelected, isDragging, isLocked, canDrag, isReadOnly,
   receiverLabels, lights, firingProfiles, inventory, handlers, pxPerSec,
 }) {
@@ -90,12 +84,42 @@ const TimelineItem = memo(function TimelineItem({
   );
   const color = itemColorOf(item);
   const accents = isLook && lookAccentColors(groupMembers || [item], lights);
+  const fireTime = preFire && cueFireTime(item);
+  const labelStart = preFire ? calculatePosition(Math.max(0, fireTime)) : start;
+  const cueEvents = {
+    onPointerDown: (e) => handlers.pointerDown(e, item),
+    onClick: (e) => handlers.click(e, item),
+    onDoubleClick: (e) => handlers.doubleClick(e, item),
+    onContextMenu: (e) => handlers.contextMenu(e, item),
+  };
+  const hoverEvents = {
+    onMouseEnter: (e) => handlers.mouseEnter(e, item),
+    onMouseMove: (e) => handlers.mouseMove(e, item),
+    onMouseLeave: () => handlers.mouseLeave(),
+  };
 
   return (
     <>
-      {/* Label row -- floats just above the bar (anchored by its bottom via
-          transform, so the gap is the same regardless of font size). It's part
-          of the cue's drag/click surface. */}
+      {/* The scrollport clips any portion before zero. Keep the signed
+          clock in view even when the entire lead-in is off the ruler. */}
+      {preFire && (
+        <div
+          data-cue
+          className={cn("absolute select-none", canDrag ? "cursor-move" : "cursor-pointer", isDragging && "opacity-60")}
+          style={{
+            left: `${calculatePosition(fireTime)}%`,
+            width: `${calculatePosition(preFire.delay)}%`,
+            top: top * rowH + topPad,
+            height: barH,
+            touchAction: canDrag ? "none" : undefined,
+          }}
+          {...cueEvents}
+          {...hoverEvents}
+        >
+          <PreFireStrip timing={preFire} pxPerSec={pxPerSec} early={fireTime < 0} />
+        </div>
+      )}
+
       {/* Label row — floats just above the bar. The OUTER box spans the cue's
           width so the INNER label can pin to the viewport-left natively via CSS
           `position: sticky` while any of the cue is on screen. The browser
@@ -105,8 +129,8 @@ const TimelineItem = memo(function TimelineItem({
       <div
         className="absolute"
         style={{
-          left: `${start}%`,
-          width: `${width}%`,
+          left: `${labelStart}%`,
+          width: `${width + (start - labelStart)}%`,
           minWidth: "1px",
           top: `${top * rowH + topPad}px`,
           height: 0,
@@ -127,11 +151,20 @@ const TimelineItem = memo(function TimelineItem({
             touchAction: canDrag ? "none" : undefined,
           }}
           data-cue
-          onPointerDown={(e) => handlers.pointerDown(e, item)}
-          onClick={(e) => handlers.click(e, item)}
-          onDoubleClick={(e) => handlers.doubleClick(e, item)}
-          onContextMenu={(e) => handlers.contextMenu(e, item)}
+          {...cueEvents}
         >
+          {preFire && (
+            <span
+              className={cn(
+                "shrink-0 inline-flex items-center gap-1 rounded-xs border bg-surface-2 px-1 py-px font-mono text-[10px] font-semibold leading-none",
+                fireTime < 0 ? "border-warn text-warn" : "border-white/30 text-white"
+              )}
+              title={fireTime < 0 ? "Required fire time is before the start of the show" : "Cue fire time"}
+            >
+              <FiZap aria-hidden />
+              <span className="sr-only">Fire time </span>{formatFireClock(fireTime)}
+            </span>
+          )}
           {isLocked && (
             <FaLock className="shrink-0 text-fg-secondary text-[9px]" aria-hidden />
           )}
@@ -236,13 +269,8 @@ const TimelineItem = memo(function TimelineItem({
           touchAction: canDrag ? "none" : undefined,
         }}
         data-cue
-        onPointerDown={(e) => handlers.pointerDown(e, item)}
-        onClick={(e) => handlers.click(e, item)}
-        onDoubleClick={(e) => handlers.doubleClick(e, item)}
-        onContextMenu={(e) => handlers.contextMenu(e, item)}
-        onMouseEnter={(e) => handlers.mouseEnter(e, item)}
-        onMouseMove={(e) => handlers.mouseMove(e, item)}
-        onMouseLeave={() => handlers.mouseLeave()}
+        {...cueEvents}
+        {...hoverEvents}
       >
         {isLook ? (
           <div className="flex h-full pointer-events-none overflow-hidden">
@@ -398,6 +426,30 @@ const Timeline = memo((props) => {
   const [scrollZoom, setScrollZoom] = usePersistentState(pkey("scrollZoom"), false);
   const scrollZoomRef = useRef(false);
   scrollZoomRef.current = scrollZoom;
+
+  // Label options also affect how much space the pre-fire clock needs.
+  const [showZoneCue, setShowZoneCue] = usePersistentState(pkey("showZoneCue"), false);
+  const [showStartTime, setShowStartTime] = usePersistentState(pkey("showStartTime"), false);
+  const [showEndTime, setShowEndTime] = usePersistentState(pkey("showEndTime"), false);
+  const [preFireEnabled, setPreFireEnabled] = usePersistentState(pkey("showPreFire"), false);
+  const showPreFire = !isReadOnly && preFireEnabled;
+  // Delays don't change during a drag. Index the placed cues once and
+  // subtract the same lead from each live position as the pointer moves.
+  const { preFireById, hasUnknown } = useMemo(() => {
+    const preFireById = new Map();
+    let hasUnknown = false;
+    if (showPreFire) {
+      const inventoryById = toInventoryById(inventory);
+      for (const cue of cueItems(items)) {
+        const timing = preFireTiming(cue, inventoryById);
+        if (!timing) continue;
+        preFireById.set(cue.id, timing);
+        if (timing.parts.some(p => p.kind === "unknown")) hasUnknown = true;
+      }
+    }
+    return { preFireById, hasUnknown };
+  }, [showPreFire, items, inventory]);
+
   // "View" toggles dropdown (label/display options). Declared here so the
   // outside-click effect below can reference it without a temporal-dead-zone.
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
@@ -909,17 +961,18 @@ const Timeline = memo((props) => {
   };
 
   // A cue's on-screen rect in content px. Mirrors the render: horizontal from
-  // startTime/duration over the full content width, vertical from its stacked
+  // fire time through the end of the effect, vertical from its stacked
   // row (rowOf) using the same rowH/barH/topPad the bars use. Width floors at
   // the 14px min-bar so zero/short cues are still catchable.
   const marqueeItemRect = (item) => {
     const el = timelineRef.current;
     const w = (el && el.scrollWidth) || 1;
-    const leftPx = (num(item.startTime) / maxTime) * w;
+    const startPx = (num(item.startTime) / maxTime) * w;
+    const leadPx = ((preFireById.get(item.id)?.delay ?? 0) / maxTime) * w;
     const widthPx = Math.max((num(item.duration) / maxTime) * w, 14);
     const row = rowOf.get(item.id) ?? 0;
     const topPx = row * rowH + topPad;
-    return { left: leftPx, right: leftPx + widthPx, top: topPx, bottom: topPx + barH };
+    return { left: startPx - leadPx, right: startPx + widthPx, top: topPx, bottom: topPx + barH };
   };
 
   const idsInMarquee = (m) => {
@@ -1318,7 +1371,7 @@ const Timeline = memo((props) => {
   useEffect(() => {
     updateViewLeft();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [zoom, items]);
+  }, [zoom, items, showPreFire]);
 
   useEffect(() => () => {
     if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
@@ -1401,7 +1454,9 @@ const Timeline = memo((props) => {
     const displayItems = [];
     effectiveItems.forEach((it) => {
       const piece = it.itemId != null ? `id:${it.itemId}` : `name:${it.name}`;
-      const key = `${piece}|${it.type}|${num(it.startTime)}|${num(it.duration)}|${it.control ? controlText(it.control) : ""}`;
+      // A single bar can only represent one fire time and breakdown.
+      const lead = preFireById.get(it.id);
+      const key = `${piece}|${it.type}|${num(it.startTime)}|${num(it.duration)}|${it.control ? controlText(it.control) : ""}|${lead ? JSON.stringify(lead) : ""}`;
       const members = byKey.get(key);
       if (members) {
         members.push(it);
@@ -1415,7 +1470,7 @@ const Timeline = memo((props) => {
       if (members.length > 1) members.forEach((m) => groupOf.set(m.id, members));
     });
     return { displayItems, groupOf };
-  }, [effectiveItems, groupDuplicates]);
+  }, [effectiveItems, groupDuplicates, preFireById]);
   // Members of `item`'s group (just [item] when it isn't grouped).
   const membersOf = (item) => groupOf.get(item.id) || [item];
 
@@ -1431,30 +1486,33 @@ const Timeline = memo((props) => {
     // box), not a real duration. Give them an effective duration matching that
     // pixel width so the stacker keeps them from overlapping neighbouring cues.
     const noLenSec = innerWidthPx > 0 ? Math.min(maxTime, (150 * maxTime) / innerWidthPx) : 5;
-    const effDur = (it) => {
-      const d = num(it.duration);
-      return d > 0 ? d : noLenSec;
-    };
+    const pxPerSec = innerWidthPx / maxTime;
     const stacks = [];
+    const spans = [];
     const rows = new Map();
     displayItems.forEach((item) => {
       const start = num(item.startTime);
-      const dur = effDur(item);
-      let overlapIndex = 0;
-      for (let i = 0; i < stacks.length; i++) {
-        if (
-          !stacks[i].some((other) => {
-            const oStart = num(other.startTime);
-            const oDur = effDur(other);
-            return start < oStart + oDur && start + dur > oStart;
-          })
-        ) {
-          overlapIndex = i;
-          break;
-        }
-        overlapIndex = stacks.length; // New stack
+      const dur = num(item.duration);
+      const lead = preFireById.get(item.id);
+      const left = lead ? cueFireTime(item) : start;
+      let right = start + (dur > 0 ? dur : noLenSec);
+      if (preFireById.size && innerWidthPx > 1) {
+        // At low zoom even the clock alone can be wider than a shell.
+        // Reserve label space in the lane, without stretching the bars.
+        const members = groupOf.get(item.id);
+        const routePx = showZoneCue ? 60 * (members?.length || 1) : members ? 50 : 0;
+        const namePx = Math.min(String(item.name || "").length * 7, Math.max(90, dur * pxPerSec));
+        const clocks = Number(!!lead) + Number(showStartTime) + Number(showEndTime);
+        const labelPx = Math.min(460, 40 + namePx + routePx + clocks * 78);
+        right = Math.max(right, start + 14 / pxPerSec, Math.max(0, left) + labelPx / pxPerSec);
       }
-      if (!stacks[overlapIndex]) stacks[overlapIndex] = [];
+      let overlapIndex = spans.findIndex(lane => !lane.some(s => left < s.right && right > s.left));
+      if (overlapIndex === -1) {
+        overlapIndex = stacks.length;
+        stacks.push([]);
+        spans.push([]);
+      }
+      spans[overlapIndex].push({ left, right });
       stacks[overlapIndex].push(item);
       rows.set(item.id, overlapIndex);
       // Grouped members share the representative's row (marquee hit-testing).
@@ -1462,7 +1520,7 @@ const Timeline = memo((props) => {
     });
     return { stackedItems: stacks, rowOf: rows };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [displayItems, groupOf, innerWidthPx]);
+  }, [displayItems, groupOf, innerWidthPx, preFireById, showZoneCue, showStartTime, showEndTime]);
 
   // Major/minor tick hierarchy. The previous implementation drew a single
   // dense grid which created the "visual vibration" called out in the brief.
@@ -1700,14 +1758,6 @@ const Timeline = memo((props) => {
   // local state so it persists across drag operations within a session.
   const [snapToBeat, setSnapToBeat] = usePersistentState(pkey("snapToBeat"), false);
 
-  // Toolbar toggle: when on, each item's label includes the zone:cue
-  // badge (e.g. "RX142:1"). Defaults off so the timeline reads cleaner;
-  // operators flip it on when they need the routing at a glance.
-  const [showZoneCue, setShowZoneCue] = usePersistentState(pkey("showZoneCue"), false);
-  // Companion toggles that surface each cue's start and/or end clock on its
-  // label, for quick timing readout without hovering.
-  const [showStartTime, setShowStartTime] = usePersistentState(pkey("showStartTime"), false);
-  const [showEndTime, setShowEndTime] = usePersistentState(pkey("showEndTime"), false);
   // Compact (default) vs taller item bars. Taller bars give the label more
   // vertical breathing room; the row pitch grows with the bar so stacked
   // cues don't overlap.
@@ -1801,6 +1851,9 @@ const Timeline = memo((props) => {
     }),
     []
   );
+
+  const tooltipLead = tooltip && preFireById.get(tooltip.item.id);
+  const tooltipFireTime = tooltipLead && cueFireTime(tooltip.item);
 
   return (
     <div className={cn("w-full", props.bodyFill && "h-full flex flex-col min-h-0")}>
@@ -1910,6 +1963,10 @@ const Timeline = memo((props) => {
                     { key: "zoneCue", label: "Show zone:cue", checked: showZoneCue, set: setShowZoneCue, title: "Show the zone:cue badge (e.g. RX142:1) on each item." },
                     { key: "startTime", label: "Show start time", checked: showStartTime, set: setShowStartTime, title: "Show each cue's start time on its label." },
                     { key: "endTime", label: "Show end time", checked: showEndTime, set: setShowEndTime, title: "Show each cue's end time on its label." },
+                    ...(!isReadOnly ? [{
+                      key: "preFire", label: "Show delay / pre-fire", checked: showPreFire, set: setPreFireEnabled,
+                      title: "Mark when the cue fires and show additional, fuse and lift delays before the effect.",
+                    }] : []),
                     { key: "groupDuplicates", label: "Group duplicates", checked: groupDuplicates, set: setGroupDuplicates, title: "Show the same piece fired on several cues at the same time as one bar (each zone:cue shown as a pill). Removing it removes every grouped cue." },
                     { key: "compact", label: "Compact view", checked: compactItems, set: setCompactItems, title: "Smaller item bars. Off = taller bars with larger labels." },
                     { key: "scrollZoom", label: "Scroll zoom", checked: scrollZoom, set: setScrollZoom, title: "Scroll wheel zooms instead of panning (Shift pans, Alt scrolls vertically)." },
@@ -1937,6 +1994,7 @@ const Timeline = memo((props) => {
             )}
           </div>
         </div>
+        {showPreFire && bodyContentWidth >= 740 && <PreFireLegend hasUnknown={hasUnknown} />}
       </div>
 
       {/* Ruler -- thin, single-line. Switches between seconds and beats. */}
@@ -2197,6 +2255,7 @@ const Timeline = memo((props) => {
                 showZoneCue={showZoneCue}
                 showStartTime={showStartTime}
                 showEndTime={showEndTime}
+                preFire={preFireById.get(item.id)}
                 groupMembers={members}
                 selectedMember={members?.find((m) => m.id === props.selectedItem?.id)}
                 isSelected={members ? members.some(isSel) : isSel(item)}
@@ -2352,8 +2411,8 @@ const Timeline = memo((props) => {
         <div
           className="fixed z-50 pointer-events-none rounded-md border border-border-subtle bg-surface-2 px-2.5 py-1.5 shadow-e3 text-xs text-fg-primary"
           style={{
-            left: Math.min(tooltip.x + 12, (typeof window !== "undefined" ? window.innerWidth : 9999) - 160),
-            top: Math.min(tooltip.y + 12, (typeof window !== "undefined" ? window.innerHeight : 9999) - 72),
+            left: Math.max(0, Math.min(tooltip.x + 12, window.innerWidth - 252)),
+            top: Math.max(0, Math.min(tooltip.y + 12, window.innerHeight - (tooltipLead ? 136 : 72))),
           }}
         >
           <div className="font-medium truncate max-w-[220px]">{tooltip.item.name}</div>
@@ -2361,6 +2420,9 @@ const Timeline = memo((props) => {
             <span>Start {formatClock(num(tooltip.item.startTime))}</span>
             <span>End {formatClock(num(tooltip.item.startTime) + num(tooltip.item.duration))}</span>
           </div>
+          {tooltipLead && (
+            <PreFireDetails timing={tooltipLead} fireClock={formatFireClock(tooltipFireTime)} early={tooltipFireTime < 0} />
+          )}
           {isControlItem(tooltip.item) ? (
             <div className="mt-0.5 text-fg-secondary">Control action, {controlText(tooltip.item.control)}</div>
           ) : null}

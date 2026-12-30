@@ -44,6 +44,7 @@ import { describeReceiverChange, removeShowReceiver, withPlacementIds } from "@/
 import { AddInventoryForm } from "../inventory/InventoryManager";
 import { inventoryDelay, singleShotOptions, singleShotTypes } from "@/util/singleShot";
 import {
+  cueFireTime, formatFireClock, formatShowClock,
   hasRecordedExtraDelay, hydrateShowCue, inventoryTimingChanges, keepPlacedTiming,
   rackTiming, shellLineTiming, withDefaultShellDuration,
 } from "@/util/showInventoryTiming";
@@ -1508,19 +1509,7 @@ const AddItemModal = ({ isOpen, onClose, onAdd, startTime, insertMode = false, i
   );
 };
 
-// Format an absolute show time (seconds) as m:ss.SS. Negative times are kept
-// (a cue can fire "before" its effect time only conceptually; in practice fire
-// time = startTime - delay should be >= 0, but we don't clamp so operators can
-// see when a delay pushes a cue before the show start).
-export const formatShowClock = (sec) => {
-  if (!Number.isFinite(Number(sec))) return "—";
-  const v = Number(sec);
-  const sign = v < 0 ? "-" : "";
-  const a = Math.abs(v);
-  const m = Math.floor(a / 60);
-  const s = a - m * 60;
-  return `${sign}${m}:${s.toFixed(2).padStart(5, "0")}`;
-};
+export { formatShowClock };
 
 const SHOW_SETUP_TYPES = [
   { value: SHOW_TYPE_TIMELINE, label: "Timeline" },
@@ -5817,10 +5806,7 @@ const ShowBuilder = (props) => {
                     <span>
                       {OWN_DIALOG_TYPES.includes(selectedItem.type) ? "Starts" : "Fires"}{" "}
                       <span className="num font-mono text-fg-primary">
-                        {formatShowClock(
-                          (Number(selectedItem.startTime) || 0) -
-                            (Number(selectedItem.delay) || 0)
-                        )}
+                        {formatFireClock(cueFireTime(selectedItem))}
                       </span>
                     </span>
                     <span className={cn("text-fg-muted", OWN_DIALOG_TYPES.includes(selectedItem.type) && "hidden")}>

@@ -126,9 +126,10 @@ def without_location(name, rom=False):
 
 @pytest.mark.parametrize('rom_after', [0.5, 20])
 @pytest.mark.parametrize('located', [True, False])
-def test_windows_bootloader_gets_a_new_com_number(bridge, monkeypatch, located, rom_after):
+@pytest.mark.parametrize('full', [False, True])
+def test_windows_bootloader_gets_a_new_com_number(bridge, monkeypatch, located, rom_after, full):
     """BHAR-27: COM4 vanishes on reset and ROM returns late, or with no USB location."""
-    state, bus, job = setup(bridge, monkeypatch)
+    state, bus, job = setup(bridge, monkeypatch, full)
     make = (lambda name, rom=False: port(name, '1-2', rom)) if located else without_location
     bus[1] = make('COM4')
     job.receiver['token'] = state.receiver_ports()[1]['token']
@@ -144,7 +145,8 @@ def test_windows_bootloader_gets_a_new_com_number(bridge, monkeypatch, located, 
         touched.append(now[0])
         del bus[1]
 
-    serial_script(monkeypatch, READY.replace(b'FW=49', b'FW=48'), READY, on_touch=reset)
+    after = (BLANK, b'OK SETID', READY) if full else (READY,)
+    writes = serial_script(monkeypatch, READY.replace(b'FW=49', b'FW=48'), *after, on_touch=reset)
     calls = []
 
     def spawn(job, name, before):
@@ -156,6 +158,58 @@ def test_windows_bootloader_gets_a_new_com_number(bridge, monkeypatch, located, 
     bridge._run_job(job, state)
     assert (job.phase, job.error) == ('done', None)
     assert calls == [('COM6', 'no_reset')] and job.port == 'COM7'
+    assert (b'SETID 21 RX21 11' in writes) == full
+    log = '\n'.join(job.snapshot()['log_tail'])
+    assert 'Firmware port COM4 disappeared' in log and 'Firmware on COM7' in log
+    elapsed = rom_after if located else rom_after + 0.25
+    assert f'Bootloader on COM6 after {elapsed:.2f}s' in log
+    assert 'usb-' not in log and job.receiver['token'] not in log
+    assert ('Waiting for the bootloader port' in log) == (rom_after > 8)
+
+
+def test_ignore_rom_without_a_com_name_during_windows_setup(bridge, monkeypatch):
+    monkeypatch.setattr(list_ports, 'comports', lambda: [port('', '1-2', True), port('COM6', '1-2', True)])
+    assert [p['device'] for p in bridge.receiver_flash.ports('', [])] == ['COM6']
+
+
+def test_never_write_to_an_existing_rom_at_a_colliding_location(bridge, monkeypatch):
+    state, bus, job = setup(bridge, monkeypatch)
+    fake_clock(bridge, monkeypatch, job)
+    # Windows can report the same shortened USB path for different controllers.
+    # This other board arrives during GETID, before we touch the selected port.
+    def preflight(*args):
+        bus.append(port('COM8', '1-2', True))
+
+    monkeypatch.setattr(bridge.receiver_flash, '_preflight', preflight)
+    serial_script(monkeypatch, on_touch=lambda: bus.pop(1))
+    spawn = Mock(side_effect=AssertionError('attempted a write to a different board'))
+    monkeypatch.setattr(bridge, '_spawn_esptool', spawn)
+    bridge._run_job(job, state)
+    spawn.assert_not_called()
+    assert job.phase == 'error' and 'bootloader port was not found' in job.error
+
+
+def test_transient_unlocated_rom_is_not_a_target(bridge, monkeypatch):
+    _, _, job = setup(bridge, monkeypatch)
+    fake_clock(bridge, monkeypatch, job)
+    original = dict(device='COM5', location='', bootloader=False, others=set(), base=False)
+    rom = dict(device='COM6', location='', bootloader=True, base=False, monitored=False)
+    scan = Mock(side_effect=[[rom], [], [dict(rom, device='COM7')], [dict(rom, device='COM7')]])
+    assert bridge.receiver_flash._wait_for_port(job, original, scan, True, 5) == 'COM7'
+
+
+def test_rom_location_prevents_setup_on_an_unrelated_firmware_port(bridge, monkeypatch):
+    _, _, job = setup(bridge, monkeypatch)
+    fake_clock(bridge, monkeypatch, job)
+    wait = bridge.receiver_flash._wait_for_port
+    original = dict(device='COM5', location='', bootloader=False, others=set(), base=False)
+    rom = dict(device='COM6', location='1-3', bootloader=True, base=False, monitored=False)
+    assert wait(job, original, lambda: [rom], True, 5) == 'COM6'
+    stranger = dict(rom, device='COM7', location='1-4', bootloader=False)
+    assert wait(job, original, lambda: [stranger], False, 5) is None
+    # Windows may still have no location for the original firmware interface.
+    app = dict(rom, device='COM5', location='', bootloader=False)
+    assert wait(job, original, lambda: [app], False, 10) == 'COM5'
 
 
 @pytest.mark.parametrize('stranger', [None, port('COM6', '9-9', True)])
@@ -239,6 +293,10 @@ def test_windows_device_report_is_logged_and_never_fatal(bridge, monkeypatch):
     rx._log_windows_usb(job)
     assert log == ['Windows: Error, code 43, USB, Unknown USB Device']
     assert "-replace '\\\\[^\\\\]*$'" in run.call_args.args[0][-1]
+    assert run.call_args.kwargs['check'] is True
+    run.side_effect = rx.subprocess.CalledProcessError(1, 'powershell.exe')
+    rx._log_windows_usb(job)
+    assert log[-1] == 'Windows device check failed: CalledProcessError'
     run.side_effect = rx.subprocess.TimeoutExpired('powershell.exe', 20)
     rx._log_windows_usb(job)
     assert log[-1] == 'Windows device check failed: TimeoutExpired'

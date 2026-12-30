@@ -27,9 +27,14 @@ export function singleShotTiming(item) {
   };
 }
 
-export function inventoryDelay(item, cue) {
+export function inventoryDelayParts(item, cue) {
   const skipFuse = item?.type === "AERIAL_SHELL" && cue?.noFuseDelay;
   const fuse = skipFuse ? 0 : Number(item?.fuse_delay ?? item?.fuseDelay) || 0;
   const lift = item?.type === "AERIAL_SHELL" || isSingleShot(item?.type) ? Number(item.lift_delay) || 0 : 0;
+  return { fuse, lift };
+}
+
+export function inventoryDelay(item, cue) {
+  const { fuse, lift } = inventoryDelayParts(item, cue);
   return fuse + lift;
 }
