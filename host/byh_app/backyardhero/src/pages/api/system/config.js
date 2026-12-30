@@ -3,6 +3,7 @@ import { getHostInfo } from '@/util/host';
 import { caps } from '@/util/profile';
 import { readMergedSystemConfig, writeUserOverrides } from '@/util/systemcfg';
 import { DONGLE_DEFAULTS } from '@/util/dongleLink';
+import { validShowCountdown } from '@/util/showCountdown';
 
 /**
  * GET  /api/system/config
@@ -42,6 +43,12 @@ export default async function handler(req, res) {
       res.status(500).json({ error: 'Failed to read system configuration' });
     }
   } else if (req.method === 'POST') {
+    for (const protocol of Object.values(req.body?.protocols || {})) {
+      const seconds = protocol?.config?.show_start_countdown_seconds;
+      if (seconds !== undefined && !validShowCountdown(seconds)) {
+        return res.status(400).json({ error: 'Show start countdown must be a whole number of at least 5 seconds.' });
+      }
+    }
     try {
       // Only the operator-owned subset (system / protocol config /
       // default_location) is persisted, and it lands in systemcfg.user.json

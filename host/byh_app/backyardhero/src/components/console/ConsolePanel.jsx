@@ -61,7 +61,6 @@ export default function ConsolePanel({ setCurrentTab }) {
   // be indistinguishable from an audio-driven cursor update and could loop).
   const [audioSeekReq, setAudioSeekReq] = useState(null);
   const seekSeqRef = useRef(0);
-  const [countdownSeconds, setCountdownSeconds] = useState(null);
   const [audioIsPlaying, setAudioIsPlaying] = useState(false);
   // Working show-level audio sync offset (ms). Positive = music plays
   // BEFORE cue 0 (audio is "ahead"); negative = music plays after.
@@ -82,7 +81,6 @@ export default function ConsolePanel({ setCurrentTab }) {
   }, [stagedShow?.id]);
   const lastUpdateTimeRef = useRef(null);
   const requestRef = useRef(null);
-  const countdownIntervalRef = useRef(null);
   const prevProtoHandlerStatusRef = useRef(null);
   const useAudioTimeRef = useRef(false);
 
@@ -153,8 +151,8 @@ export default function ConsolePanel({ setCurrentTab }) {
   // click track in place of the soundtrack (ShowControl), unless the test is
   // for a show staged on another console.
   //
-  // The daemon publishes `sst` (laptop wall-clock ms at which cue 0 will
-  // fire) once the proto handler reaches START_CONFIRMED. We schedule
+  // Once the start is confirmed, use the daemon's scheduled start `sst`
+  // (wall-clock ms at which cue 0 will fire). We schedule
   // the audio play directly off that timestamp instead of waiting for
   // the proto_handler_status change to STARTED to round-trip through
   // the websocket -> store -> render -> effect -> MiniWave -> play()
@@ -292,34 +290,6 @@ export default function ConsolePanel({ setCurrentTab }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying, stagedShow, previewEnd]);
 
-  // Countdown timer for START_CONFIRMED phase.
-  useEffect(() => {
-    const status = stateData.fw_state?.proto_handler_status;
-    const sst = stateData.fw_state?.sst;
-    if (status === "START_CONFIRMED" && sst) {
-      const tick = () => {
-        const remaining = Math.max(0, Math.floor((sst - Date.now()) / 1000));
-        setCountdownSeconds(remaining);
-        if (remaining === 0 && countdownIntervalRef.current) {
-          clearInterval(countdownIntervalRef.current);
-          countdownIntervalRef.current = null;
-        }
-      };
-      tick();
-      if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
-      countdownIntervalRef.current = setInterval(tick, 1000);
-    } else {
-      if (countdownIntervalRef.current) {
-        clearInterval(countdownIntervalRef.current);
-        countdownIntervalRef.current = null;
-      }
-      setCountdownSeconds(null);
-    }
-    return () => {
-      if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
-    };
-  }, [stateData.fw_state?.proto_handler_status, stateData.fw_state?.sst]);
-
   // -------------------------------------------------------------------------
   // Derived flags reused by ShowControl / ShowDetails.
   // -------------------------------------------------------------------------
@@ -384,7 +354,6 @@ export default function ConsolePanel({ setCurrentTab }) {
         setIsPlaying={playPreview}
         audioIsPlaying={audioIsPlaying}
         onAudioTimeUpdate={handleAudioTimeUpdate}
-        countdownSeconds={countdownSeconds}
         isReadyToFire={isReadyToFire}
         hasErrors={hasErrors}
         allReceiversOnline={allReceiversOnline}

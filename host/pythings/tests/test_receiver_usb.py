@@ -104,6 +104,155 @@ def test_update_follows_only_same_physical_socket_and_preserves_identity(bridge,
     state.bridge_io.reserve_receiver.assert_called_with(False)
 
 
+def fake_clock(bridge, monkeypatch, job, on_tick=lambda now: None):
+    """Advance time only when the job waits, so long timeouts run instantly."""
+    now = [0.0]
+
+    def wait(seconds):
+        now[0] += seconds
+        on_tick(now[0])
+        return False
+
+    monkeypatch.setattr(bridge.receiver_flash, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(job._abort_event, 'wait', wait)
+    return now
+
+
+def without_location(name, rom=False):
+    p = port(name, '', rom)
+    p.location = None
+    return p
+
+
+@pytest.mark.parametrize('rom_after', [0.5, 20])
+@pytest.mark.parametrize('located', [True, False])
+def test_windows_bootloader_gets_a_new_com_number(bridge, monkeypatch, located, rom_after):
+    """BHAR-27: COM4 vanishes on reset and ROM returns late, or with no USB location."""
+    state, bus, job = setup(bridge, monkeypatch)
+    make = (lambda name, rom=False: port(name, '1-2', rom)) if located else without_location
+    bus[1] = make('COM4')
+    job.receiver['token'] = state.receiver_ports()[1]['token']
+    touched = []
+
+    def tick(now):
+        if touched and len(bus) == 2 and now >= rom_after:
+            bus.append(make('COM6', True))
+
+    now = fake_clock(bridge, monkeypatch, job, tick)
+
+    def reset():
+        touched.append(now[0])
+        del bus[1]
+
+    serial_script(monkeypatch, READY.replace(b'FW=49', b'FW=48'), READY, on_touch=reset)
+    calls = []
+
+    def spawn(job, name, before):
+        calls.append((name, before))
+        bus[-1] = make('COM7')
+        return SimpleNamespace(stdout=io.BytesIO(), wait=lambda: 0)
+
+    monkeypatch.setattr(bridge, '_spawn_esptool', spawn)
+    bridge._run_job(job, state)
+    assert (job.phase, job.error) == ('done', None)
+    assert calls == [('COM6', 'no_reset')] and job.port == 'COM7'
+
+
+@pytest.mark.parametrize('stranger', [None, port('COM6', '9-9', True)])
+def test_missing_bootloader_port_never_picks_another_board(bridge, monkeypatch, stranger):
+    state, bus, job = setup(bridge, monkeypatch)
+    fake_clock(bridge, monkeypatch, job)
+
+    def reset():
+        del bus[1]
+        if stranger:
+            bus.append(stranger)
+
+    serial_script(monkeypatch, READY, on_touch=reset)
+    spawn = Mock()
+    monkeypatch.setattr(bridge, '_spawn_esptool', spawn)
+    bridge._run_job(job, state)
+    spawn.assert_not_called()
+    assert job.phase == 'error' and 'bootloader port was not found' in job.error
+    log = '\n'.join(job.snapshot()['log_tail'])
+    assert 'COM5: bootloader, USB location 1-3' in log
+    assert ('COM6: bootloader, USB location 9-9' in log) == bool(stranger)
+
+
+def test_port_without_location_is_not_guessed(bridge, monkeypatch):
+    rx = bridge.receiver_flash
+    entry = dict(location='', bootloader=True, monitored=False, base=False, desc='')
+    original = dict(entry, device='COM4', bootloader=False, others={'COM5'})
+    new = dict(entry, device='COM6')
+    assert rx._new_port(original, [dict(entry, device='COM5'), new], True) == [new]
+    assert not rx._new_port(original, [dict(original), new], True)
+    original['base'] = False
+    assert not rx._new_port(original, [dict(new, monitored=True)], True)
+    # A base coming back is running firmware. Only a new ROM port may reuse its name.
+    assert not rx._new_port(dict(original, bootloader=True, device='COM9'),
+                            [dict(new, bootloader=False, base=True)], False)
+    _, _, job = setup(bridge, monkeypatch)
+    fake_clock(bridge, monkeypatch, job)
+    assert rx._wait_for_port(job, original, lambda: [new, dict(new, device='COM8')], True, 5) is None
+
+
+def test_one_sided_location_loss_is_followed(bridge):
+    """pyserial 748 can hit the firmware port, the ROM port, or both."""
+    entry = dict(monitored=False, base=False)
+    for before, after in (('1-2', ''), ('', '1-2')):
+        original = dict(entry, device='COM5', location=before, bootloader=False, others=set())
+        rom = dict(entry, device='COM6', location=after, bootloader=True)
+        assert bridge.receiver_flash._new_port(original, [rom], True) == [rom]
+
+
+@pytest.mark.parametrize('location', ['', '1-2'])
+def test_bootloader_may_reuse_a_remembered_base_name(bridge, monkeypatch, location):
+    _, _, job = setup(bridge, monkeypatch)
+    fake_clock(bridge, monkeypatch, job)
+    rom = dict(device='COM3', location=location, bootloader=True, monitored=False, base=True)
+    original = dict(rom, device='COM4', bootloader=False, base=False, others=set())
+    wait = bridge.receiver_flash._wait_for_port
+    assert wait(job, original, lambda: [rom], True, 5) == 'COM3'
+    # Present before the reset: that one really is the base's.
+    original['others'] = {'COM3'}
+    if location:
+        with pytest.raises(ValueError, match='in use'):
+            wait(job, original, lambda: [rom], True, 10)
+    else:
+        assert wait(job, original, lambda: [rom], True, 10) is None
+
+
+def test_duplicate_port_entries_collapse(bridge, monkeypatch):
+    monkeypatch.setattr(list_ports, 'comports', lambda: [port('COM4', '1-2'), port('COM4', '1-2')])
+    assert len(bridge.receiver_flash.ports('', [])) == 1
+
+
+def test_windows_device_report_is_logged_and_never_fatal(bridge, monkeypatch):
+    rx = bridge.receiver_flash
+    log = []
+    job = SimpleNamespace(_append_log=log.append)
+    run = Mock(return_value=SimpleNamespace(stdout=b'Windows: Error, code 43, USB, Unknown USB Device\r\n'))
+    monkeypatch.setattr(rx.subprocess, 'run', run)
+    rx._log_windows_usb(job)
+    run.assert_not_called()
+    monkeypatch.setattr(rx, 'os', SimpleNamespace(name='nt'))
+    rx._log_windows_usb(job)
+    assert log == ['Windows: Error, code 43, USB, Unknown USB Device']
+    assert "-replace '\\\\[^\\\\]*$'" in run.call_args.args[0][-1]
+    run.side_effect = rx.subprocess.TimeoutExpired('powershell.exe', 20)
+    rx._log_windows_usb(job)
+    assert log[-1] == 'Windows device check failed: TimeoutExpired'
+
+
+def test_enumeration_error_during_reset_is_retried(bridge, monkeypatch):
+    _, _, job = setup(bridge, monkeypatch)
+    fake_clock(bridge, monkeypatch, job)
+    rom = dict(device='COM6', location='1-2', bootloader=True, monitored=False, base=False)
+    original = dict(rom, device='COM4', bootloader=False, others=set())
+    scan = Mock(side_effect=[OSError('device removed'), [rom]])
+    assert bridge.receiver_flash._wait_for_port(job, original, scan, True, 5) == 'COM6'
+
+
 @pytest.mark.parametrize('last,phase', [(READY, 'done'), (BLANK, 'error'), (READY.replace(b'49', b'48'), 'error')])
 def test_full_install_requires_identity_and_version_after_reboot(bridge, monkeypatch, last, phase):
     state, bus, job = setup(bridge, monkeypatch, True)

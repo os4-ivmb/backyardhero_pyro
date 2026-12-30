@@ -1087,6 +1087,7 @@ if __name__ == '__main__':
             set_port=flash_set_port,
             receiver_base_port=lambda: "" if SERIAL_CONFIG["link"] == "wireless" else flash_current_port(),
             reserve_receiver=reserve_receiver,
+            current_hub=lambda: _current_hub() if SERIAL_CONFIG["link"] == "wireless" else None,
         )
         start_flash_server(bridge_io)
     except Exception as e:

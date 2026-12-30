@@ -31,6 +31,10 @@ Architecture:
 
 API surface (all under 127.0.0.1:9001):
 
+    POST /hub_wifi
+        Read with {host}. Save with {host, session, changes}, where changes
+        contains ssid, pass, or both. Uses only the existing wireless session.
+
     POST /flash_dongle
         Body: {
             "mode": "app" | "full",
@@ -111,6 +115,7 @@ if str(_DEVICES_UTILS) not in sys.path:
     sys.path.insert(0, str(_DEVICES_UTILS))
 
 import receiver_flash  # noqa: E402
+from hub_link import HubLink, HubLinkError  # noqa: E402
 from serial_monitor import SerialMonitorHub  # noqa: E402
 from dongle_flasher import (  # noqa: E402
     APP_ONLY_OFFSETS,
@@ -491,6 +496,7 @@ class BridgeIO:
         set_port: Optional[Callable[[str], None]] = None,
         receiver_base_port: Optional[Callable[[], str]] = None,
         reserve_receiver: Optional[Callable[[bool], None]] = None,
+        current_hub: Optional[Callable[[], Optional[HubLink]]] = None,
     ):
         self.pause_serial = pause_serial
         self.resume_serial = resume_serial
@@ -502,6 +508,7 @@ class BridgeIO:
         self.set_port = set_port
         self.receiver_base_port = receiver_base_port or current_port
         self.reserve_receiver = reserve_receiver or (lambda reserved: None)
+        self.current_hub = current_hub or (lambda: None)
 
 
 # ---------------------------------------------------------------------------
@@ -1015,6 +1022,9 @@ class _FlashHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = self.path.rstrip("/")
+        if path == "/hub_wifi":
+            self._handle_hub_wifi()
+            return
         if path.startswith("/flash_receiver") and self.headers.get("Origin"):
             self._respond(403, {"error": "Use the host firmware API."})
             return
@@ -1040,6 +1050,52 @@ class _FlashHandler(BaseHTTPRequestHandler):
             self._respond(404, {"error": "not found"})
 
     # ---- handlers --------------------------------------------------------
+    def _handle_hub_wifi(self) -> None:
+        # Called only by the app server. Keep credentials off the daemon's
+        # file-based command queue and never open a second hub connection.
+        if self.headers.get("Origin") or self.headers.get_content_type() != "application/json":
+            self._respond(403, {"error": "Use the host Wi-Fi API."})
+            return
+        try:
+            if not 0 < int(self.headers.get("Content-Length", 0)) <= 2048:
+                raise ValueError()
+            body = self._read_body()
+            if not isinstance(body, dict) or set(body) not in ({"host"}, {"host", "session", "changes"}):
+                raise ValueError()
+            changes = body.get("changes")
+            if "changes" in body:
+                if not isinstance(changes, dict) or not changes or set(changes) - {"ssid", "pass"}:
+                    raise ValueError()
+                if "ssid" in changes:
+                    name = changes["ssid"]
+                    if (not isinstance(name, str) or not name.strip() or len(name.encode()) > 32
+                            or any(ord(c) < 32 or ord(c) == 127 for c in name)):
+                        raise ValueError()
+                if "pass" in changes:
+                    password = changes["pass"]
+                    if (not isinstance(password, str) or not 8 <= len(password) <= 63
+                            or any(not 32 <= ord(c) <= 126 for c in password)):
+                        raise ValueError()
+        except ValueError:
+            self._respond(400, {"error": "Invalid Wi-Fi settings."})
+            return
+
+        current_hub = self._state().bridge_io.current_hub
+        link = current_hub()
+        if (not link or not link.connected or not link.wifi_session or link.host != body["host"]
+                or (changes and link.wifi_session != body["session"])):
+            self._respond(409, {"error": "Wireless connection changed. Reload network settings."})
+            return
+        try:
+            config = link.wifi_config(changes)
+        except HubLinkError:
+            self._respond(502, {"error": "The base did not confirm the Wi-Fi settings."})
+            return
+        if current_hub() is not link or not link.connected:
+            self._respond(409, {"error": "Wireless connection changed. Reload network settings."})
+            return
+        self._respond(200, {**config, "session": link.wifi_session})
+
     def _handle_monitor(self, path: str) -> None:
         try:
             body = self._read_body()

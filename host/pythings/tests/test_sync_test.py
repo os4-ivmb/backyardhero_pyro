@@ -141,18 +141,24 @@ def test_a_changed_clock_never_reaches_the_receivers(rig, monkeypatch):
     assert "clock was changed" in daemon.errors[0]
 
 
-def test_a_real_show_keeps_its_countdown(rig):
+@pytest.mark.parametrize('seconds', [None, 5])
+def test_a_real_show_uses_the_countdown_saved_before_start(rig, monkeypatch, seconds):
     daemon, handler = rig
     module = sys.modules['protocol_handler.BYHProtocolHandler']
     handler.receivers['RX1']['status']['continuity'] = [0xFF, 0]
     handler.load_show([{'startTime': 1, 'duration': 0, 'zone': 'RX1', 'target': 1, 'id': 'a'}], 7)
     until(lambda: handler.show_loaded)
+    if seconds is not None:
+        config = {'show_start_countdown_seconds': seconds}
+        monkeypatch.setattr(module, 'load_system_config', lambda: {
+            'protocols': {handler.protocol: {'config': config}}})
     thread = threading.Thread(target=handler.run_show, daemon=True)
     thread.start()
     until(lambda: any(c.startswith('showstart RX1') for c in handler.sent))
     ahead = handler.show_start_time / 1000 - time.time()
     # The start is rounded to a whole millisecond, so it can be up to 0.5 ms over.
-    assert module.SHOW_START_TIME_SECONDS == 25 and 24 < ahead <= 25.001
+    expected = seconds or 25
+    assert expected - 1 < ahead <= expected + 0.001
     handler.schedule_stop_event.set()
     thread.join(timeout=5)
     assert not thread.is_alive()

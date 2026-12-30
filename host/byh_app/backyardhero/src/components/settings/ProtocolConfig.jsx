@@ -2,6 +2,7 @@ import React, { useEffect, useMemo } from "react";
 import useAppStore from "@/store/useAppStore";
 import { Field, Toggle, inputClass, Badge } from "@/design";
 import useDraft from "@/hooks/useDraft";
+import { DEFAULT_SHOW_COUNTDOWN, MIN_SHOW_COUNTDOWN, validShowCountdown } from "@/util/showCountdown";
 import SaveBar from "./SaveBar";
 
 // Per-protocol firing-handler safety knobs. Today there's a single
@@ -23,11 +24,15 @@ export default function ProtocolConfig() {
       ? cfg.min_battery_to_fire_pct
       : 30,
     require_continuity: !!cfg.require_continuity,
+    show_start_countdown_seconds: validShowCountdown(cfg.show_start_countdown_seconds)
+      ? cfg.show_start_countdown_seconds
+      : DEFAULT_SHOW_COUNTDOWN,
     show_end_grace_seconds: Number.isFinite(cfg.show_end_grace_seconds)
       ? cfg.show_end_grace_seconds
       : 5,
   };
   const draft = useDraft(upstream);
+  const countdownValid = validShowCountdown(draft.state.show_start_countdown_seconds);
 
   useEffect(() => {
     if (!systemConfig || !systemConfig.protocols) {
@@ -50,8 +55,10 @@ export default function ProtocolConfig() {
           [protocolKey]: {
             ...systemConfig.protocols[protocolKey],
             config: {
+              ...cfg,
               min_battery_to_fire_pct: parseInt(s.min_battery_to_fire_pct, 10),
               require_continuity: !!s.require_continuity,
+              show_start_countdown_seconds: s.show_start_countdown_seconds,
               show_end_grace_seconds: Math.max(
                 0,
                 Number.parseFloat(s.show_end_grace_seconds) || 0,
@@ -101,6 +108,31 @@ export default function ProtocolConfig() {
       />
 
       <Field
+        label="Show start countdown"
+        htmlFor="show-start-countdown"
+        hint="Includes time for receivers to confirm. Minimum 5 seconds. Default 25 seconds."
+        error={!countdownValid && "Enter a whole number of at least 5 seconds."}
+      >
+        <div className="relative w-32">
+          <input
+            id="show-start-countdown"
+            type="number"
+            min={MIN_SHOW_COUNTDOWN}
+            step={1}
+            required
+            aria-invalid={!countdownValid}
+            value={draft.state.show_start_countdown_seconds}
+            onChange={(e) => draft.set("show_start_countdown_seconds",
+              e.target.value === "" ? "" : e.target.valueAsNumber)}
+            className={inputClass + " num tabular-nums pr-7"}
+          />
+          <span className="pointer-events-none absolute inset-y-0 right-2.5 flex items-center text-2xs text-fg-muted">
+            s
+          </span>
+        </div>
+      </Field>
+
+      <Field
         label="Show end grace period"
         htmlFor="show-end-grace"
         hint="Extra time the show is held as running after the last cue's duration ends, for finale effects. A show always runs until its music ends, even if that is later. Receivers still finish on their own. Default 5s."
@@ -123,6 +155,7 @@ export default function ProtocolConfig() {
 
       <SaveBar
         dirty={draft.dirty}
+        disabled={!countdownValid}
         saving={draft.saving}
         error={draft.error}
         savedAt={draft.savedAt}

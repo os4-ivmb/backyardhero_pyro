@@ -9,6 +9,7 @@ import { FiAlertCircle } from "react-icons/fi";
 
 export default function SaveBar({
   dirty,
+  disabled = false,
   saving,
   error,
   savedAt,
@@ -60,7 +61,7 @@ export default function SaveBar({
         size="sm"
         variant="primary"
         onClick={onSave}
-        disabled={!dirty || saving}
+        disabled={!dirty || saving || disabled}
         loading={saving}
       >
         {saveLabel}

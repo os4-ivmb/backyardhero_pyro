@@ -16,6 +16,7 @@ import { lightReceiverIds, stepContents } from "@/util/dmx";
 import useShowReceiverVerification from "@/util/useShowReceiverVerification";
 import { Card, Button, Badge, Section, cn } from "@/design";
 import { protoStatusBadge, protoStatusLabel } from "@/util/protoStatus";
+import useShowCountdown from "@/hooks/useShowCountdown";
 import { isPollableReceiver } from "@/util/receivers";
 import { parseAudioField } from "@/utils/audioTracks";
 import { computeShowStats, formatShowCreatedAt } from "@/util/showStats";
@@ -169,7 +170,7 @@ function MobileShowPicker() {
 // -----------------------------------------------------------------
 // MobileShowControl: action ladder + countdown + status, all in a
 // single tap-friendly card.
-function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFire, countdownSeconds }) {
+function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFire }) {
   const { stagedShow, setStagedShow } = useAppStore();
   const stateData = useStateFields(["fw_state.show_running", "fw_state.waiting_for_client_start", "fw_state.dstc", "fw_state.loaded_show_id", "fw_state.proto_handler_status", "fw_state.sst", "fw_state.receivers", "fw_state.fire_check_failures", "fw_state.proto_handler_errors", "fw_state.sync_test"]);
   const { mode, isShowLoaded, protoStatus, isArmed, startSwActive, isManualFire } = useAppMode();
@@ -351,7 +352,8 @@ function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFir
     return { tone: "neutral", label: "Loaded" };
   }, [isLive, protoStatus, isShowLoaded, hasErrors, isReadyToFire, isLoadingShow]);
 
-  const inCountdown = isLive && protoStatus === "START_CONFIRMED";
+  const countdownSeconds = useShowCountdown(protoStatus, stateData.fw_state?.sst);
+  const inCountdown = countdownSeconds != null;
 
   return (
     <Card
@@ -394,7 +396,9 @@ function MobileShowControl({ allReceiversOnline, hasErrors, errors, isReadyToFir
             "shadow-[0_0_0_1px_rgb(var(--live)/0.25),0_0_24px_0_rgb(var(--live)/0.25)]"
           )}
         >
-          <span className="eyebrow text-live animate-livePulse">Countdown</span>
+          <span className="eyebrow text-live animate-livePulse">
+            {protoStatus === "START_PENDING" ? protoStatusBadge("START_PENDING") : "Countdown"}
+          </span>
           <span className="num text-5xl font-bold tabular-nums tracking-tight mt-1">
             T−{countdownSeconds ?? "—"}
             <span className="text-2xl align-baseline ml-0.5 text-live/70">s</span>
@@ -569,7 +573,6 @@ export default function MobileConsolePanel() {
   const { stagedShow, shows, setStagedShow, setLoadedShow, inventoryById, systemConfig } = useAppStore();
   const stateData = useStateFields(["fw_state.show_running", "fw_state.waiting_for_client_start", "fw_state.dstc", "fw_state.loaded_show_id", "fw_state.proto_handler_status", "fw_state.sst", "fw_state.receivers", "fw_state.fire_check_failures", "fw_state.proto_handler_errors", "fw_state.sync_test", "fw_cursor"]);
   const { isShowLoaded, protoStatus: appProtoStatus } = useAppMode();
-  const [countdownSeconds, setCountdownSeconds] = useState(null);
 
   // Sync UI staged/loaded show with daemon's loaded_show_id on first
   // connect. Same logic as the desktop ConsolePanel; lifted here so a
@@ -601,24 +604,6 @@ export default function MobileConsolePanel() {
     setStagedShow(merged);
     setLoadedShow(merged);
   }, [stateData.fw_state?.loaded_show_id, shows, inventoryById, setStagedShow, setLoadedShow]);
-
-  // Countdown ticker for START_CONFIRMED phase. Same algorithm as
-  // desktop ConsolePanel.
-  useEffect(() => {
-    const status = stateData.fw_state?.proto_handler_status;
-    const sst = stateData.fw_state?.sst;
-    if (status === "START_CONFIRMED" && sst) {
-      const tick = () => {
-        const remaining = Math.max(0, Math.floor((sst - Date.now()) / 1000));
-        setCountdownSeconds(remaining);
-      };
-      tick();
-      const id = setInterval(tick, 1000);
-      return () => clearInterval(id);
-    }
-    setCountdownSeconds(null);
-    return undefined;
-  }, [stateData.fw_state?.proto_handler_status, stateData.fw_state?.sst]);
 
   const allReceiversOnline = useMemo(() => {
     if (!stagedShow || !stagedShow.items) return true;
@@ -674,7 +659,6 @@ export default function MobileConsolePanel() {
         hasErrors={hasErrors}
         errors={errors}
         isReadyToFire={isReadyToFire}
-        countdownSeconds={countdownSeconds}
       />
 
       <ControlCheck show={stagedShow} />

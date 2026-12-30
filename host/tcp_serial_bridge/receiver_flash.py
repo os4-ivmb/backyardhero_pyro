@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import subprocess
 import time
 
 from dongle_flasher import ESPRESSIF_VID, ROM_BOOTLOADER_PID
 
 LOLIN_S2_MINI_PID = 0x80C2
 MAX_BYTES = {"0x1000": 0x7000, "0x8000": 0x1000, "0xe000": 0x2000, "0x10000": 1310720}
+BOOTLOADER_WAIT_S = 8
+BOOTLOADER_SETUP_WAIT_S = 30
 GETID = re.compile(r"^NODE_ID=(\d+) IDENT=(\S*) BOARD_VERSION=(\d+)(?: RADIO=(\w+))?(?: FW=(\d+))?")
 
 
@@ -42,9 +45,13 @@ def ports(base, monitors):
     from serial.tools import list_ports
     busy = {_canonical(m["port"]) for m in monitors if m["open"]}
     result = []
+    seen = set()
     for p in list_ports.comports():
         if p.vid != ESPRESSIF_VID or p.pid not in (LOLIN_S2_MINI_PID, ROM_BOOTLOADER_PID):
             continue
+        if p.device in seen:
+            continue  # listed twice, the wait for one match would never end
+        seen.add(p.device)
         device = _canonical(p.device)
         location = (p.location or "").split(":")[0]
         key = (p.device, location, p.serial_number, p.vid, p.pid)
@@ -73,12 +80,51 @@ def _same_socket(original, current):
     return original["device"] == current["device"]
 
 
+def _scan_during_reset(scan):
+    try:
+        return scan()
+    except OSError:
+        # Windows enumeration can fail while a device is being removed.
+        return None
+
+
+def _present(original, candidates):
+    return any(p["device"] == original["device"] and p["bootloader"] == original["bootloader"]
+               for p in candidates)
+
+
+def _in_use(original, p):
+    """The base is remembered by COM name, even with no base connected. A
+    bootloader port that appeared after our reset only reused that name."""
+    reused = p["bootloader"] and p["device"] not in original["others"]
+    return p["monitored"] or (p["base"] and not original["base"] and not reused)
+
+
+def _new_port(original, candidates, bootloader):
+    """Follow a COM number change when the OS gives no USB location.
+
+    pyserial drops the location on Windows PCs with long USB paths (pyserial
+    issue 748), and can do so for only one of the board's two ports.
+    Only a port that was absent at the start counts, and only once the
+    original is gone. Two known, different locations are never the same board.
+    """
+    if _present(original, candidates):
+        return []
+    return [p for p in candidates if p["bootloader"] == bootloader
+            and p["device"] not in original["others"]
+            and not (original["location"] and p["location"])
+            and not _in_use(original, p)]
+
+
 def _wait_for_port(job, original, scan, bootloader, deadline):
     while time.monotonic() < deadline and not job._abort_event.is_set():
-        matching = [p for p in scan() if _same_socket(original, p) and p["bootloader"] == bootloader]
+        candidates = _scan_during_reset(scan) or []
+        matching = [p for p in candidates if _same_socket(original, p) and p["bootloader"] == bootloader]
+        if not matching and candidates:
+            matching = _new_port(original, candidates, bootloader)
         if len(matching) == 1:
             p = matching[0]
-            if p["monitored"] or (p["base"] and not original["base"]):
+            if _in_use(original, p):
                 raise ValueError("Receiver port is now in use.")
             with job._lock:
                 job.port = p["device"]
@@ -155,6 +201,26 @@ def _identity(job, original, scan, provision=None):
     raise ValueError("Flash written, but the board did not answer GETID after reboot. Check the USB connection.")
 
 
+def _log_windows_usb(job):
+    """Record what Windows sees, including a board with no COM port or a
+    driver error. Serial numbers are left out: these logs go in bug reports."""
+    if os.name != "nt":
+        return
+    script = ("Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_303A|VID_0000' } | "
+              "ForEach-Object { 'Windows: ' + $_.Status + ', ' + $_.ConfigManagerErrorCode + ', ' + "
+              "$_.Class + ', ' + $_.FriendlyName + ', ' + ($_.InstanceId -replace '\\\\[^\\\\]*$', '') }")
+    try:
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as exc:
+        job._append_log(f"Windows device check failed: {type(exc).__name__}")
+        return
+    lines = [line.strip() for line in result.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+    for line in lines[:12] or ["Windows: no ESP32 USB device is present"]:
+        job._append_log(line)
+
+
 def _enter_bootloader(job, original, scan):
     """Use the Arduino native USB reset sequence used by flash_omni.py."""
     import serial
@@ -163,14 +229,41 @@ def _enter_bootloader(job, original, scan):
     try:
         with serial.Serial(original["device"], baudrate=1200):
             pass
-    except (serial.SerialException, OSError):
+    except (serial.SerialException, OSError) as exc:
         # The port can disappear during open as the chip resets.
-        pass
-    return _wait_for_port(job, original, scan, True, time.monotonic() + 8)
+        job._append_log(f"Reset request: {exc}")
+    port = _wait_for_port(job, original, scan, True, time.monotonic() + BOOTLOADER_WAIT_S)
+    if port or job._abort_event.is_set():
+        return port
+    candidates = _scan_during_reset(scan)
+    if candidates is not None and _present(original, candidates):
+        # The board ignored the request. The caller tries esptool's reset.
+        return None
+    # The board did reset. Windows can take much longer than a normal
+    # enumeration the first time it sets up the bootloader's COM port.
+    job._append_log(original["device"] + " disconnected. Waiting for the bootloader port. "
+                    "If nothing happens, hold BOOT, tap RESET, then release BOOT.")
+    port = _wait_for_port(job, original, scan, True, time.monotonic() + BOOTLOADER_SETUP_WAIT_S)
+    if port or job._abort_event.is_set():
+        return port
+    candidates = _scan_during_reset(scan) or []
+    if _present(original, candidates):
+        return None
+    job._append_log(f"No bootloader port matched {original['device']} (USB location {original['location'] or 'unknown'}).")
+    for p in candidates:
+        job._append_log(f"Found {p['device']}: {'bootloader' if p['bootloader'] else 'firmware'}, "
+                        f"USB location {p['location'] or 'unknown'}, {p['desc']}")
+    if not candidates:
+        job._append_log("Found no other boards.")
+    _log_windows_usb(job)
+    raise ValueError("The board restarted, but its bootloader port was not found. Refresh the ports. If one is "
+                     "marked Bootloader, select it and retry. If not, hold BOOT, tap RESET, release BOOT, then refresh.")
 
 
 def run(job, scan, write):
-    original = selected(scan(), job.receiver)
+    candidates = scan()
+    original = dict(selected(candidates, job.receiver))
+    original["others"] = {p["device"] for p in candidates} - {original["device"]}
     with job._lock:
         job.port = original["device"]
     previous = None

@@ -16,10 +16,12 @@ import base64
 import hashlib
 import json
 import os
+import queue
 import select
 import socket
 import struct
 import threading
+import time
 
 DEFAULT_HUB_HOST = "192.17.76.1"
 HUB_PORT = 80
@@ -245,6 +247,9 @@ class HubLink:
         self._frag_op = None
         self._frag = bytearray()
         self._send_lock = threading.Lock()
+        self._wifi_lock = threading.Lock()
+        self._wifi_reply = None
+        self.wifi_session = None
         self.host = None
 
     @property
@@ -300,12 +305,19 @@ class HubLink:
         self._frag_op = None
         self._frag = bytearray()
         self.host = host
+        # Two different bases can have the same default IP. Never carry an
+        # edit across a reconnect, even when the address hasn't changed.
+        self.wifi_session = os.urandom(16).hex()
         return info
 
     def close(self):
         sock = self._sock
         self._sock = None
         self.host = None
+        self.wifi_session = None
+        waiting = self._wifi_reply
+        if waiting is not None:
+            waiting.put(None)
         if sock is None:
             return
         try:
@@ -330,6 +342,41 @@ class HubLink:
         except UnicodeDecodeError:
             opcode = 0x2
         self._send(opcode, line)
+
+    def wifi_config(self, changes=None, timeout=3.0):
+        """Use the live link. Only the bridge reader may read from the socket."""
+        if not self._wifi_lock.acquire(timeout=0.5):
+            raise HubLinkError("Another Wi-Fi request is pending.")
+        try:
+            replies = self._wifi_reply = queue.SimpleQueue()
+            self.send_line("wifi_set " + json.dumps(changes, ensure_ascii=False)
+                           if changes else "wifi_get")
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    reply = replies.get(timeout=max(0, deadline - time.monotonic()))
+                except queue.Empty:
+                    raise HubLinkError("No Wi-Fi confirmation from the base.") from None
+                if reply is None:
+                    raise HubLinkError("Hub disconnected.")
+                if reply.get("ok") is not True:
+                    raise HubLinkError("Base rejected the Wi-Fi settings.")
+                if reply.get("hub_active") is not True or not isinstance(reply.get("ssid"), str):
+                    continue
+                # Firmware broadcasts wifi_cfg to every client, including
+                # reads from a phone. A save must reflect the requested edit.
+                if changes:
+                    if not reply.get("reboot_required"):
+                        continue
+                    if "ssid" in changes and changes["ssid"] != reply["ssid"]:
+                        continue
+                    if "pass" in changes and reply.get("pass_default") is not False:
+                        continue
+                return {k: reply[k] for k in ("ssid", "active_ssid", "ap_channel",
+                        "pass_default", "reboot_required") if k in reply}
+        finally:
+            self._wifi_reply = None
+            self._wifi_lock.release()
 
     def read_lines(self, timeout=0.05):
         """Return protocol lines received within `timeout` seconds.
@@ -442,6 +489,16 @@ class HubLink:
         # The hub sends one line per message and no trailing newline.
         # Be liberal in case a peer batches lines.
         for piece in payload.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n"):
+            # Leave the normal telemetry path alone outside a settings request.
+            waiting = self._wifi_reply
+            if waiting is not None and b'"wifi_cfg"' in piece:
+                try:
+                    config = json.loads(piece)
+                except ValueError:
+                    config = None
+                if isinstance(config, dict) and config.get("type") == "wifi_cfg":
+                    waiting.put(config)
+                    continue
             if piece:
                 lines.append(piece)
 

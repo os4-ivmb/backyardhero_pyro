@@ -118,7 +118,7 @@ def handler_env(modules, monkeypatch):
     return phm, h, clock, fired, stops, errors
 
 
-def _run_fire_loop(phm, h, clock, items, jump_at=None, jump=None):
+def _run_fire_loop(phm, h, clock, items, jump_at=None, jump=None, ready_after=0):
     """Drive just the in-show part of _run_show_body by stubbing the
     pre-start phases to return immediately."""
     h.firing_array = items
@@ -127,8 +127,9 @@ def _run_fire_loop(phm, h, clock, items, jump_at=None, jump=None):
     h._broadcast = lambda *a: None
     h.send_to_active_nodes = lambda *a: None
     h._send_beat_flash = lambda *a: None
-    h.get_async_load_targets_not_with_status = lambda *a: []
-    h.async_load_targets = {}
+    ready_at = clock.monotonic() + 0.2 + ready_after  # includes clock sync
+    h.get_async_load_targets_not_with_status = lambda *a: [] if clock.monotonic() >= ready_at else ['RX1']
+    h.async_load_targets = {'RX1': {}} if ready_after else {}
     h.show_id = 1
     phm.SHOW_START_TIME_SECONDS_ORIG = phm.SHOW_START_TIME_SECONDS
     original_wait = h.schedule_stop_event.wait
@@ -148,6 +149,38 @@ def _run_fire_loop(phm, h, clock, items, jump_at=None, jump=None):
 
         h.fire_item = fire
     h._run_show_body()
+
+
+@pytest.mark.parametrize('value, expected', [
+    (5, (5, 3)), (10, (10, 5)), (25, (25, 10)), (60, (60, 10)),
+    (4, (25, 10)), (False, (25, 10)), (5.5, (25, 10)), ('5', (25, 10)), (None, (25, 10)),
+])
+def test_show_start_times(handler_env, value, expected):
+    phm, *_ = handler_env
+    assert phm.show_start_times({'show_start_countdown_seconds': value}) == expected
+
+
+@pytest.mark.parametrize('seconds', [5, 10, 40])
+def test_configured_countdown_sets_both_clocks(handler_env, seconds):
+    phm, h, clock, fired, stops, errors = handler_env
+    h.config['show_start_countdown_seconds'] = seconds
+    start_wall, start_mono = clock.wall, clock.mono
+    h.fire_item = lambda item: fired.append(clock.mono - start_mono)
+    _run_fire_loop(phm, h, clock, [{'startTime': 0}], ready_after=0.5)
+    assert h.show_start_time == round((start_wall + 0.2 + seconds) * 1000)
+    assert fired == pytest.approx([0.2 + seconds])
+    assert not stops and not errors
+
+
+def test_minimum_countdown_aborts_if_receiver_has_not_confirmed(handler_env):
+    phm, h, clock, fired, stops, errors = handler_env
+    h.config['show_start_countdown_seconds'] = 5
+    h.stop_all = stops.append
+    _run_fire_loop(phm, h, clock, [{'startTime': 0}], ready_after=2.5)
+    assert h.status == phm.START_SEQUENCE_STEPS.ABORTED
+    assert not fired and stops == ['start not confirmed']
+    assert h.show_start_time / 1000 - clock.wall == pytest.approx(3)
+    assert 'RX1' in h.errors[0]
 
 
 def test_show_runs_normally_without_suspend(handler_env):

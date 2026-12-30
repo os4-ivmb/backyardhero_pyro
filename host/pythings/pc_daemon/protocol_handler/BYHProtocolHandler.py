@@ -38,10 +38,21 @@ LAST_SCAN_FILE_PATH = os.path.join(_DATA_DIR, 'last_scan.json')
 
 DEBUG = False
 
-#T- to show start when signaled to start.
+# Default real-show timing. Sync tests have their own timing.
 SHOW_START_TIME_SECONDS = 25
-#If we havent gotten start statuses from async nodes by ABORT_PRE_START_SECONDS before the start, abort.
+MIN_SHOW_COUNTDOWN_SECONDS = 5
 ABORT_PRE_START_SECONDS = 10
+
+
+def show_start_times(config):
+    """Countdown and the time reserved before T-0 after receiver confirmation."""
+    lead_s = config.get('show_start_countdown_seconds')
+    if type(lead_s) is not int or not MIN_SHOW_COUNTDOWN_SECONDS <= lead_s <= 2**53 - 1:
+        lead_s = SHOW_START_TIME_SECONDS
+    # A fixed T-10 deadline would already have passed for short countdowns.
+    # Reserve the final half (rounded up), up to the usual ten seconds.
+    return lead_s, min(ABORT_PRE_START_SECONDS, (lead_s + 1) // 2)
+
 
 # Host suspend detection for the show loop (see _SuspendDetector). A step of
 # the monotonic clock or of a clock that keeps counting through sleep this
@@ -3178,6 +3189,7 @@ class BYHProtocolHandler:
         # not land after this start's SHOW_START.
         self.cancel_pending_stop_repeats()
         self.parent.led_handler.update("show_run_state", RUN_STATE.RUNNING.value)
+        self.show_start_time = 0  # Don't show the previous run's time during precheck.
         self.status = START_SEQUENCE_STEPS.START_PENDING
         self.parent.led_handler.update("show_run_state", RUN_STATE.PRECHECK.value)
         print("Checking battery and continuity states")
@@ -3233,7 +3245,7 @@ class BYHProtocolHandler:
         # but a silent bridge-only USB reopen never recreates the handler that
         # would otherwise do it. Re-msyncing here makes the fire path
         # self-healing: we re-align the dongle to epoch before computing/sending
-        # show_start_time, and the SHOW_START_TIME_SECONDS countdown gives the
+        # show_start_time, and the configured countdown gives the
         # dongle's CLOCK_SYNC frames time to propagate the new offset to every
         # receiver well before T-0.
         self.sync_tx_clock()
@@ -3251,8 +3263,7 @@ class BYHProtocolHandler:
         # too late / out of order. The two are captured side-by-side so
         # they describe the same moment regardless of subsequent clock
         # adjustments.
-        lead_s, abort_pre_start_s = (self.sync_test.start_times()
-                                     or (SHOW_START_TIME_SECONDS, ABORT_PRE_START_SECONDS))
+        lead_s, abort_pre_start_s = self.sync_test.start_times() or show_start_times(self.config)
         self.show_start_time = round(time.time()*1000)+(lead_s*1000)
         show_start_monotonic = time.monotonic() + lead_s
         print("Signaling connected async nodes to start")
@@ -3271,39 +3282,40 @@ class BYHProtocolHandler:
 
         print("Waiting on start accept")
         suspend = _SuspendDetector()
-        not_ready_nodes = self.get_async_load_targets_not_with_status('startReady', True)
-        nrnct=0
-        while(not_ready_nodes):
-            # Abort window is expressed on the monotonic clock so a
-            # wall-clock step can't yank the abort threshold past "now"
-            # and trigger a spurious abort.
-            if(time.monotonic() > show_start_monotonic - abort_pre_start_s):
-                print("Abort time reached and nodes still not ready. Aborting")
+        ready_deadline = show_start_monotonic - abort_pre_start_s
+        retry_at = time.monotonic() + 7
+        while True:
+            not_ready_nodes = self.get_async_load_targets_not_with_status('startReady', True)
+            now = time.monotonic()
+            # A delayed send or retry can consume the entire confirmation window.
+            # Never accept a late confirmation or reissue START at the deadline.
+            if now >= ready_deadline:
                 self.parent.led_handler.update("error_state", ERR_STATE.DAEMON.value)
                 self.parent.led_handler.update("show_run_state", RUN_STATE.STOPPED.value)
                 self.status = START_SEQUENCE_STEPS.ABORTED
-                for shitty_node in not_ready_nodes:
-                    self.errors.append(f"Start: {shitty_node} did not signal start ready by {abort_pre_start_s} before start. Aborting show.")
+                for node in not_ready_nodes:
+                    self.errors.append(f"Start: {node} was not ready {abort_pre_start_s}s before start. Aborting show.")
+                if not not_ready_nodes:
+                    self.errors.append("Start: Receiver confirmation deadline passed. Aborting show.")
                 # Receivers that did accept SHOW_START are armed; disarm them.
                 self.stop_all("start not confirmed")
                 return
-            print("Async nodes have not reported back. Still Waiting on: ")
-            print(not_ready_nodes)
-            suspend.mark()
-            if self.schedule_stop_event.wait(1):
-                self._abort_show("Schedule stopped while waiting for start accept.")
-                return
-            if self._host_suspended(suspend, 1.0):
-                return
-            if(nrnct > 5):
-                print("Nodes not ready, reissuing start command")
-                nrnct = 0
-                #not_ready_nodes is a list - convert to a dict
+            if not not_ready_nodes:
+                break
+            if now >= retry_at:
+                print("Nodes not ready, reissuing start command", not_ready_nodes)
+                retry_at = now + 7
                 not_ready_targets = {dev: self.async_load_targets[dev] for dev in not_ready_nodes}
                 self.send_to_active_nodes("showstart",f" {self.show_start_time} 0 {self.show_id}", 5, not_ready_targets)
                 self._send_beat_flash(not_ready_targets)
-            not_ready_nodes = self.get_async_load_targets_not_with_status('startReady', True)
-            nrnct=nrnct+1
+                continue
+            wait_s = min(0.1, ready_deadline - now)
+            suspend.mark()
+            if self.schedule_stop_event.wait(wait_s):
+                self._abort_show("Schedule stopped while waiting for start accept.")
+                return
+            if self._host_suspended(suspend, wait_s):
+                return
 
         if self.schedule_stop_event.wait(1):
             self._abort_show("Schedule stopped before countdown.")

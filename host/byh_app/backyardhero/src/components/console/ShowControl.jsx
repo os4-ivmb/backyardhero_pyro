@@ -10,6 +10,7 @@ import useStateAppStore from "@/store/useStateAppStore";
 import useAppMode from "@/design/useAppMode";
 import { Card, Button, Badge, Stat, IconButton, cn } from "@/design";
 import { protoStatusBadge, protoStatusLabel } from "@/util/protoStatus";
+import useShowCountdown from "@/hooks/useShowCountdown";
 import {
   liveAudioSpot,
   scheduledTrackStarts,
@@ -607,12 +608,12 @@ function SyncOffsetCluster({
 }
 
 // Big countdown widget used in the show-control header during the
-// seconds-to-start phase (proto_handler_status === "START_CONFIRMED").
+// seconds-to-start phase, including receiver confirmation.
 // Replaces the small "Ready" / "Running" badge so the operator can see
 // the time-to-zero from across the room. Large tabular numerics with a
 // gentle pulse on the eyebrow; the digit itself stays static so the
 // number is never blurry mid-tick.
-function CountdownDisplay({ seconds }) {
+function CountdownDisplay({ seconds, syncing }) {
   const display = Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
   return (
     <div
@@ -626,7 +627,9 @@ function CountdownDisplay({ seconds }) {
       aria-live="polite"
       aria-label={display != null ? `T minus ${display} seconds` : "Countdown"}
     >
-      <span className="eyebrow text-live animate-livePulse">Countdown</span>
+      <span className="eyebrow text-live animate-livePulse">
+        {syncing ? protoStatusBadge("START_PENDING") : "Countdown"}
+      </span>
       <span className="num text-5xl font-bold tabular-nums tracking-tight mt-0.5">
         {display != null ? `T−${display}` : "T−"}
         <span className="text-2xl align-baseline ml-0.5 text-live/70">s</span>
@@ -639,7 +642,6 @@ export default function ShowControl({
   timeCursor, previewDuration,
   isPlaying, setIsPlaying,
   audioIsPlaying, onAudioTimeUpdate,
-  countdownSeconds,
   isReadyToFire, hasErrors, allReceiversOnline,
   errors,
   // Show-level audio sync offset (ms). Owned by ConsolePanel so the
@@ -964,9 +966,6 @@ export default function ShowControl({
       syncTest.active, syncTest.hint]);
 
   // Status chip describing show pre-checks (calm wording, single source).
-  // Note: the T-N countdown is *not* rendered here -- during
-  // START_CONFIRMED the top-right slot switches to a dedicated large
-  // countdown widget below. This keeps the badge for chrome states only.
   const statusChip = useMemo(() => {
     if (isLive) {
       if (protoStatus === "STARTED") return { tone: "live", label: protoStatusBadge("STARTED") };
@@ -980,9 +979,7 @@ export default function ShowControl({
     return { tone: "neutral", label: "Loaded" };
   }, [isLive, protoStatus, isShowLoaded, hasErrors, isReadyToFire, isLoadingShow, syncTest.active]);
 
-  // Are we in the seconds-to-start countdown? Only true once the proto
-  // handler is confirmed; pre-start hasn't picked a start time yet.
-  const inCountdown = isLive && protoStatus === "START_CONFIRMED";
+  const countdownSeconds = useShowCountdown(protoStatus, stateData.fw_state?.sst);
 
   // ---------------------------------------------------------------------
   // Render
@@ -1004,8 +1001,8 @@ export default function ShowControl({
           </h2>
         </div>
 
-        {inCountdown ? (
-          <CountdownDisplay seconds={countdownSeconds} />
+        {countdownSeconds != null ? (
+          <CountdownDisplay seconds={countdownSeconds} syncing={protoStatus === "START_PENDING"} />
         ) : (
           <Badge tone={statusChip.tone} size="md" pulse={statusChip.tone === "live" || statusChip.tone === "armed"}>
             {statusChip.label}

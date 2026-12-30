@@ -14,6 +14,7 @@
       "config": {
         "min_battery_to_fire_pct": 30,
         "require_continuity": true,
+        "show_start_countdown_seconds": 25,
         "show_end_grace_seconds": 5,
         "use_broadcast_control": false
       }

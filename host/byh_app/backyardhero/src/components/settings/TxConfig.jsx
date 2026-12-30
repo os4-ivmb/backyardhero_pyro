@@ -2,9 +2,10 @@ import useStateFields from "@/store/useStateFields";
 import React from "react";
 import axios from "axios";
 import useAppStore from "@/store/useAppStore";
-import { Field, SegmentedControl, cn, inputClass, selectClass } from "@/design";
+import { Field, SegmentedControl, cn, inputClass, selectClass, useAppMode } from "@/design";
 import useDraft from "@/hooks/useDraft";
 import SaveBar from "./SaveBar";
+import HubWifiSettings from "./HubWifiSettings";
 import {
   DONGLE_DEFAULTS,
   DONGLE_LINK_USB,
@@ -31,7 +32,8 @@ const LINK_OPTIONS = [
 // Receiver OTA is not available on the wireless link.
 
 export default function TxConfig() {
-  const stateData = useStateFields(["fw_state.device_running", "fw_state.settings"]);
+  const stateData = useStateFields(["fw_state.device_found", "fw_state.settings"]);
+  const { wsAlive, daemonActive, deviceRunning } = useAppMode();
   const { systemConfig, saveSystemConfig } = useAppStore();
   const rf = stateData?.fw_state?.settings?.rf || {};
   const sys = systemConfig?.system || {};
@@ -46,7 +48,7 @@ export default function TxConfig() {
   const wireless = draft.state.link === DONGLE_LINK_WIRELESS;
   const appliedWireless = upstream.link === DONGLE_LINK_WIRELESS;
   const linkError = rf.link_error || null;
-  const linked = !!stateData?.fw_state?.device_running;
+  const linked = wsAlive && daemonActive && deviceRunning && stateData.fw_state.device_found;
 
   const onSave = () =>
     draft.save(async (s) => {
@@ -204,6 +206,11 @@ export default function TxConfig() {
         onReset={draft.reset}
         saveLabel="Apply"
       />
+
+      {wireless && !draft.dirty && !draft.saving && linked && !linkError &&
+        rf.link === DONGLE_LINK_WIRELESS && rf.hub_host ? (
+        <HubWifiSettings key={rf.hub_host} host={rf.hub_host} />
+      ) : null}
     </div>
   );
 }
