@@ -141,6 +141,13 @@ The startup sequence is the same, except the third fade is **yellow** instead of
 - **Flashing green**: a device has joined the WiFi but hasn't opened the WebSocket yet
 - **Solid green**: a device is connected over the WebSocket
 
+**Switchless base (end cap directly on the omni):** from v60 the omni picks its own link at power-up. With a computer on USB it is a USB dongle. With none after about 3.5 seconds, or only a charger, it is a hub dongle. If a computer appears before any device has joined the WiFi, it restarts as a USB dongle. After the first join it stays on WiFi until the next power cycle.
+- It has no real switches. The desktop and Android apps show virtual Arm, Show start and Manual fire switches instead.
+- On WiFi the omni holds the switches: `vsw <arm|start|manual> <0|1> <token>` changes one, `{"type":"vsw","t":<token>,"ok":...,"err":...}` answers, and `gpio_status` reports the levels plus `"vsw":{"ok":...,"by":...}` (`by` is the `cid` from the client's `hello`). Status `caps` bit `0x800` advertises this.
+- One device controls the switches at a time. They all turn off when it disconnects or is silent for 8 seconds, and stay off when it returns. Any device can turn Arm off.
+- Over WiFi, no switch turns on until the default password has been changed and the omni restarted.
+- After an update, the new version is kept once a device connects over WiFi. A power cycle before that returns to the previous version.
+
 **WiFi settings commands** (over the WebSocket or USB serial; SSID and password apply on the next boot):
 - `wifi_get` replies with a `wifi_cfg` JSON line. The password is never returned, only `pass_set` / `pass_default`.
 - `wifi_set {"ssid":"My Hub","pass":"secret123"}` stores either or both (SSID 1-32 bytes, password 8-63 printable ASCII)

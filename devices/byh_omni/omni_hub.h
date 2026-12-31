@@ -35,6 +35,16 @@ void loop();
 uint8_t clientCount();
 // Devices associated with the AP, whether or not they've opened a WebSocket.
 uint8_t stationCount();
+// v60: which WebSocket client sent the line being handled (0 = none), and
+// whether a client is still connected and was heard within maxSilentMs.
+// Reported to the client as `cid` in its hello.
+uint32_t activeClient();
+bool clientAlive(uint32_t id, uint32_t maxSilentMs);
+// Ping this client every 2 s instead of 5 (0 = none), so a phone that walks
+// out of range is noticed soon.
+void watchClient(uint32_t id);
+// True while the running network uses the built-in password.
+bool defaultPassword();
 // Queue one line (without newline) to every connected client. Returns the
 // number of clients it was queued for.
 uint8_t sendLine(const char* data, size_t len);

@@ -431,8 +431,7 @@ const Timeline = memo((props) => {
   const [showZoneCue, setShowZoneCue] = usePersistentState(pkey("showZoneCue"), false);
   const [showStartTime, setShowStartTime] = usePersistentState(pkey("showStartTime"), false);
   const [showEndTime, setShowEndTime] = usePersistentState(pkey("showEndTime"), false);
-  const [preFireEnabled, setPreFireEnabled] = usePersistentState(pkey("showPreFire"), false);
-  const showPreFire = !isReadOnly && preFireEnabled;
+  const [showPreFire, setShowPreFire] = usePersistentState(pkey("showPreFire"), false);
   // Delays don't change during a drag. Index the placed cues once and
   // subtract the same lead from each live position as the pointer moves.
   const { preFireById, hasUnknown } = useMemo(() => {
@@ -1963,10 +1962,10 @@ const Timeline = memo((props) => {
                     { key: "zoneCue", label: "Show zone:cue", checked: showZoneCue, set: setShowZoneCue, title: "Show the zone:cue badge (e.g. RX142:1) on each item." },
                     { key: "startTime", label: "Show start time", checked: showStartTime, set: setShowStartTime, title: "Show each cue's start time on its label." },
                     { key: "endTime", label: "Show end time", checked: showEndTime, set: setShowEndTime, title: "Show each cue's end time on its label." },
-                    ...(!isReadOnly ? [{
-                      key: "preFire", label: "Show delay / pre-fire", checked: showPreFire, set: setPreFireEnabled,
+                    {
+                      key: "preFire", label: "Show delay / pre-fire", checked: showPreFire, set: setShowPreFire,
                       title: "Mark when the cue fires and show additional, fuse and lift delays before the effect.",
-                    }] : []),
+                    },
                     { key: "groupDuplicates", label: "Group duplicates", checked: groupDuplicates, set: setGroupDuplicates, title: "Show the same piece fired on several cues at the same time as one bar (each zone:cue shown as a pill). Removing it removes every grouped cue." },
                     { key: "compact", label: "Compact view", checked: compactItems, set: setCompactItems, title: "Smaller item bars. Off = taller bars with larger labels." },
                     { key: "scrollZoom", label: "Scroll zoom", checked: scrollZoom, set: setScrollZoom, title: "Scroll wheel zooms instead of panning (Shift pans, Alt scrolls vertically)." },

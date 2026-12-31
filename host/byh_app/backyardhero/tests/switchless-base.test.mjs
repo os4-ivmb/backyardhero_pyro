@@ -10,12 +10,13 @@ const fw = {
   gpio: { overrides: { arm: { active: true, on: false } } },
 };
 
-test('switchless status requires a live, explicit USB Omni role', () => {
+test('switchless status requires a live, explicit Omni role', () => {
   assert.equal(switchlessBaseStatus(fw, true), fw.dongle_board_sense);
+  assert.equal(switchlessBaseStatus({ ...fw, settings: { rf: { link: 'wireless' } } }, true), fw.dongle_board_sense);
   assert.equal(switchlessBaseStatus(fw, false), null);
   for (const diff of [
     { daemon_active: false }, { device_running: false }, { device_found: false },
-    { dongle_board_type: 0 }, { settings: { rf: { link: 'wireless' } } },
+    { dongle_board_type: 0 },
     { dongle_board_sense: null }, { dongle_board_sense: { hint: 'grounded' } },
     { dongle_board_sense: { switchless_base: false, hint: 'grounded' } },
     { dongle_board_sense: { switchless_base: 'true' } },

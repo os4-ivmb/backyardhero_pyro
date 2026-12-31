@@ -8,7 +8,7 @@ chip A6DDEBDB5110. Other PCB revisions and power sources need verification.
 
 | Setup | Required readings | Result |
 | --- | --- | --- |
-| End cap directly on Omni | All 0–64 | Switchless USB base |
+| End cap directly on Omni | All 0–64 | Switchless base, USB or WiFi (v60) |
 | 470 Ω DMX ID | All 350–575 | DMX receiver, zero cues |
 | Capped cue chain | All 700–5589 | Receiver, count from the integer average below |
 | Promoter, open, or unterminated chain | All 7000–8191 | Existing dongle or hub selection |

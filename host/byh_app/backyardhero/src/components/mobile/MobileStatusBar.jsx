@@ -413,7 +413,7 @@ export default function MobileStatusBar() {
               <span className="font-mono text-base text-fg-primary num">{cursorText}</span>
             </div>
             {linkOk && switchlessBase ? (
-              <span className="col-span-2 text-xs text-fg-secondary">Switchless USB base · No physical switch inputs</span>
+              <span className="col-span-2 text-xs text-fg-secondary">Switchless base · No physical switch inputs</span>
             ) : null}
             <VirtualSwitchList fw={stateData.fw_state} live={linkOk} className="col-span-2" />
             {dongleTone === "danger" && dongleLabel === "Silent" ? (

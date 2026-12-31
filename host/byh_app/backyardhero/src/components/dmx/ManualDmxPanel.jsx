@@ -12,7 +12,7 @@ import LookForm, { blankLook, lightAt, lookTargets } from "./LookForm";
  * It can only reach DMX receivers, so it needs none of the firing keys.
  * `live` is fw_state.receivers and `linkDown` is true while the host is stale.
  */
-export default function ManualDmxPanel({ live, linkDown }) {
+export default function ManualDmxPanel({ live, linkDown, receiverLabels }) {
   const { receivers: saved, fetchReceivers, dmxTypes, fetchDmxTypes } = useAppStore();
   const baseSupported = useStateFields(["fw_state.dmx.supported"]).fw_state?.dmx?.supported;
   const [value, setValue] = useState(null);
@@ -22,8 +22,8 @@ export default function ManualDmxPanel({ live, linkDown }) {
 
   const receivers = useMemo(() => Object.entries(saved || {})
     .filter(([, r]) => r?.enabled !== false && Array.isArray(r?.fixtures))
-    .map(([id, r]) => ({ id, label: r.label || id, fixtures: resolveFixtures(r.fixtures, dmxTypes).filter((f) => f.type) })),
-  [saved, dmxTypes]);
+    .map(([id, r]) => ({ id, label: receiverLabels?.get(id) || r.label || id, fixtures: resolveFixtures(r.fixtures, dmxTypes).filter((f) => f.type) })),
+  [saved, dmxTypes, receiverLabels]);
   const usable = receivers.some((r) => r.fixtures.length);
 
   // Start on the first light, and again if the chosen one is removed.

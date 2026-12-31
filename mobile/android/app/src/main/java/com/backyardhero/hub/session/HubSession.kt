@@ -13,6 +13,7 @@ import com.backyardhero.hub.proto.LineParser
 import com.backyardhero.hub.proto.LoadLed
 import com.backyardhero.hub.proto.ReceiverUpdate
 import com.backyardhero.hub.proto.RunLed
+import com.backyardhero.hub.proto.VirtualReport
 import com.backyardhero.hub.proto.WifiConfig
 import com.backyardhero.hub.show.Show
 import com.backyardhero.hub.show.StepFireMode
@@ -62,6 +63,9 @@ private const val STOP_SETTLE_TIMEOUT_MS = 1_500L
 /** Timed resume is scheduled this far ahead (plus 5 ms per receiver). */
 private const val RESUME_LEAD_MS = 1_500L
 private const val STEP_LOCKOUT_MS = 250L
+private const val VIRTUAL_REPLY_TIMEOUT_MS = 3_000L
+/** Owner id a base reports for its USB host, which gets no hello. */
+private const val USB_CLIENT_ID = 0xFFFF_FFFFL
 
 data class ReceiverState(
     val ident: String,
@@ -119,7 +123,29 @@ data class Switches(
     val armed: Boolean = false,
     val startEngaged: Boolean = false,
     val manualEngaged: Boolean = false,
+    /** Not null when the base has no real switches and these are set on screen. */
+    val virtual: VirtualControl? = null,
 )
+
+/**
+ * What this phone may do with a switchless base's virtual switches. The base
+ * enforces it: one device controls them at a time, anyone may turn Arm off,
+ * and nothing turns on over Wi-Fi with the default password.
+ */
+data class VirtualControl(val canEnable: Boolean, val otherDevice: Boolean) {
+    fun allows(switch: VirtualSwitch, on: Boolean): Boolean = when {
+        otherDevice -> switch == VirtualSwitch.ARM && !on
+        on -> canEnable
+        else -> true
+    }
+}
+
+internal fun VirtualReport.controlFor(clientId: Long?) =
+    VirtualControl(canEnable, otherDevice = owner != 0L && owner != (clientId ?: USB_CLIENT_ID))
+
+enum class VirtualSwitch(val wire: String, val label: String) {
+    ARM("arm", "Arm"), START("start", "Show start"), MANUAL("manual", "Manual fire")
+}
 
 data class DongleState(
     val lastTickPhoneMs: Long? = null,
@@ -159,7 +185,7 @@ data class LogLine(val atMs: Long, val outbound: Boolean, val text: String)
 
 /**
  * Plays the role of the host daemon for one hub connection: keeps the
- * receiver table from the dongle's status lines, mirrors the physical
+ * receiver table from the dongle's status lines, mirrors the base's
  * switches, and runs show load / start / stop and manual fire with the same
  * commands and timing the daemon uses.
  */
@@ -198,6 +224,9 @@ class HubSession(
     private val _stepListen = MutableStateFlow(false)
     val stepListen: StateFlow<Boolean> = _stepListen.asStateFlow()
     private var stepListenJob: Job? = null
+    /** This phone's id on the hub, null over USB. */
+    private var clientId: Long? = null
+    private val virtualReplies = ConcurrentHashMap<String, CompletableDeferred<Inbound.VirtualSwitchReply>>()
     private var auxKnown = false
     private var auxClosed = BooleanArray(8)
     private val auxLockoutUntil = LongArray(8)
@@ -272,6 +301,7 @@ class HubSession(
     private fun onDisconnected() {
         failPendingAcks()
         _switches.value = Switches()
+        clientId = null
         _wifi.value = null
         auxKnown = false
         cancelStepButtonBind()
@@ -366,7 +396,14 @@ class HubSession(
                 appendLog(LogLine(now, false, line))
                 _events.tryEmit(msg.message)
             }
-            is Inbound.Hello -> appendLog(LogLine(now, false, line))
+            is Inbound.Hello -> {
+                clientId = msg.clientId
+                appendLog(LogLine(now, false, line))
+            }
+            is Inbound.VirtualSwitchReply -> {
+                virtualReplies.remove(msg.token)?.complete(msg)
+                appendLog(LogLine(now, false, line))
+            }
             is Inbound.Text -> {
                 appendLog(LogLine(now, false, msg.line))
                 if (msg.line.startsWith("CV") || msg.line.startsWith("C?") || msg.line.startsWith("ERR")) {
@@ -470,6 +507,7 @@ class HubSession(
             armed = g.armed == 0,
             startEngaged = g.startStop == 0,
             manualEngaged = g.manFire == 0,
+            virtual = g.virtual?.controlFor(clientId),
         )
         val wasListening = _stepListen.value
         _switches.value = next
@@ -480,6 +518,30 @@ class HubSession(
         g.inputs?.let { noteAuxInputs(it, wasListening, next.armed) }
         if (!prev.known) return
         onSwitchEdges(prev, next)
+    }
+
+    /**
+     * Ask the base to change a virtual switch. The display and the show follow
+     * the base's own report, as they do for a real switch.
+     */
+    fun setVirtualSwitch(switch: VirtualSwitch, on: Boolean) {
+        if (_switches.value.virtual?.allows(switch, on) != true) return
+        val token = java.lang.Long.toHexString(java.util.concurrent.ThreadLocalRandom.current().nextLong())
+        val reply = CompletableDeferred<Inbound.VirtualSwitchReply>()
+        virtualReplies[token] = reply
+        if (!send(Cmd.virtualSwitch(switch.wire, on, token))) {
+            virtualReplies.remove(token)
+            _events.tryEmit("${switch.label}: not connected to the hub")
+            return
+        }
+        scope.launch {
+            val result = withTimeoutOrNull(VIRTUAL_REPLY_TIMEOUT_MS) { reply.await() }
+            virtualReplies.remove(token)
+            when {
+                result == null -> _events.tryEmit("${switch.label}: no response from the base. Check the switch.")
+                !result.ok -> _events.tryEmit("${switch.label}: ${result.err ?: "refused by the base"}")
+            }
+        }
     }
 
     /**

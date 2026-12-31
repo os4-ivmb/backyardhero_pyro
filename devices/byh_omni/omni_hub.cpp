@@ -34,6 +34,7 @@
 #define HUB_WS_TX_BUFFER        16384  // per WS client; overflow drops lines
 #define HUB_HTTP_TIMEOUT_MS     3000
 #define HUB_WS_PING_INTERVAL_MS 5000
+#define HUB_WS_WATCH_PING_MS    2000   // the client holding the virtual switches
 #define HUB_WS_IDLE_TIMEOUT_MS  20000
 #define HUB_MAX_LINE            1536   // v37: fits a 702-byte SX1280 flash_data line
 
@@ -96,6 +97,9 @@ bool settingsChanged = false;
 uint8_t activeChannel = 0;
 char activeSsid[33] = "";
 uint32_t wsSeqCounter = 0;
+uint32_t dispatchingClient = 0;
+uint32_t watchedClient = 0;
+bool activeDefaultPass = true;
 
 // ---------------------------------------------------------------------------
 // Persisted settings
@@ -325,6 +329,7 @@ void sendHttpResponse(Slot& s, const char* status, const char* contentType, cons
 void sendHello(Slot& s) {
   JsonDocument d;
   d["type"] = "hello";
+  d["cid"] = s.wsSeq;
   buildInfo(d);
   char buf[384];
   size_t n = serializeJson(d, buf, sizeof(buf));
@@ -445,7 +450,7 @@ void processHttp(Slot& s) {
 // WebSocket
 // ---------------------------------------------------------------------------
 
-void dispatchMessage(const char* data, size_t len) {
+void dispatchMessage(const Slot& s, const char* data, size_t len) {
   static char line[HUB_MAX_LINE];
   size_t start = 0;
   for (size_t i = 0; i <= len; i++) {
@@ -455,7 +460,9 @@ void dispatchMessage(const char* data, size_t len) {
     if (segLen > 0 && segLen < sizeof(line)) {
       memcpy(line, data + start, segLen);
       line[segLen] = '\0';
+      dispatchingClient = s.wsSeq;
       if (hubCfg.onLine) hubCfg.onLine(line);
+      dispatchingClient = 0;
     } else if (segLen >= sizeof(line)) {
       // Used to be dropped silently. Tell the client (T21).
       static const char kTooLong[] = "ERR: line too long";
@@ -481,7 +488,7 @@ void handleFrame(Slot& s, bool fin, uint8_t op, uint8_t* p, size_t len) {
     case WS_OP_BIN:
       if (s.msgActive) { requestClose(s, 1002); return; }
       if (fin) {
-        dispatchMessage((const char*)p, len);
+        dispatchMessage(s, (const char*)p, len);
       } else {
         s.msgActive = true;
         s.msgOverflow = false;
@@ -494,7 +501,7 @@ void handleFrame(Slot& s, bool fin, uint8_t op, uint8_t* p, size_t len) {
       appendMessage(s, p, len);
       if (fin) {
         s.msgActive = false;
-        if (!s.msgOverflow) dispatchMessage(s.msg, s.msgLen);
+        if (!s.msgOverflow) dispatchMessage(s, s.msg, s.msgLen);
         s.msgLen = 0;
       }
       break;
@@ -618,6 +625,8 @@ bool begin(const HubConfig& cfg) {
     return false;
   }
   strlcpy(activeSsid, ssid, sizeof(activeSsid));
+  // Storing the built-in password again does not make it a private one.
+  activeDefaultPass = strcmp(pass, HUB_DEFAULT_PASSWORD) == 0;
   // 20 MHz only, so the AP doesn't spread toward the nRF channel, and the
   // stored (default low) transmit power (T22).
   esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
@@ -664,7 +673,8 @@ void loop() {
       now = millis();
       if (now - s.lastRxMs > HUB_WS_IDLE_TIMEOUT_MS) {
         requestClose(s, 1001);
-      } else if (now - s.lastPingMs > HUB_WS_PING_INTERVAL_MS) {
+      } else if (now - s.lastPingMs >
+                 (s.wsSeq == watchedClient ? HUB_WS_WATCH_PING_MS : HUB_WS_PING_INTERVAL_MS)) {
         s.lastPingMs = now;
         enqueueFrame(s, WS_OP_PING, nullptr, 0);
       }
@@ -685,6 +695,21 @@ uint8_t clientCount() {
 uint8_t stationCount() {
   return started ? WiFi.softAPgetStationNum() : 0;
 }
+
+uint32_t activeClient() { return dispatchingClient; }
+
+bool clientAlive(uint32_t id, uint32_t maxSilentMs) {
+  for (int i = 0; i < HUB_MAX_CONNECTIONS; i++) {
+    const Slot& s = slots[i];
+    if (s.state != SLOT_WS || s.wsSeq != id) continue;
+    return !s.closeRequested && millis() - s.lastRxMs <= maxSilentMs;
+  }
+  return false;
+}
+
+void watchClient(uint32_t id) { watchedClient = id; }
+
+bool defaultPassword() { return activeDefaultPass; }
 
 uint8_t sendLine(const char* data, size_t len) {
   uint8_t queued = 0;

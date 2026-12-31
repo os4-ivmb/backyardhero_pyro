@@ -24,6 +24,7 @@ def panel(daemon, modules):
     class Panel:
         gpio = module.gpio_handler
         sent = 0
+        handler = None
 
         def report(self, **changes):
             handler.process_serial_in(json.dumps({**HEARTBEAT, **changes}))
@@ -50,7 +51,9 @@ def panel(daemon, modules):
         def effective(self):
             return self.state()["gpio"]["effective"]
 
-    return Panel()
+    result = Panel()
+    result.handler = handler
+    return result
 
 
 OFF = {"arm": False, "switch": False, "manfire": False}
@@ -163,6 +166,88 @@ def test_wireless_hub_has_no_virtual_switches(panel, daemon):
     daemon.dongle_link = "wireless"
     assert panel.report()["virtual_switches"] is None
     assert panel.gpio.virtual.snapshot() is None
+
+
+CAPS = {"fw": 60, "caps": 0x800, "board_sense_hint": "grounded"}
+
+
+@pytest.fixture
+def hub(panel, daemon, modules):
+    """A base on WiFi that holds the switches itself, as byh_omni v60 does."""
+    module, _ = modules
+    daemon.dongle_link = "wireless"
+    daemon.send_serial_command = Mock()
+
+    class Hub:
+        def levels(self, ok=True, by=0, **on):
+            """What the socket reader does with one gpio_status line."""
+            module.gpio_handler.set_gpio({k: module.LOW if on.get(k) else module.HIGH for k in OFF})
+            daemon.base_switches = {"ok": ok, "by": by}
+
+        def report(self):
+            return panel.report(**CAPS)
+
+        def line(self):
+            return daemon.send_serial_command.call_args.args[0]
+
+        def reply(self, token, ok=True, **fields):
+            panel.handler.process_serial_in(json.dumps({"type": "vsw", "t": token, "ok": ok, **fields}))
+
+    return Hub()
+
+
+def test_wireless_base_holds_the_switches(panel, hub, daemon):
+    # Nothing to show until the base has said where they stand. The levels
+    # left over here (all on) are from an earlier link.
+    assert hub.report()["virtual_switches"] is None
+    hub.levels()
+    state = hub.report()["virtual_switches"]
+    assert state["values"] == OFF and state["can_enable"] is True
+
+    # An edit goes to the base. Its report and its reply decide the outcome.
+    assert panel.flip("switch", True) == "no result"
+    name, value, token = hub.line().split()[1:]
+    assert hub.line().startswith("vsw ") and (name, value) == ("start", "1")
+    assert panel.effective() == OFF
+    hub.levels(switch=True, by=4)
+    hub.reply("someone-elses", ok=False, err="no")
+    assert panel.state()["virtual_switches"]["results"] == []
+    hub.reply(token)
+    state = panel.state()
+    assert state["virtual_switches"]["results"][-1]["ok"] is True
+    assert state["gpio"]["effective"] == state["virtual_switches"]["values"] == {**OFF, "switch": True}
+
+    panel.flip("arm", True)
+    hub.reply(hub.line().split()[3], ok=False, err="Another device controls the switches.")
+    result = panel.state()["virtual_switches"]["results"][-1]
+    assert (result["ok"], result["error"]) == (False, "Another device controls the switches.")
+
+    # A phone's change shows here too, and the local lock sends nothing.
+    hub.levels(arm=True, by=5)
+    assert panel.effective() == {**OFF, "arm": True}
+    assert panel.send("lock_virtual_switches", lock_id="salt", digest="d") is None
+    daemon.send_serial_command.reset_mock()
+    assert "locked" in panel.flip("arm", False)
+    daemon.send_serial_command.assert_not_called()
+
+
+def test_wireless_default_password_and_reconnect(panel, hub, daemon):
+    hub.levels(ok=False)
+    first = hub.report()["virtual_switches"]
+    assert first["can_enable"] is False
+    daemon._close_tcp_socket()
+    daemon.tcp_socket = Mock()
+    assert hub.report()["virtual_switches"] is None
+    hub.levels()
+    assert hub.report()["virtual_switches"]["session"] != first["session"]
+
+
+def test_usb_base_keeps_its_switches_in_the_daemon(panel, daemon):
+    daemon.send_serial_command = Mock()
+    assert panel.report(**CAPS)["virtual_switches"]["can_enable"] is True
+    assert panel.flip("arm", True) is None
+    assert panel.effective()["arm"] is True
+    daemon.send_serial_command.assert_not_called()
 
 
 def test_virtual_arm_drives_the_same_edges_as_a_switch(panel, daemon, modules, monkeypatch):

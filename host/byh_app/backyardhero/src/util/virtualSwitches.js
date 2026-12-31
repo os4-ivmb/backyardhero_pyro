@@ -9,6 +9,8 @@ export const BASE_SWITCHES = [
 
 export const MAX_LOCK_PASSWORD = 256;
 
+export const DEFAULT_WIFI_PASSWORD = 'Change the base\'s default Wi-Fi password in Settings, then restart it';
+
 /** A value the daemon did not report is Unknown, never Off. */
 export const switchValueLabel = (value) =>
   value === true ? 'On' : value === false ? 'Off' : 'Unknown';
@@ -43,6 +45,8 @@ export function virtualSwitchView(fw, wsAlive) {
       if (overridden) reason = 'Controlled by a Settings override';
       else if (!session || value === null) reason = 'Waiting for the base';
       else if (locked) reason = 'Virtual switches are locked';
+      // On the default Wi-Fi password the base refuses to turn one on.
+      else if (panel.can_enable === false && !value) reason = DEFAULT_WIFI_PASSWORD;
       return { key, label, value, valueLabel: switchValueLabel(value), overridden, reason };
     }),
   };

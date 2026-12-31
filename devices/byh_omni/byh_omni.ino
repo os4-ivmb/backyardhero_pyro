@@ -11,6 +11,7 @@
 #include "omni_dmx.h"
 #include "control_cues.h"
 #include "omni_dongle.h"
+#include "omni_hub.h"
 #include "omni_radio_power.h"
 #include "omni_link.h"       // v53: backup channel, clock path delay
 #include "omni_proto_ext.h"  // v45 wire additions shared with omni_dongle.cpp
@@ -29,11 +30,25 @@
 //     sense line both select this role at DONGLE_SENSE_ADC_MIN or above.
 //     An unterminated cue chain also leaves the sense line open.
 //     Behaves like os4_dongle.ino over USB serial; see omni_dongle.cpp.
-//   * Switchless base: a directly attached end cap grounds BOARD_CT.
-//     USB only, with no promoter inputs or expansion outputs.
+//   * Switchless base: a directly attached end cap grounds BOARD_CT. No
+//     promoter inputs or expansion outputs. A USB base when a computer is
+//     connected at boot, else a WiFi hub.
 //   * Hub dongle: dongle mode with the base expansion board's hub switch closed at
 //     boot. Starts a WiFi AP and serves the dongle protocol over a
 //     WebSocket instead of waiting for USB serial; see omni_hub.cpp.
+//
+// v60: 2026-12-30 - Switchless base over WiFi, with virtual switches.
+//   * With no computer on USB about 3 s after power-up, a capped Omni starts
+//     its WiFi hub instead of waiting for USB. A computer that appears before
+//     any device has joined restarts it as a USB base. After the first join
+//     it stays on WiFi until the next power cycle.
+//   * The base holds virtual Arm / Start / Manual fire switches (`vsw`, caps
+//     bit 0x800) and reports them in gpio_status. One device controls them at
+//     a time. They all turn off when it disconnects or is silent for 8 s.
+//     Any device can turn Arm off. Over WiFi nothing turns on while the
+//     default password is in use.
+//   * On WiFi, an update to a switchless base is confirmed once a device
+//     connects. Until then a power cycle returns to the previous version.
 //
 // v59: Control actions on USB and hub bases and cue receivers. Compatible
 //   with standalone v40. DMX receivers do not accept control commands.
@@ -335,6 +350,10 @@ uint8_t boardVersion = 0;
 #define HOST_OUT_RF433_INDEX 0
 // Status pixels on the module, driven from the cue LED data pin.
 #define HOST_STATUS_PIXEL_COUNT 7
+
+// v60: how long after power-up a switchless base waits for a computer. The
+// LED startup sequence runs in this time.
+#define USB_HOST_WAIT_MS 3500
 
 enum OmniRole : uint8_t {
   OMNI_ROLE_RECEIVER = 0,
@@ -1962,6 +1981,19 @@ void rollbackPendingOnRadioFailure() {
     esp_ota_mark_app_invalid_rollback_and_reboot();
   }
 }
+
+bool otaImagePending() {
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  esp_ota_img_states_t state;
+  return running && esp_ota_get_state_partition(running, &state) == ESP_OK &&
+         state == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
+// v60: a switchless base on WiFi confirms a new image only once a device has
+// connected to it. A receiver whose BOARD_CT is grounded by mistake comes up
+// in that role too, and must still roll back on its next power cycle.
+static bool confirmImageOnClient = false;
+bool otaAwaitingClient() { return confirmImageOnClient; }
 
 // H2.2: boot self-test / rollback confirmation. When the bootloader is built
 // with CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE, a freshly-flashed OTA image
@@ -3730,7 +3762,12 @@ void setup() {
     cfg.rfKeyFingerprint   = rfKeyFingerprintOrNone;
     cfg.fwVersion          = FW_VERSION;
     cfg.ident              = RECEIVER_IDENT;
-    cfg.hubMode            = (omniRole == OMNI_ROLE_HUB_DONGLE);
+    // v60: a switchless base is wired when a computer is connected at boot
+    // and WiFi otherwise. A charger or power bank doesn't enumerate.
+    cfg.hubMode            = omniRole == OMNI_ROLE_HUB_DONGLE ||
+                             (switchlessBase &&
+                              !omni_dongle::waitForUsbHost(USB_HOST_WAIT_MS));
+    Serial.print(F("Host link: ")); Serial.println(cfg.hubMode ? F("WiFi") : F("USB"));
     cfg.statusStrip        = &statusStrip;
     cfg.statusLedCount     = STATUS_LED_COUNT;
     cfg.hostPixelCount     = HOST_STATUS_PIXEL_COUNT;
@@ -3741,7 +3778,8 @@ void setup() {
     cfg.provisioningHook   = handleProvisioningLine;
     omni_dongle::setup(cfg);
     // The dongle only returns from setup() once its radio is up.
-    otaMarkAppValidIfPending();
+    confirmImageOnClient = switchlessBase && cfg.hubMode && otaImagePending();
+    if (!confirmImageOnClient) otaMarkAppValidIfPending();
     return;
   }
 
@@ -3852,6 +3890,10 @@ void loop() {
     return;
   }
   if (!isReceiverRole()) {
+    if (confirmImageOnClient && omni_hub::clientCount() > 0) {
+      confirmImageOnClient = false;
+      otaMarkAppValidIfPending();
+    }
     omni_dongle::loop();
     return;
   }

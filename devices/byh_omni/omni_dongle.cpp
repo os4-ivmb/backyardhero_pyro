@@ -18,6 +18,7 @@
 #include "omni_dongle.h"
 #include "omni_hub.h"
 #include "omni_usb_tx.h"
+#include "omni_vswitch.h"
 #include "omni_pins.h"
 #include "omni_sx.h"
 #include "omni_radio_power.h"
@@ -56,6 +57,7 @@ static_assert(SHIFT_OUT_DATA < 32 && SHIFT_OUT_CLOCK < 32 && SHIFT_OUT_LATCH < 3
               "fast host-output writes use GPIO_OUT_W1TS_REG (GPIO 0-31)");
 
 extern void rollbackPendingOnRadioFailure();
+extern bool otaAwaitingClient();
 
 namespace omni_dongle {
 
@@ -1013,6 +1015,12 @@ void sxOtaReleaseBuffer();
 #define OTA_USB_RESET_CONNECT 0x4f544102u
 static RTC_NOINIT_ATTR uint32_t otaUsbResetTag;
 
+// v60: set just before the restart that turns a WiFi switchless base into a
+// USB base. That boot takes the USB role without waiting for enumeration, so
+// a slow computer can't send it round in circles.
+#define WIRED_BOOT_TAG 0x42594857u
+static RTC_NOINIT_ATTR uint32_t wiredBootTag;
+
 // `flash_recover` level: how aggressively to try to revive the link
 // before bouncing the failure back to the host. Each escalation costs
 // more wall time but recovers a strictly larger set of failure modes.
@@ -1693,6 +1701,20 @@ bool otaWriteJson(JsonDocument& doc) {
   return false;
 }
 
+// v60: a switchless base has no switches to read. It reports the virtual ones
+// (`vsw`) through the same fields, so every client treats them alike.
+static VirtualSwitches vswitches;
+// A device that holds them and has been silent this long is gone. Clients
+// answer the 2 s ping, so this rides out a short WiFi fade.
+#define VSW_LEASE_MS 8000
+
+static uint8_t virtualInputs() {
+  const uint8_t s = vswitches.state();
+  return ((s & VSW_ARM)    ? 1 << dcfg.armInputIndex    : 0) |
+         ((s & VSW_START)  ? 1 << dcfg.startInputIndex  : 0) |
+         ((s & VSW_MANUAL) ? 1 << dcfg.manualInputIndex : 0);
+}
+
 void checkGpioStatus() {
   static uint32_t lastInputRead = 0;
   static uint8_t hostInputs = 0;
@@ -1716,6 +1738,7 @@ void checkGpioStatus() {
       }
     }
   }
+  if (dcfg.switchlessBase) hostInputs = virtualInputs();
   uint8_t startStopState = ((hostInputs >> dcfg.startInputIndex) & 1) ? LOW : HIGH;
   uint8_t armingState    = ((hostInputs >> dcfg.armInputIndex) & 1) ? LOW : HIGH;
   uint8_t manFireState   = ((hostInputs >> dcfg.manualInputIndex) & 1) ? LOW : HIGH;
@@ -1726,8 +1749,9 @@ void checkGpioStatus() {
   bool heartbeat = millis() - lastGpioCheckTime > (dcfg.switchlessBase ? 1000 : 10000);
   // Aux edges flush immediately. A short tap would otherwise be gone by the
   // time the 200ms switch gate opened, and the host would never see it.
+  // Virtual switches don't bounce.
   if ((switchChanged || heartbeat || auxPending) &&
-      (auxPending || millis() - lastGpioCheckTime > 200)) {
+      (auxPending || dcfg.switchlessBase || millis() - lastGpioCheckTime > 200)) {
     lastGpioCheckTime = millis();
     bool sendInputs = auxAnnounced;
     StaticJsonDocument<320> doc;
@@ -1736,6 +1760,12 @@ void checkGpioStatus() {
     doc["start_stop"] = (startStopState);
     doc["armed"] = (armingState);
     doc["man_fire"] = (manFireState);
+    if (dcfg.switchlessBase) {
+      // ok: this link may turn switches on. by: `cid` in control, 0 = nobody.
+      JsonObject v = doc["vsw"].to<JsonObject>();
+      v["ok"] = !dcfg.hubMode || !omni_hub::defaultPassword();
+      v["by"] = vswitches.owner();
+    }
     if (sendInputs) {
       uint8_t reported = (hostInputs & 0x0F) | auxDebounced;
       JsonArray inputs = doc.createNestedArray("inputs");
@@ -4491,6 +4521,49 @@ void handleReboot() {
   esp_restart();
 }
 
+// `vsw <arm|start|manual> <0|1> <token>` (v60). The new state goes out in
+// gpio_status first, then {"type":"vsw","t":<token>,"ok":...,"err":...}. Every
+// client gets the reply; the token tells the sender it is theirs.
+void handleVirtualSwitch(const String& args) {
+  char name[8] = "", token[25] = "";
+  int value = -1;
+  const char* err = nullptr;
+  const int n = sscanf(args.c_str(), "%7s %d %24s", name, &value, token);
+  const uint8_t sw = vswitchByName(name);
+  if (!dcfg.switchlessBase) {
+    err = "This base has its own switches.";
+  } else if (n < 2 || !sw || (value != 0 && value != 1)) {
+    err = "Invalid virtual switch.";
+  } else {
+    const uint32_t hubClient = omni_hub::activeClient();
+    const bool usb = hubClient == 0;
+    err = vswitches.set(sw, value == 1, usb ? VSW_CLIENT_USB : hubClient,
+                        usb || !omni_hub::defaultPassword());
+    if (err == nullptr) checkGpioStatus();
+  }
+  if (err != nullptr) cmdResult = CMD_REJECTED;
+  JsonDocument d;
+  d["type"] = "vsw";
+  d["t"] = token;
+  d["ok"] = err == nullptr;
+  if (err != nullptr) d["err"] = err;
+  serializeJson(d, Host);
+  Host.write('\n');
+}
+
+// Turns the virtual switches off when the device that set them is gone.
+static void serviceVirtualSwitches() {
+  if (!dcfg.switchlessBase) return;
+  const uint32_t owner = vswitches.owner();
+  if (dcfg.hubMode) omni_hub::watchClient(owner);
+  if (owner == 0) return;
+  const bool alive = owner == VSW_CLIENT_USB ? Host.usbActive()
+                                             : omni_hub::clientAlive(owner, VSW_LEASE_MS);
+  if (!alive && vswitches.clear()) {
+    Host.println(F("WARN: virtual switches off, the controlling device disconnected"));
+  }
+}
+
 // Hub WiFi settings. Replies are a single `wifi_cfg` JSON line; the stored
 // password is only ever described (pass_set / pass_default), never echoed.
 //   wifi_get
@@ -4852,6 +4925,7 @@ void processSerialCommandBody(String inStr) {
   }
 
   if (cmdStr == "wifi_set") { handleWifiSet(args); return; }
+  if (cmdStr == "vsw")      { handleVirtualSwitch(args); return; }
 
   // OTA flash mode commands. The bare-word forms (flash_end, flash_abort)
   // are dispatched up above before the space-split. flash_begin /
@@ -5609,6 +5683,32 @@ static void waitForSerialHost() {
   delay(1000);
 }
 
+bool usbHostPresent() { return tud_mounted(); }
+
+bool waitForUsbHost(uint32_t untilMs) {
+  const bool asked = wiredBootTag == WIRED_BOOT_TAG && esp_reset_reason() == ESP_RST_SW;
+  wiredBootTag = 0;
+  if (asked) return true;
+  while (!tud_mounted()) {
+    if ((int32_t)(millis() - untilMs) >= 0) return false;
+    delay(10);
+  }
+  return true;
+}
+
+// A computer that was asleep or still starting when this base chose WiFi.
+static void serviceLateUsbHost() {
+  static LateUsbHost late;
+  if (!dcfg.switchlessBase || !dcfg.hubMode) return;
+  // A restart would roll back an update that isn't confirmed yet.
+  const bool mayRestart = tud_mounted() && !otaAwaitingClient();
+  if (!late.update(omni_hub::stationCount() > 0, mayRestart, millis())) return;
+  Serial.println(F("HUB: computer connected before any WiFi device; restarting as a USB base"));
+  wiredBootTag = WIRED_BOOT_TAG;
+  delay(50);
+  esp_restart();
+}
+
 static void startHub() {
   Host.beginHub();
   omni_hub::HubConfig hc;
@@ -5846,7 +5946,7 @@ void emitStatusTick(uint64_t now) {
   doc["caps"] = DONGLE_CAPS_CMD_ACKS | DONGLE_CAPS_TIMED_PAUSE | DONGLE_CAPS_BCAST |
                 DONGLE_CAPS_BEAT_FLASH | DONGLE_CAPS_RADIO_POWER | DONGLE_CAPS_CTRL |
                 (dmxSlots ? DONGLE_CAPS_DMX : 0) |
-                DONGLE_CAPS_POWER_CAP | (dcfg.switchlessBase ? 0 : DONGLE_CAPS_433_STOP) |
+                DONGLE_CAPS_POWER_CAP | (dcfg.switchlessBase ? DONGLE_CAPS_VSWITCH : DONGLE_CAPS_433_STOP) |
                 (isSx() ? (DONGLE_CAPS_SX_OTA | DONGLE_CAPS_RF_STAGE) : 0);
   // v44: radio power. pwr = TX dBm at the chip as applied, pcap = the most
   // this dongle allows, rxg = RX gain byte (omni_radio_power.h).
@@ -5964,6 +6064,8 @@ void loop() {
   // them ahead of background CLOCK_SYNC traffic.
   serviceHostInput();
 
+  serviceLateUsbHost();
+  serviceVirtualSwitches();
   checkGpioStatus();
   if (!dcfg.switchlessBase) updateLEDs();
   updateConnectionLEDs();

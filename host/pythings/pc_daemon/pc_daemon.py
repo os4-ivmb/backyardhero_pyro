@@ -27,7 +27,7 @@ from protocol_handler.rf_stage import RfStage, RfStageError
 from protocol_handler.sync_test import SyncTestError
 from control_compile import ControlError, show_controls
 from dmx_show import show_dmx
-from virtual_switches import VirtualSwitches, VirtualSwitchError
+from virtual_switches import CAPS_BASE_SWITCHES, VirtualSwitches, VirtualSwitchError
 
 # Configuration
 #
@@ -552,6 +552,8 @@ class FireworkDaemon:
         self.dongle_board_version = None
         # Optional Omni report, independent of switch levels and overrides.
         self.dongle_sense_report = None
+        # Last `vsw` block from a base that holds its own virtual switches.
+        self.base_switches = None
         # v37: the dongle's radio (`rd`: 0 nRF24, 1 SX1280; None until a
         # heartbeat reports it, which older firmware never does -> nRF24)
         # and its OTA chunk size (`otamax`, SX1280 dongles only).
@@ -1274,6 +1276,10 @@ class FireworkDaemon:
                                                 'switch':  int(tcpsrvmsg.get('start_stop')),
                                                 'manfire': int(tcpsrvmsg.get('man_fire')),
                                             })
+                                            vsw = tcpsrvmsg.get('vsw')
+                                            if isinstance(vsw, dict) and vsw != self.base_switches:
+                                                self.base_switches = vsw
+                                                self.mark_state_dirty()
                                             if gpio_handler.note_inputs(tcpsrvmsg.get('inputs')):
                                                 self.mark_state_dirty()
                                         else:
@@ -2844,7 +2850,7 @@ class FireworkDaemon:
         ]
         print("All schedules stopped.")
 
-    def note_dongle_role(self, switchless, hint):
+    def note_dongle_role(self, switchless, hint, caps=0):
         """An Omni reported its boot role. Only an explicit role starts or
         ends the virtual switches; a missing or malformed one does neither."""
         self.dongle_sense_report = (time.monotonic(), {
@@ -2852,6 +2858,11 @@ class FireworkDaemon:
         })
         if switchless and self.dongle_link == "usb":
             changed = gpio_handler.virtual.begin()
+        elif switchless and caps & CAPS_BASE_SWITCHES:
+            # A phone may be on the same hub, so the base holds the switches.
+            # Wait for it to report them: until then the levels are left over
+            # from an earlier link.
+            changed = self.base_switches is not None and gpio_handler.virtual.begin(remote=True)
         else:
             changed = gpio_handler.virtual.end()
         if changed:
@@ -2862,6 +2873,7 @@ class FireworkDaemon:
         different base or a new boot. Drop the role with the virtual switches
         and their lock. Settings overrides stay."""
         self.dongle_sense_report = None
+        self.base_switches = None
         if gpio_handler.virtual.end():
             print("Base link changed. Virtual switches cleared.")
             self.mark_state_dirty()
@@ -2881,7 +2893,11 @@ class FireworkDaemon:
                 key = command.get('key')
                 if gpio_handler.overrides.get(key) is not None:
                     raise VirtualSwitchError("A Settings override controls this switch.")
-                panel.set(session, key, command.get('on'))
+                line = panel.set(session, key, command.get('on'), command.get('cmd_id'))
+                if line:
+                    # note_base_switch_reply() publishes the outcome.
+                    self.send_serial_command(line)
+                    return
             elif kind == 'lock_virtual_switches':
                 panel.lock(session, command.get('lock_id'), command.get('digest'))
             else:
@@ -2891,10 +2907,29 @@ class FireworkDaemon:
         panel.note_result(command.get('cmd_id'), error)
         self.mark_state_dirty()
 
+    def note_base_switch_reply(self, msg):
+        """{"type":"vsw"} from the base. Every client on the hub gets it, so
+        it may answer a phone."""
+        if gpio_handler.virtual.base_reply(msg.get('t'), msg.get('ok'), msg.get('err')):
+            self.mark_state_dirty()
+
+    def _virtual_switch_state(self):
+        panel = gpio_handler.virtual
+        state = panel.snapshot({
+            key: gpio_handler.read_raw(key) == LOW
+            for key in (SWITCH_GPIO_KEY, ARMING_GPIO_KEY, MAN_FIRE_GPIO_KEY)
+        })
+        if state is not None:
+            # False while the hub still uses its default password: the base
+            # then refuses to turn a switch on.
+            state["can_enable"] = (not panel.remote
+                                   or (self.base_switches or {}).get("ok") is True)
+        return state
+
     def _current_dongle_sense(self):
         """Expire the 1 Hz base report even while other serial traffic continues."""
         report = self.dongle_sense_report
-        if (report is None or self.tcp_socket is None or self.dongle_link != "usb"
+        if (report is None or self.tcp_socket is None
                 or time.monotonic() - report[0] > 3.5):
             return None
         return report[1]
@@ -3028,7 +3063,7 @@ class FireworkDaemon:
             # Withdrawn with the role: null unless a fresh report confirms a
             # switchless base.
             "virtual_switches": (
-                gpio_handler.virtual.snapshot()
+                self._virtual_switch_state()
                 if sense and sense["switchless_base"] is True else None
             ),
             "dongle_radio": self.dongle_radio,

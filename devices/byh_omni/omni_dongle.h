@@ -54,6 +54,12 @@ namespace omni_dongle {
 // 1 = switch closed. Requires the SHIFT_IN pins to be configured.
 uint8_t readHostInputs();
 
+// v60: a computer (not a charger) has enumerated this board over USB.
+bool usbHostPresent();
+// Waits until usbHostPresent() or `untilMs` on the millis() clock. True at
+// once after a restart that asked for the USB role.
+bool waitForUsbHost(uint32_t untilMs);
+
 // Blocks until the host link is ready to run (USB serial opened, or the
 // WiFi AP is up) and the radio responds.
 void setup(const OmniDongleConfig& cfg);

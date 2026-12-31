@@ -10,8 +10,7 @@ export const DONGLE_LINK_WIRELESS = "wireless";
 export function switchlessBaseStatus(fw, wsAlive) {
   const sense = fw?.dongle_board_sense;
   if (!wsAlive || !fw?.daemon_active || !fw.device_running || !fw.device_found ||
-      fw.dongle_board_type !== 1 || fw.settings?.rf?.link === DONGLE_LINK_WIRELESS ||
-      sense?.switchless_base !== true) return null;
+      fw.dongle_board_type !== 1 || sense?.switchless_base !== true) return null;
   return sense;
 }
 

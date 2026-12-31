@@ -54,6 +54,9 @@ object Cmd {
     fun reset(ident: String) = "reset $ident 0"
     fun rxcfg(ident: String) = "rxcfg $ident"
 
+    /** Virtual switch on a switchless base. [token] comes back in the reply. */
+    fun virtualSwitch(name: String, on: Boolean, token: String) = "vsw $name ${if (on) 1 else 0} $token"
+
     const val WIFI_GET = "wifi_get"
     const val WIFI_RESET = "wifi_reset"
     fun wifiSet(ssid: String?, pass: String?): String {
@@ -170,7 +173,12 @@ data class GpioStatus(
     val manFire: Int,
     /** Active-low levels for header inputs 1–8. Null on firmware that doesn't send them. */
     val inputs: List<Int>? = null,
+    /** Set by a switchless base, which holds virtual switches instead of real ones. */
+    val virtual: VirtualReport? = null,
 )
+
+/** [owner] is the connection in control ([Inbound.Hello.clientId]), 0 for none. */
+data class VirtualReport(val canEnable: Boolean, val owner: Long)
 
 data class WifiConfig(
     val ok: Boolean,
@@ -191,7 +199,9 @@ sealed interface Inbound {
     data class RxCfg(val update: ReceiverUpdate) : Inbound
     data class Gpio(val status: GpioStatus) : Inbound
     data class Wifi(val cfg: WifiConfig) : Inbound
-    data class Hello(val fw: Int?) : Inbound
+    data class Hello(val fw: Int?, val clientId: Long? = null) : Inbound
+    /** Reply to [Cmd.virtualSwitch]. Every client gets it, so check the token. */
+    data class VirtualSwitchReply(val token: String, val ok: Boolean, val err: String?) : Inbound
     data class Warn(val message: String) : Inbound
     /** `K <seq> <result> <queue>`: 1 delivered, 0 not delivered, 2 dropped, 3 rejected. */
     data class Ack(val seq: Int, val result: Int, val queue: Int?) : Inbound
@@ -222,6 +232,9 @@ object LineParser {
                     inputs = (o["inputs"] as? JsonArray)?.map { el ->
                         (el as? JsonPrimitive)?.content?.toDoubleOrNull()?.toInt() ?: 1
                     },
+                    virtual = (o["vsw"] as? JsonObject)?.let {
+                        VirtualReport(it.bool("ok") ?: false, it.long("by") ?: 0)
+                    },
                 )
             )
         }
@@ -230,7 +243,8 @@ object LineParser {
             "rxupd" -> Inbound.RxUpd(parseReceiver(o), o.containsKey("x"))
             "rxcfg" -> Inbound.RxCfg(parseReceiver(o))
             "wifi_cfg" -> Inbound.Wifi(parseWifi(o))
-            "hello" -> Inbound.Hello(o.int("fw"))
+            "hello" -> Inbound.Hello(o.int("fw"), o.long("cid"))
+            "vsw" -> Inbound.VirtualSwitchReply(o.str("t") ?: "", o.bool("ok") ?: false, o.str("err"))
             "hub_warn" -> Inbound.Warn(o.str("msg") ?: "Hub warning")
             else -> Inbound.OtherJson(o)
         }

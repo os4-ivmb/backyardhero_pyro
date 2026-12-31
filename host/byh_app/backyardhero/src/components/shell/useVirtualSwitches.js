@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { rememberLockPassword, syncRememberedPassword, virtualSwitchView } from "@/util/virtualSwitches";
+import { DEFAULT_WIFI_PASSWORD, rememberLockPassword, syncRememberedPassword, virtualSwitchView } from "@/util/virtualSwitches";
 import { sendVirtualSwitchCommand } from "@/util/virtualSwitchCommand";
 
 const NOTICE_MS = 8000;
@@ -34,7 +34,12 @@ export default function useVirtualSwitches(fw, live) {
   }, [notice]);
 
   const toggle = async (input) => {
-    if (input.reason || busy[input.key]) return;
+    if (busy[input.key]) return;
+    if (input.reason) {
+      // The other reasons are visible in the group. This one needs saying.
+      if (input.reason === DEFAULT_WIFI_PASSWORD) setNotice(`${input.reason}.`);
+      return;
+    }
     setNotice(null);
     setBusy((b) => ({ ...b, [input.key]: true }));
     const { ok, error } = await sendVirtualSwitchCommand({

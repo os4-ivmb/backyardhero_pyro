@@ -251,7 +251,7 @@ bool startRfSwitch(int,int,int,int) { return false; }
 namespace omni_hub { void wifiReset() {} }
 namespace omni_sx { enum { PROFILE_COUNT = 4 }; }
 STUB(reportWifiConfig) STUB(handleWifiSet) STUB(reportHostInputs) STUB(queueDmxCommand)
-STUB(rf433Enqueue) STUB(emitRfSwitch)
+STUB(rf433Enqueue) STUB(emitRfSwitch) STUB(handleVirtualSwitch)
 """
 
 

@@ -40,6 +40,7 @@ import com.backyardhero.hub.AppViewModel
 import com.backyardhero.hub.proto.BscFire
 import com.backyardhero.hub.session.ReceiverState
 import com.backyardhero.hub.ui.common.CueGrid
+import com.backyardhero.hub.ui.common.VirtualSwitchPanel
 import com.backyardhero.hub.ui.receivers.identOrder
 import com.backyardhero.hub.ui.theme.ByhColors
 
@@ -67,6 +68,7 @@ fun ManualFireTab(vm: AppViewModel) {
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         GateBanner(blocked)
+        VirtualSwitchPanel(switches, vm.session::setVirtualSwitch, Modifier.padding(top = 8.dp))
         Spacer(Modifier.height(12.dp))
 
         if (keys.isEmpty()) {

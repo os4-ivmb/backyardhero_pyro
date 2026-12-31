@@ -2035,7 +2035,12 @@ class BYHProtocolHandler:
                     # source. Never infer it from idle GPIOs or an ADC reading.
                     switchless = msg_obj.get('switchless_base')
                     if self.parent.dongle_board_type == 1 and isinstance(switchless, bool):
-                        self.parent.note_dongle_role(switchless, msg_obj.get('board_sense_hint'))
+                        try:
+                            caps = int(msg_obj.get('caps', 0) or 0)
+                        except (TypeError, ValueError):
+                            caps = 0
+                        self.parent.note_dongle_role(
+                            switchless, msg_obj.get('board_sense_hint'), caps)
                     else:
                         self.parent.dongle_sense_report = None
                     # v37: radio and OTA chunk size. No `rd` = nRF24.
@@ -2142,6 +2147,8 @@ class BYHProtocolHandler:
                     self.dmx.feed(msg_obj)
                     self.updateRelevantStates()
                     self.parent.mark_state_dirty()
+                elif(msg_type == 'vsw'):
+                    self.parent.note_base_switch_reply(msg_obj)
                 elif(msg_type == 'rxcfg'):
                     # FW v16+ receiver-config response. Lands every time
                     # the dongle finishes a CONFIG_QUERY round (operator-

@@ -56,6 +56,30 @@ export function isBilusocnEntry(entry) {
   return entryKind(entry) === RECEIVER_KIND_BILUSOCN;
 }
 
+// Receiver names are local to a show. A numeric 433 MHz zone must never
+// supply the name of a native receiver with the same ID.
+export function showReceiverLabels(show, kind = RECEIVER_KIND_NATIVE) {
+  const labels = new Map();
+  const legacy = show?.receiverLabels || {};
+  const entries = show?.showReceivers;
+  const clean = value => typeof value === 'string' ? value.trim() : '';
+  if (Array.isArray(entries) && entries.length) {
+    for (const entry of entries) {
+      if (entry?.id == null || entryKind(entry) !== kind) continue;
+      const id = String(entry.id);
+      const name = clean(entry.label) || clean(legacy[id]);
+      if (name) labels.set(id, name);
+    }
+  } else if (kind === RECEIVER_KIND_NATIVE) {
+    // Shows saved before showReceivers existed only had native labels.
+    for (const [id, value] of Object.entries(legacy)) {
+      const name = clean(value);
+      if (name) labels.set(id, name);
+    }
+  }
+  return labels;
+}
+
 // Cue-count selector options surfaced in the editor for NATIVE entries.
 // Kept here so the modal and any validation helpers stay in sync.
 export const SHOW_RECEIVER_CUE_OPTIONS = Array.from(

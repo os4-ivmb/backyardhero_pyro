@@ -43,6 +43,13 @@ test('lock and override each block editing without hiding a value', () => {
   assert.deepEqual(locked.inputs.map((i) => i.valueLabel), ['Off', 'On', 'Off']);
 });
 
+test('the default Wi-Fi password blocks turning on, not off', () => {
+  const view = virtualSwitchView(
+    { ...fw, virtual_switches: { ...fw.virtual_switches, can_enable: false } }, true);
+  assert.match(input(view, 'switch').reason, /Wi-Fi password/);
+  assert.equal(input(view, 'arm').reason, null);
+});
+
 test('a changed ground hint warns and keeps the group', () => {
   const view = virtualSwitchView(
     { ...fw, dongle_board_sense: { switchless_base: true, hint: 'open_or_promoter' } }, true);

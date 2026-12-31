@@ -103,6 +103,8 @@ constexpr uint8_t CTRL_SET_ID = 31;
 #define RX_CAP2_CONTROL 0x02  // ReceiverConfigExt.reserved[0]
 #define STATE_FLAG_CTRL 0x40
 #define DONGLE_CAPS_CTRL 0x400
+// v60: switchless base that holds its own virtual switches (`vsw`).
+#define DONGLE_CAPS_VSWITCH 0x800
 
 #define STATE_FLAG_DMX  0x20
 #define DONGLE_CAPS_DMX 0x200

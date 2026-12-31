@@ -48,6 +48,7 @@ import com.backyardhero.hub.show.Show
 import com.backyardhero.hub.show.ShowCue
 import com.backyardhero.hub.show.StepFireMode
 import com.backyardhero.hub.ui.clock
+import com.backyardhero.hub.ui.common.VirtualSwitchPanel
 import com.backyardhero.hub.ui.theme.ByhColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
@@ -142,7 +143,7 @@ fun ShowTab(vm: AppViewModel, onOpenCues: (Show) -> Unit) {
                         Detail("Next step · $label$more")
                     }
                 }
-                if (connected && switches.known) item { HardwareButton(vm, switches.armed) }
+                if (connected && switches.known && switches.virtual == null) item { HardwareButton(vm, switches.armed) }
             }
             if (show.receivers.isNotEmpty()) {
                 item { HealthSummary(show, state, checks.values) }
@@ -164,6 +165,9 @@ fun ShowTab(vm: AppViewModel, onOpenCues: (Show) -> Unit) {
             }
         }
         // Always reachable even during long steps or when scrolled into the receiver list.
+        VirtualSwitchPanel(
+            switches, vm.session::setVirtualSwitch, Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        )
         if (live) LiveActions(vm, state, switches.armed)
     }
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { summarizeReceivers } from '../src/util/receivers.js';
-import { showReceiverScopeIdents } from '../src/util/showReceivers.js';
+import { showReceiverLabels, showReceiverScopeIdents } from '../src/util/showReceivers.js';
 
 const native = { type: 'BKYD_TS_24_1' };
 const live = {
@@ -52,4 +52,36 @@ test('legacy shows fall back to item zones; empty shows have no scope', () => {
   );
   assert.equal(showReceiverScopeIdents({ showReceivers: [], items: [] }), null);
   assert.equal(showReceiverScopeIdents({}), null);
+});
+
+test('receiver names prefer the show entry, fall back to saved labels and skip blanks', () => {
+  const show = {
+    showReceivers: [
+      { id: 'RX318', label: '  Left wing  ' },
+      { id: 'RX332', label: ' ' },
+      { id: 'RX344' },
+    ],
+    receiverLabels: { RX318: 'Old name', RX332: 'Center', RX344: ' ', RX999: 'Removed' },
+  };
+  assert.deepEqual([...showReceiverLabels(show)], [['RX318', 'Left wing'], ['RX332', 'Center']]);
+});
+
+test('manual receiver names are scoped to the current transport', () => {
+  const show = {
+    showReceivers: [
+      { id: '1', kind: 'native', label: 'South' },
+      { id: 1, kind: 'bilusocn', label: 'West' },
+      { id: 'RX2', kind: 'dmx', label: 'Lights' },
+    ],
+  };
+  assert.deepEqual([...showReceiverLabels(show)], [['1', 'South']]);
+  assert.deepEqual([...showReceiverLabels(show, 'bilusocn')], [['1', 'West']]);
+  assert.deepEqual([...showReceiverLabels(show, 'dmx')], [['RX2', 'Lights']]);
+});
+
+test('legacy show labels belong to native receivers and clear when the show is removed', () => {
+  const legacy = { receiverLabels: { RX318: 'West', RX332: null } };
+  assert.deepEqual([...showReceiverLabels(legacy)], [['RX318', 'West']]);
+  assert.equal(showReceiverLabels(legacy, 'bilusocn').size, 0);
+  assert.equal(showReceiverLabels(null).size, 0);
 });

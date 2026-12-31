@@ -182,7 +182,7 @@ private fun LinkHealth(vm: AppViewModel, link: LinkState) {
         }
     }
 
-    Heading("Hardware switches")
+    Heading(if (switches.virtual != null) "Virtual switches" else "Hardware switches")
     if (fresh && switches.known) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             SwitchReading("Arm", switches.armed, Modifier.weight(1f))

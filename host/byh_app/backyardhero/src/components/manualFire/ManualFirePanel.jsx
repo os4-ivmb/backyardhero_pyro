@@ -13,6 +13,7 @@ import {
   BILUSOCN_ZONE_CUES,
   RECEIVER_KIND_BILUSOCN,
   RECEIVER_KIND_NATIVE,
+  showReceiverLabels,
 } from "@/util/showReceivers";
 import { RECEIVER_KIND_DMX } from "@/util/dmx";
 import {
@@ -327,10 +328,10 @@ function ReceiverListRow({ entry, label, receiver, online, selected, onSelect })
     >
       <Dot tone={online ? "ok" : "danger"} pulse={online} />
       <div className="min-w-0 flex-1">
-        <div className="truncate text-sm font-semibold text-fg-primary">{label}</div>
+        <div className="line-clamp-2 break-words text-sm font-semibold text-fg-primary" title={label}>{label}</div>
         <div className="truncate text-[11px] text-fg-muted">
           Zone {entry.zone}
-          {label !== entry.id ? ` · ${entry.id}` : ""}
+          {label !== entry.id && entry.zone !== entry.id ? ` · ${entry.id}` : ""}
           {` · ${entry.targets.length} cue${entry.targets.length === 1 ? "" : "s"}`}
         </div>
       </div>
@@ -371,10 +372,10 @@ function ReceiverFireGrid({
       <div className="flex items-start gap-2 min-w-0">
         <Dot tone={online ? "ok" : "danger"} pulse={online} className="mt-1.5" />
         <div className="min-w-0 flex-1">
-          <div className="truncate text-base font-semibold text-fg-primary">{label}</div>
+          <div className="break-words text-base font-semibold text-fg-primary">{label}</div>
           <div className="truncate text-xs text-fg-muted">
             Zone {zone}
-            {label !== receiverId ? ` · ${receiverId}` : ""}
+            {label !== receiverId && zone !== receiverId ? ` · ${receiverId}` : ""}
           </div>
         </div>
         <div className="shrink-0 text-right">
@@ -445,6 +446,7 @@ function receiverLabel(receiver, id) {
 
 function NativeManualFire({
   receiverMap,
+  receiverLabels,
   stateData,
   receiverTimeoutMs,
   cueAssignmentMap,
@@ -463,7 +465,7 @@ function NativeManualFire({
     return {
       entry,
       receiver,
-      label: receiverLabel(receiver, entry.id),
+      label: receiverLabels.get(entry.id) || receiverLabels.get(entry.zone) || receiverLabel(receiver, entry.id),
       online: receiverIsOnline(receiver, receiverTimeoutMs, stateData),
     };
   });
@@ -471,8 +473,8 @@ function NativeManualFire({
   const selected = rows.find((row) => row.entry.key === selectedKey) || null;
   const onlineCount = rows.filter((row) => row.online).length;
   const q = query.trim().toLowerCase();
-  const filteredRows = !q ? rows : rows.filter(({ entry, label }) =>
-    [label, entry.id, `zone ${entry.zone}`, String(entry.zone)]
+  const filteredRows = !q ? rows : rows.filter(({ entry, receiver, label }) =>
+    [label, receiverLabel(receiver, entry.id), entry.id, `zone ${entry.zone}`, String(entry.zone)]
       .some((s) => String(s).toLowerCase().includes(q)),
   );
   const sections = [
@@ -582,7 +584,7 @@ export default function ManualFirePanel() {
   const [controlMode, setControlMode] = useState(false);
   const [controlSettings, setControlSettings] = useState(DEFAULT_CONTROL);
   const stateData = useStateFields(["fw_state.loaded_show_id", "fw_state.dstc", "fw_state.receivers", "fw_state.settings", "fw_state.control.supported"]);
-  const { systemConfig, stagedShow } = useAppStore();
+  const { systemConfig, stagedShow, showById, fetchShowDetail } = useAppStore();
   const {
     wsAlive, daemonActive, activeProtocol, isManualFire, isArmed, startSwActive, isShowLoaded,
   } = useAppMode();
@@ -714,6 +716,16 @@ export default function ManualFirePanel() {
   );
   // A second client may have loaded a different show from the one staged here.
   const showCueAssignments = !!stagedShow?.id && (!isShowLoaded || stagedShow.id === fw.loaded_show_id);
+  // If another client loaded a show, look up its labels without changing
+  // the local staging selection or applying that selection's assignments.
+  const receiverShow = showCueAssignments ? stagedShow : isShowLoaded ? showById[fw.loaded_show_id] : null;
+  useEffect(() => {
+    if (receiverShow?.summary) {
+      fetchShowDetail(receiverShow).catch(error => console.error("Could not load receiver labels", error));
+    }
+  }, [receiverShow, fetchShowDetail]);
+  const labelKind = controlMode ? RECEIVER_KIND_NATIVE : activeKind;
+  const receiverLabels = useMemo(() => showReceiverLabels(receiverShow, labelKind), [receiverShow, labelKind]);
 
   // ---- Bilusocn fixed cue grid -----------------------------------------
   // Bilusocn zones always expose 12 cues (three 4ch dipswitch ranges
@@ -731,6 +743,7 @@ export default function ManualFirePanel() {
     bilusocnZoneNum != null
     && bilusocnZoneNum >= 1
     && bilusocnZoneNum <= BILUSOCN_MANUAL_FIRE_ZONE_MAX;
+  const bilusocnLabel = bilusocnZoneValid && receiverLabels.get(String(bilusocnZoneNum));
 
   return (
     <Section
@@ -814,7 +827,7 @@ export default function ManualFirePanel() {
         ) : null}
 
         {activeKind === RECEIVER_KIND_DMX && !controlMode ? (
-          <ManualDmxPanel live={fw.receivers} linkDown={!wsAlive || !daemonActive} />
+          <ManualDmxPanel live={fw.receivers} linkDown={!wsAlive || !daemonActive} receiverLabels={receiverLabels} />
         ) : blocker ? (
           <GateCard icon={blocker.icon} title={blocker.title} body={blocker.body} tone={blocker.tone} />
         ) : controlMode && fw.control?.supported !== true ? (
@@ -826,6 +839,7 @@ export default function ManualFirePanel() {
         ) : controlMode || activeKind === RECEIVER_KIND_NATIVE ? (
           <NativeManualFire
             receiverMap={receiverMap}
+            receiverLabels={receiverLabels}
             stateData={stateData}
             receiverTimeoutMs={receiverTimeoutMs}
             cueAssignmentMap={cueAssignmentMap}
@@ -868,6 +882,11 @@ export default function ManualFirePanel() {
 
             {/* Fire grid (Bilusocn) */}
             <Card padding="md" tone="armed">
+              {bilusocnLabel ? (
+                <div className="mb-3 break-words text-base font-semibold text-fg-primary">
+                  {bilusocnLabel} <span className="text-xs font-normal text-fg-muted">Zone {bilusocnZoneNum}</span>
+                </div>
+              ) : null}
               <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-3">
                 {bilusocnTargets.map((t) => {
                   // Stage show assignments are keyed by item.zone (the
